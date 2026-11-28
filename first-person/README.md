@@ -1,0 +1,175 @@
+# Breakdown: first-person mode, weapons and LAN/online multiplayer
+
+Adds walking first-person movement, six weapons, health and damage, and LAN
+multiplayer to the v4.2 experimental APK, without modifying engine machine
+code. The packaged app is **Breakdown** (`com.breakdown.zylxdev`): its name,
+launcher icon, menu logo (`brand/`, `tools/make_brand.py`) and UI font (Barlow,
+`assets/ui/font/`, OFL in `assets/licenses/barlow-OFL.txt`) are its own. It
+installs alongside the original and alongside the earlier `com.teardown.zylxdev`
+builds (v64 and older), whose saved settings and mods it does not see. There
+are no accounts: nothing to link or verify, single player and multiplayer work
+for everyone.
+
+## Features
+
+- Walking, sprinting, crouching, jumping, gravity, step-up (0.45 m), wall
+  sliding without climbing or clipping, automatic crouch under low ceilings.
+  Movement uses the engine's raycast (`native/movement.h`).
+- Touch: left thumb moves, right-side drag looks, UP jumps, DOWN crouches,
+  `>>` sprints, hold FIRE to use a weapon, SWAP or the top bar changes weapon.
+- Grabbing like the PC game (`native/grab.h`): the crosshair turns into a hand
+  over a loose object within 3 m; hold a finger still on an object (right side
+  of the screen, 0.35 s) to grab it. It stays where you grabbed it on screen and
+  follows your view; drag that finger to look around while carrying it, lift
+  it to let go, and FIRE (shown as THROW) throws it. Up to 400 kg lifts and
+  turns with you, heavier things drag along the ground, over 6 t (and cars)
+  cannot be grabbed. Doors, lids and flaps swing on the map's own hinges: the
+  grab only pulls at the point you hold (force-limited, through the engine's
+  physics). You walk through what you hold and slow down with heavy loads.
+- Six weapons: sledge (stone mallet, 0.55 m hole within 2.6 m), rifle,
+  shotgun (9 pellets), pipe bomb (3 s fuse), bomb (5 s fuse), rocket (visible
+  missile at 45 m/s, engine smoke and motor light).
+- Weapons lit from the rendered scene (GLES 3; fixed light on GLES 2),
+  optional depth of field, engine muzzle lights and smoke.
+- Camera shake: walking sway (mostly roll), a kick per weapon, distance-scaled
+  explosion rumble (`native/camera_shake.h`, applied by hooking `Camera::view`).
+- Health 100 (single player and PVP games; a multiplayer game with PVP off has
+  no damage and no health display), fall damage, distance falloff for bullets, explosion damage; red
+  overlay-blend hurt effect up to 70 %, death fade to black with the killer's
+  name, respawn after 5 s (`native/damage.h`, `native/fx_gl.h`).
+- LAN multiplayer over UDP (`native/net.h`, `native/mp.h`): host a packed map
+  from a phone, up to 8 players, discovery list or a join code (the address
+  scrambled, with a typo check; Copy on the host, Paste on the joiner), name tags,
+  other players' weapons, chat with an on-screen keyboard (`assets/ui/keyboard.lua`,
+  multi-touch, Copy/Paste keys), a network thread that keeps answering while a
+  phone loads a level or is in the background,
+  pause-menu player list with kick, ban and PVP toggle.
+- Online multiplayer for phones on different networks, with nothing to set
+  up: the host picks **Play: Online** and gets a code like `K7Q2M-9XDQA`
+  (pause menu, with Copy); players anywhere type it in the usual join field.
+  Phones meet on a free public MQTT broker (HiveMQ, then Eclipse Mosquitto,
+  then mqtt.cool; `native/broker.h`), never connect to each other, so no
+  player sees another's IP; every packet is ChaCha20-encrypted with a key
+  from the code. Optional: your own relay server (`server/relay.py`, 6-character
+  room codes, set under **Online server**), or ZeroTier/Tailscale (VPN code).
+- Drivable vehicles (`native/car.h`): on the test map the pickup, the front
+  loader and the semi truck. Walk up, tap **DRIVE**; a chase camera sits
+  behind the car. **GAS** and **BRAKE** are the pedals (holding BRAKE once
+  stopped reverses), **STOP** holds the brakes, **<** and **>** (where the
+  stick was; the stick is hidden in a car) steer, dragging on the right looks
+  around, **EXIT** steps out. The pickup and the semi seat two: in
+  multiplayer a second player taps **RIDE** and rides along with no
+  controls; the loader seats one. The chassis stays the engine's own dynamic
+  voxel body on a ray-cast suspension (spring, damper, tyre grip, engine and
+  brakes act on it before every physics step); the wheels are drawn only.
+  Off the pedals at a crawl the car holds; a parked car stays put and goes to
+  sleep. The chase camera is placed after the physics step, so the car does
+  not shake on screen with uneven frame times. Hard hits carve the car's
+  front and the wall it hit, hurt the driver and passenger (from 25 km/h of
+  speed lost) and wear the car (health bar; at 0 the engine is dead); one
+  hit from 50 km/h sets the hood on fire and the car explodes 5 s later
+  (damage to everyone near). In multiplayer everyone sees the car being
+  driven, its passenger, the crash damage, fire and explosion (the driver's
+  phone decides them and sends them reliably).
+  `make engine-test` runs it against the real x86_64 engine library and the
+  test map on the desktop (`tools/harness/`).
+- Spawn panel (v67, `assets/ui/spawn.lua`): pause menu > **Spawn** lists the
+  level's drivable cars and the installed spawn mods by source, category and
+  name, with search. A level car is an undamaged copy put in front of you
+  (`native/spawn.h`, up to 16; copies are new engine bodies made the way the
+  engine makes debris, and drive like the originals; in multiplayer every
+  phone makes the same car).
+- Spawn mods (v67, `docs/MOD-RUNTIME.md`): a Steam Workshop ZIP with a
+  `spawn.txt` (first the Fiber-Optic KVN drone) is kept byte for byte and its
+  prefabs built when spawned; its Lua scripts run unchanged in a sandboxed
+  host with the Teardown API they use, phone controls mapped to their keys,
+  their fonts, images and sounds read from the ZIP and their `DrawLine`s drawn
+  in the engine's own line pass. A function the host lacks stops that script
+  with a plain on-screen error.
+- Mods (`.tdmod`, `docs/TDMOD-FORMAT.md`; replaces the old `.bin` map
+  importer): **Play > Mods > Install .tdmod** picks a file with the Android
+  picker; `native/mods.h` checks the whole archive (names, sizes, CRCs, the
+  manifest, the scene) before writing, unpacks only to `files/mods/<id>/` and the
+  map's slot `files/user_maps/map_1NNN.bin`, and refuses native code and scripts.
+  Map mods show as cards in Play beside the built-in maps; mods switch on/off or
+  are deleted in the Mods tab. There is no online mod library (the Cloudflare one
+  was removed in v66; a public library on another service is planned). Maps with
+  snow get falling snow made of the engine's own particles, which end on roofs and ground (`native/snow_particles.h`); snow on the ground is
+  baked in by the converter. `tools/tdmod_pack.py` validates, packs and converts
+  Workshop maps (`convert-map`); `docs/CONVERT-WORKSHOP-MOD-PROMPT.md` walks any
+  AI model through a conversion; `docs/MOD-RESEARCH.md` has the engine findings.
+  `tools/harness/scene_check.cpp` loads a converted scene in the real x86_64
+  engine. Format 1: map mods only, no mod Lua. **Mods > PC game data > Add data
+  ZIP** keeps the player's own ZIP of the PC game's `data/vox`, `brush` and
+  `prefab` on the phone (`files/tddata`, never sent anywhere) so Workshop maps
+  get the `BUILT-IN/...` files they name (`native/obey_import.h` addData).
+  Replacing the engine piece by piece: `docs/ENGINE-REPLACEMENT-PLAN.md`.
+- No accounts (v65): the Telegram account gate, profiles, reports and the
+  friends system are gone. Multiplayer protocol 7 carries no passes; older
+  builds are told they run a different version. Since v66 the game uses no
+  Cloudflare service at all.
+- Performance: contact cap for big shape pairs, particle collision on five
+  threads, debris impacts merged and budgeted at 8 ms per step. The FPS
+  overlay shows frame, physics, breaking, particle and draw times.
+- HUD weapon bar, crosshair, fuse countdown, health bar. First person is the
+  freecam default; `options.extra.flymode = 1` restores the fly camera.
+
+## Implementation
+
+The shim `libTeardownPerfTest_Recompile.so` (the library `GameActivity`
+loads) rewrites the engine's own PLT/GOT slots (32 hooks) and calls engine
+functions via `dlsym`; the engine ships beside it as `libTeardownCore.so`.
+Engine-independent logic lives in headers with desktop tests:
+
+| Header | Purpose | Test |
+| --- | --- | --- |
+| `movement.h` | body collision, step-up, fall | `tools/test_move.cpp` |
+| `camera_shake.h` | shake springs and view rotation | `tools/test_shake.cpp` |
+| `contact_cap.h` | voxel contact reduction | `tools/test_contacts.cpp` |
+| `par_pool.h`, `particle_par.h` | worker pool, particle slicing | `tools/test_particles.cpp` |
+| `impact_merge.h` | debris impact merge | `tools/test_impacts.cpp` |
+| `net.h`, `mp.h`, `damage.h` | UDP session, damage rules | `tools/test_mp.cpp` |
+| `weapon_view.h`, `weapon_gl.h`, `fx_gl.h` | weapon and effect rendering | `tools/test_gl.cpp` |
+| `touch_route.h` | FIRE/SWAP touch routing | `tools/test_touch.cpp` |
+| `grab.h` | grabbing: touch and hold, pull, turn, throw | `tools/test_grab.cpp`, `make engine-test` |
+
+Weapon and player models come from `tools/make_weapons.py`, the grab hand
+(`assets/ui/fp/hand.png`, our own drawing) from `tools/make_hand.py`.
+
+## Build and test
+
+Requires NDK r27c, Python 3 with numpy, pillow and cryptography. `make test`
+also needs a host C++ compiler, Mesa EGL/GLES (`libegl-dev libgles-dev`),
+Lua 5.1 and `mosquitto` (a local MQTT broker for the online test).
+`build/test/test_broker --live [0-2]` repeats that test on the real public
+brokers; `tools/check_brokers.cpp` measures their delivery rate.
+
+The Graphics step the player chose survives the start (`native/start_guard.h`):
+the engine's own start-up switches to the VeryLow mesh renderer (a 0.5 s GPU
+preflight, and the guard a start that did not finish leaves) would otherwise
+write VeryLow over it and swap the ray-marched renderer for the mesh one. Only two
+unfinished starts in a row still fall back. `make render-test` (run by
+`make test`) checks this on the real x86_64 engine drawing through Mesa.
+
+```sh
+python3 tools/make_weapons.py assets native/weapons_gen.h
+make APK_DIR=<extracted v4.2 apk> NDK=<android-ndk-r27c> OUT=build test
+python3 tools/package_apk.py <v4.2.apk> build assets build/Breakdown-FirstPerson.apk
+```
+
+The packager renames the manifest package (default `com.breakdown.zylxdev`),
+sets the launcher label (Breakdown) and icons (`res/`), adds
+`android.permission.INTERNET`, rewrites the scripts' data path and signs v1+v2
+with the key in `.signing/` (created on first use, never committed). Keep that key: an APK signed with a different key cannot install
+over an earlier one.
+
+## Limitations
+
+Not device-tested beyond the user's reports; multiplayer has not been tried
+on two phones. Online play has run on one desktop only: through the relay on
+loopback, and through each of the three public brokers over the internet. The
+public brokers are free test services with no uptime promise; if all three
+are down, use your own relay. Destruction from before a player joined is not sent, and debris
+physics differs per phone. Placed bombs and other players are hidden by a
+line-of-sight ray, not a depth test. Blowtorch, extinguisher, spray can, plank
+and ammo are not implemented.
