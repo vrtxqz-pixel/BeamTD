@@ -7,6 +7,9 @@ OLD_PACKAGE := com.reteardown.xaview
 # SPAWN_MOD: a spawn mod ZIP (the KVN drone) for make test's script host check; empty: sandbox checks only. Quoted in
 # the recipe, so a path with spaces works: make test "SPAWN_MOD=/path/[Pelm] Fiber-Optic KVN Kamikaze Drone.zip"
 SPAWN_MOD ?=
+# SB_CAR: a BeamNG car converted by tools/beam_convert.py (.sbc, from the player's BeamNG data, never in
+# git) for the soft-body checks on a real car, on the desktop and in the engine; empty: the synthetic car only.
+SB_CAR ?=
 PACKAGE ?= com.breakdown.zylxdev
 TC := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
 CXXFLAGS := -std=c++17 -O2 -fPIC -shared -fno-exceptions -fno-rtti -nostdlib++ \
@@ -48,6 +51,9 @@ clean:
 # and the shim's link against the engine on every ABI.
 test: all
 	mkdir -p $(OUT)/test
+	# soft-body cars (native/softbody.h): a synthetic car, and SB_CAR settling, driving, steering, crashing
+	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody tools/test_softbody.cpp
+	$(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_snow tools/test_snow.cpp
 	$(OUT)/test/test_snow
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_mods tools/test_mods.cpp -lz
@@ -137,6 +143,10 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_lines.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/lines
 	# the Spawn panel tapped with a finger as phones report it (pause, Spawn, category, item, Spawn)
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_spawnui.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/spawnui
+	# SB_CAR in the engine: refused where the level is inside it, spawned, settles, drives, brakes, steers,
+	# dented by a blast; again on the mesh renderer (Graphics VeryLow). No SB_CAR: skipped.
+	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q0 0 1 100 assets
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_softbody.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/softbody "$(SB_CAR)"
 
 .PHONY: all clean test engine-test entity-trace maps-test apk-assets render-test
 # APK assets: assets/ plus the map mods that ship inside the game (installed on
@@ -144,6 +154,7 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 # not kept in git: BUNDLED_MODS=path/to/russian-town-winter.tdmod ...
 # Then: python3 tools/package_apk.py <v4.2.apk> $(OUT) $(OUT)/apk_assets <out.apk>
 BUNDLED_MODS ?=
+SOFTBODY_CARS ?=
 apk-assets:
 	rm -rf $(OUT)/apk_assets
 	mkdir -p $(OUT)/apk_assets/mods
@@ -153,6 +164,8 @@ apk-assets:
 	# HAND_PNG: the grab hand the user ships in the APK (their crosshair-hand.png from the
 	# skill ZIP's user-data/, never in git); without it our drawn hand (tools/make_hand.py).
 	$(if $(HAND_PNG),cp $(HAND_PNG) $(OUT)/apk_assets/ui/fp/hand.png)
+	# SOFTBODY_CARS: converted BeamNG cars (.sbc, tools/beam_convert.py) for the Spawn panel's Soft-body car list
+	$(if $(SOFTBODY_CARS),python3 tools/softbody_assets.py $(OUT)/apk_assets $(SOFTBODY_CARS))
 # The renamed engine copies are shipped, not throwaway intermediates.
 .SECONDARY:
 

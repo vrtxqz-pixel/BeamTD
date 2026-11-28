@@ -293,6 +293,7 @@ struct World {
 // ---- the running car -------------------------------------------------------------------------
 struct Impact { V3 at, normal; float speed, mass; uint16_t who; };
 const int kMaxImpacts = 32;
+const float kMaxRel = 60.0f;  // m/s, a node's speed relative to the car (crashes stay well below)
 
 struct PieceState {
     V3 pos;            // world position of the piece's grid corner (engine shape pose)
@@ -308,6 +309,7 @@ struct Car {
     int n = 0;
     float *x = nullptr, *y, *z, *vx, *vy, *vz, *fx, *fy, *fz, *im, *mass;
     float *L0 = nullptr, *Lmin, *Lmax;  // beam rest length now (plastic) and its limits
+    float* cS = nullptr;                // beam damping scale (carInit)
     uint8_t* broken = nullptr;          // beams
     uint8_t* bent = nullptr;            // beams that have deformed at least once
     float* hL0 = nullptr;               // hydro rest length at rest
@@ -326,6 +328,7 @@ struct Car {
     // drivetrain
     int gear = 1;            // index into Def::gears (0 reverse, 1 neutral, 2.. forward)
     float rpm = 800, shiftT = 0;
+    V3 vel = {0, 0, 0};  // mass-weighted mean velocity (updateFrame)
     // inputs (set by the caller every frame)
     float throttle = 0, brake = 0, steer = 0;
     bool handbrake = true;
@@ -407,7 +410,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.n = d.nNodes;
     size_t nn = (size_t)d.nNodes;
     c.x = (float*)calloc(nn * 11, sizeof(float));
-    c.L0 = (float*)calloc((size_t)d.nBeams * 3 + 1, sizeof(float));
+    c.L0 = (float*)calloc((size_t)d.nBeams * 4 + 1, sizeof(float));
     c.broken = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.bent = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.hL0 = (float*)calloc((size_t)d.nHydros + 1, sizeof(float));
@@ -431,6 +434,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.fx = c.vz + nn; c.fy = c.fx + nn; c.fz = c.fy + nn; c.im = c.fz + nn; c.mass = c.im + nn;
     c.Lmin = c.L0 + d.nBeams;
     c.Lmax = c.Lmin + d.nBeams;
+    c.cS = c.Lmax + d.nBeams;
     Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
     for (int i = 0; i < d.nNodes; ++i) {
         V3 r = v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]);
@@ -448,6 +452,22 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         c.Lmin[i] = lim < 1e29f ? c.L0[i] * fmaxf(0.02f, 1.0f - lim) : 0.0f;
         c.Lmax[i] = limx < 1e29f ? c.L0[i] * (1.0f + limx) : 1e30f;
         if (b.k <= 0 && b.type != B_BOUNDED) c.broken[i] = 2;  // springless rows (BeamNG skips them too)
+    }
+    {   // Explicit damping diverges once a node's dampers sum past 2 m / h, which a crushed car reaches
+        // when its beams line up (the rest-shape rate check cannot see it): each node's dampers are
+        // scaled to at most 0.75 m / h together, and a beam takes the smaller scale of its two nodes.
+        float h = 1.0f / d.rate;
+        float* D = (float*)calloc(nn, sizeof(float));
+        if (!D) { carFree(c); return false; }
+        for (int i = 0; i < d.nBeams; ++i) {
+            const BeamDef& b = d.beams[i];
+            float cb = fmaxf(fmaxf(b.c, b.type == B_BOUNDED ? b.cReb : 0.0f), 0.0f);
+            D[b.a] += cb;
+            D[b.b] += cb;
+        }
+        for (size_t i = 0; i < nn; ++i) D[i] = D[i] * h > 0.75f * c.mass[i] ? 0.75f * c.mass[i] / (D[i] * h) : 1.0f;
+        for (int i = 0; i < d.nBeams; ++i) c.cS[i] = fminf(D[d.beams[i].a], D[d.beams[i].b]);
+        free(D);
     }
     for (int i = 0; i < d.nHydros; ++i) {
         const HydroDef& h = d.hydros[i];
@@ -536,6 +556,7 @@ inline void updateFrame(Car& c) {
         c.right = unit(cross(c.fwd, c.up));
     }
     c.speed = dot(vel, c.fwd);
+    c.vel = vel;
 }
 
 // ---- one substep ------------------------------------------------------------------------------
@@ -556,7 +577,7 @@ inline void substep(Car& c, const World& w, float dt) {
         if (L2 < 1e-12f) continue;
         float L = sqrtf(L2), inv = 1.0f / L;
         dx *= inv; dy *= inv; dz *= inv;
-        float vr = (VX[e] - VX[a]) * dx + (VY[e] - VY[a]) * dy + (VZ[e] - VZ[a]) * dz;
+        float vr = (VX[e] - VX[a]) * dx + (VY[e] - VY[a]) * dy + (VZ[e] - VZ[a]) * dz, vd = vr * c.cS[i];  // vd: for the dampers
         float L0 = c.L0[i];
         float ext = L - L0, F;
         if (b.type == B_SUPPORT) {
@@ -564,16 +585,16 @@ inline void substep(Car& c, const World& w, float dt) {
                 if (L > L0 * (1.0f + b.longB) && b.longB < 1e29f) { c.broken[i] = 1; ++c.beamsBroken; breakGroup(c, b.group); }
                 continue;
             }
-            F = b.k * ext + b.c * vr;
+            F = b.k * ext + b.c * vd;
             if (F > 0) F = 0;  // pushes only
         } else if (b.type == B_BOUNDED) {
             float damp = vr > 0 ? b.cReb : b.c;
-            F = b.k * ext + damp * vr;
+            F = b.k * ext + damp * vd;
             float hi = L0 * (1.0f + b.longB), lo = L0 * (1.0f - b.shortB);
-            if (L > hi) F += b.limK * (L - hi) + (vr > 0 ? b.limCReb : b.limC) * vr;
-            else if (L < lo) F += b.limK * (L - lo) + (vr < 0 ? b.limC : b.limCReb) * vr;
+            if (L > hi) F += b.limK * (L - hi) + (vr > 0 ? b.limCReb : b.limC) * vd;
+            else if (L < lo) F += b.limK * (L - lo) + (vr < 0 ? b.limC : b.limCReb) * vd;
         } else {
-            F = b.k * ext + b.c * vr;
+            F = b.k * ext + b.c * vd;
         }
         float Fs = b.k * ext;  // the spring part decides deformation and breaking
         if (b.type != B_BOUNDED) {
@@ -632,10 +653,18 @@ inline void substep(Car& c, const World& w, float dt) {
         dihedralGrad(p1, p2, p3, p4, gs);
         // angular rate from the node velocities through the same gradient
         float rate = dot(gs[0], nodeV(c, t.n[0])) + dot(gs[1], nodeV(c, t.n[1])) + dot(gs[2], nodeV(c, t.n[2])) + dot(gs[3], nodeV(c, t.n[3]));
-        float tau = t.k * dth + t.c * rate;
         if (fabsf(t.k * dth) > t.strength) { c.tBroken[i] = 1; breakGroup(c, t.group); continue; }
         if (fabsf(t.k * dth) > t.deform) c.tTheta0[i] = th - (dth > 0 ? t.deform : -t.deform) / t.k;
         const int ids[4] = {t.n[0], t.n[1], t.n[2], t.n[3]};
+        // A bar folded onto its axis (a crushed corner) pulls on its nodes with a gradient that grows
+        // without bound: its spring and damper act no stiffer on a node than one substep can carry.
+        float ks = 1.0f, cs = 1.0f;
+        for (int k = 0; k < 4; ++k) {
+            float g2 = dot(gs[k], gs[k]), m = c.mass[ids[k]];
+            if (g2 * t.k * dt * dt > 0.5f * m) ks = fminf(ks, 0.5f * m / (g2 * t.k * dt * dt));
+            if (g2 * t.c * dt > 0.25f * m) cs = fminf(cs, 0.25f * m / (g2 * t.c * dt));
+        }
+        float tau = t.k * ks * dth + t.c * cs * rate;
         for (int k = 0; k < 4; ++k) {
             c.fx[ids[k]] -= tau * gs[k].x;
             c.fy[ids[k]] -= tau * gs[k].y;
@@ -732,8 +761,10 @@ inline void substep(Car& c, const World& w, float dt) {
         c.wContact[i] = best > 0;
         if (best > 0) {
             float kt = 1.9e5f * clampf(wd.psi / 28.0f, 0.4f, 2.0f), ct = 1600.0f;
-            float penRate = (best - c.wPrevPen[i]) / dt;
-            float Fn = kt * best + ct * penRate;
+            // The world can change under a wheel between frames (a carved hole, debris, a wall it was
+            // pushed into): a 10 cm jump in one substep must not read as a 300 m/s compression.
+            float penRate = clampf((best - c.wPrevPen[i]) / dt, -6.0f, 6.0f);
+            float Fn = fminf(kt * best + ct * penRate, 6.0e4f);
             if (Fn < 0) Fn = 0;
             c.wLoad[i] = Fn;
             V3 f = unit(cross(axis, nrm));
@@ -773,14 +804,24 @@ inline void substep(Car& c, const World& w, float dt) {
     for (int i = 0; i < n; ++i) {
         float im = c.im[i];
         float vxn = VX[i] + c.fx[i] * im * dt, vyn = VY[i] + c.fy[i] * im * dt, vzn = VZ[i] + c.fz[i] * im * dt;
+        {   // last guard against runaway energy: no node leaves the car faster than kMaxRel
+            float rx = vxn - c.vel.x, ry = vyn - c.vel.y, rz = vzn - c.vel.z, r2 = rx * rx + ry * ry + rz * rz;
+            if (r2 > kMaxRel * kMaxRel) {
+                float s = kMaxRel / sqrtf(r2);
+                vxn = c.vel.x + rx * s; vyn = c.vel.y + ry * s; vzn = c.vel.z + rz * s;
+            }
+        }
         float ox = X[i], oy = Y[i], oz = Z[i];
         float nx = ox + vxn * dt, ny = oy + vyn * dt, nz = oz + vzn * dt;
         if ((d.nodes[i].flags & 1) && w.cells) {
             int ci[3];
             uint16_t who = w.atP(v3(nx, ny, nz), ci);
-            if (who) {
-                int pc[3];
-                uint16_t was = w.atP(v3(ox, oy, oz), pc);
+            int pc[3];
+            // Already inside: the world changed round the node (a carved hole's debris, a body pushed
+            // into the car). Shoving it out half a cell in one substep would blow the car up; it
+            // collides again once it is out.
+            if (who && !w.atP(v3(ox, oy, oz), pc)) {
+                uint16_t was = 0;
                 // the face it came through: the axis whose cell changed (largest move first)
                 float mv[3] = {nx - ox, ny - oy, nz - oz};
                 int axisHit = -1;
@@ -901,7 +942,9 @@ inline void step(Car& c, const World& w, float dt) {
     if (c.stillT > 2.0f) c.asleep = true;
 }
 
-// A blast at `at` of the engine's size (App::explode): nodes within reach are kicked away.
+// A blast at `at` of the engine's size (App::explode): nodes within reach are kicked away. The kick
+// is a speed, not an impulse (BeamNG's lightest nodes would leave at hundreds of m/s and the car
+// would blow up numerically): the car flies, and dents where the kick changes fast across it.
 inline void explode(Car& c, V3 at, float size) {
     if (!c.d || size <= 0) return;
     float R = 3.0f + 3.0f * size;
@@ -910,9 +953,8 @@ inline void explode(Car& c, V3 at, float size) {
         float dist = len(dv);
         if (dist > R) continue;
         float f = 1.0f - dist / R;
-        float J = 260.0f * size * f * f;  // N s
+        float k = fminf(18.0f * size * f * f, 40.0f);  // m/s
         V3 u = dist > 1e-3f ? dv * (1.0f / dist) : v3(0, 1, 0);
-        float k = J * c.im[i];
         c.vx[i] += u.x * k; c.vy[i] += u.y * k + 0.3f * k; c.vz[i] += u.z * k;
     }
     c.asleep = false;

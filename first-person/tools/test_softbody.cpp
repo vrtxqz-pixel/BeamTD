@@ -262,6 +262,17 @@ static void testReal(const char* path, const char* ppm) {
     tw.build(0);
     sb::Car c;
     CHECK(sb::carInit(c, d, sb::v3(0, 0.05f, 0), 0), "init");
+    {
+        int scaled = 0, shocks = 0;
+        float lo = 1, shockLo = 1;
+        for (int i = 0; i < d.nBeams; ++i) {
+            if (c.cS[i] >= 1) continue;
+            ++scaled;
+            lo = fminf(lo, c.cS[i]);
+            if (d.beams[i].type == sb::B_BOUNDED) { ++shocks; shockLo = fminf(shockLo, c.cS[i]); }
+        }
+        printf("damping scaled on %d of %d beams (lowest %.2f), %d of them bounded (lowest %.2f)\n", scaled, d.nBeams, lo, shocks, shockLo);
+    }
     double t0 = now();
     run(c, tw.w, 4);
     double t1 = now();
@@ -333,7 +344,112 @@ static void testReal(const char* path, const char* ppm) {
     sb::defFree(d);
 }
 
+// SB_GRID=<file from the harness's "sb dumpgrid"> SB_AT="x ground z yaw": the car on the level's
+// own ground as the game samples it, settling then driving, traced every 5 frames.
+static void replayGrid(const char* sbc, const char* gridPath, const char* at) {
+    FILE* f = fopen(sbc, "rb");
+    FILE* g = fopen(gridPath, "rb");
+    if (!f || !g) { printf("replay: cannot read %s or %s\n", sbc, gridPath); if (f) fclose(f); if (g) fclose(g); ++gFail; return; }
+    std::vector<uint8_t> data;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.insert(data.end(), buf, buf + n);
+    fclose(f);
+    char magic[8];
+    sb::World w;
+    std::vector<uint16_t> cells;
+    bool ok = fread(magic, 1, 8, g) == 8 && !memcmp(magic, "SBGRID1", 8) && fread(w.org, 4, 3, g) == 3 && fread(&w.cell, 4, 1, g) == 1 &&
+              fread(w.dims, 4, 3, g) == 3;
+    if (ok) {
+        cells.resize((size_t)w.dims[0] * w.dims[1] * w.dims[2]);
+        ok = fread(cells.data(), 2, cells.size(), g) == cells.size();
+    }
+    fclose(g);
+    sb::Def d;
+    char err[128] = "";
+    if (!ok || !sb::defLoad(d, data.data(), data.size(), err, sizeof err)) { printf("replay: bad grid or car %s\n", err); ++gFail; return; }
+    w.cells = cells.data();
+    float x = 0, gy = 0, z = 0, yaw = 0;
+    sscanf(at, "%f %f %f %f", &x, &gy, &z, &yaw);
+    float lowest = 1e30f;
+    for (int k = 0; k < d.nNodes; ++k) lowest = fminf(lowest, d.nodes[k].pos[1]);
+    for (int k = 0; k < d.nWheels; ++k) lowest = fminf(lowest, d.nodes[d.wheels[k].n1].pos[1] - d.wheels[k].radius);
+    sb::Car c;
+    CHECK(sb::carInit(c, d, sb::v3(x, gy - lowest + 0.05f, z), yaw), "replay init");
+    printf("replay on %s: grid %d x %d x %d at %.2f %.2f %.2f\n", gridPath, w.dims[0], w.dims[1], w.dims[2], w.org[0], w.org[1], w.org[2]);
+    // SB_INPUTS="frame:throttle,steer,brake ...": the controls from that frame on (default: full throttle at 50)
+    const char* inputs = getenv("SB_INPUTS") ? getenv("SB_INPUTS") : "50:1,0,0";
+    int frames = getenv("SB_FRAMES") ? atoi(getenv("SB_FRAMES")) : 150;
+    for (int fr = 0; fr < frames && !c.dead; ++fr) {
+        for (const char* p = inputs; p && *p;) {
+            int at;
+            float t, s, b;
+            if (sscanf(p, "%d:%f,%f,%f", &at, &t, &s, &b) == 4 && at == fr) {
+                c.handbrake = false;
+                c.throttle = t;
+                c.steer = s;
+                c.brake = b;
+            }
+            p = strchr(p, ' ');
+            if (p) ++p;
+        }
+        if (fr == 50) {
+            for (int k = 0; k < d.nWheels; ++k) {
+                sb::V3 h = (sb::nodeP(c, d.wheels[k].n1) + sb::nodeP(c, d.wheels[k].n2)) * 0.5f;
+                printf("  hub %d at %.2f %.2f %.2f\n", k, h.x, h.y, h.z);
+            }
+        }
+        sb::step(c, w, 1.0f / 30);
+        sb::visuals(c);
+        if (getenv("SB_CARVE")) {
+            // as the game does once a frame: hard hits (> 9 m/s) cut a hole in what they hit
+            sb::Impact im[sb::kMaxImpacts];
+            int ni = sb::takeImpacts(c, im, sb::kMaxImpacts), nh = 0;
+            sb::V3 hits[8];
+            float hr[8];
+            for (int k = 0; k < ni && nh < 8; ++k) {
+                if (im[k].speed <= 9.0f) continue;
+                float r = fminf(0.2f + 0.025f * (im[k].speed - 9.0f), 0.55f);
+                sb::V3 at = im[k].at - im[k].normal * 0.12f;
+                bool close = false;
+                for (int j = 0; j < nh && !close; ++j) close = sb::len(hits[j] - at) < r;
+                if (close) continue;
+                hits[nh] = at;
+                hr[nh++] = r;
+            }
+            for (int k = 0; k < nh; ++k) {
+                int c0[3], c1[3];
+                for (int a = 0; a < 3; ++a) {
+                    float p = (&hits[k].x)[a];
+                    c0[a] = (int)floorf((p - hr[k] - w.org[a]) / w.cell);
+                    c1[a] = (int)ceilf((p + hr[k] - w.org[a]) / w.cell);
+                }
+                for (int zc = c0[2]; zc <= c1[2]; ++zc)
+                    for (int yc = c0[1]; yc <= c1[1]; ++yc)
+                        for (int xc = c0[0]; xc <= c1[0]; ++xc) {
+                            if ((unsigned)xc >= (unsigned)w.dims[0] || (unsigned)yc >= (unsigned)w.dims[1] || (unsigned)zc >= (unsigned)w.dims[2]) continue;
+                            sb::V3 q = sb::v3(w.org[0] + (xc + 0.5f) * w.cell, w.org[1] + (yc + 0.5f) * w.cell, w.org[2] + (zc + 0.5f) * w.cell);
+                            if (sb::len(q - hits[k]) < hr[k]) cells[(size_t)xc + (size_t)w.dims[0] * ((size_t)yc + (size_t)w.dims[1] * zc)] = 0;
+                        }
+            }
+        }
+        if (fr % 5 == 0 || fr == frames - 1 || c.dead) {
+            printf("  fr %3d at %.2f %.2f %.2f speed %5.1f km/h rpm %4.0f bent %3d broken %2d plastic %6.2f lowest %.3f |", fr, c.origin.x, c.origin.y,
+                   c.origin.z, c.speed * 3.6f, c.rpm, c.beamsDeformed, c.beamsBroken, c.deformation, minY(c));
+            for (int k = 0; k < d.nWheels; ++k) printf(" %.0fN s%.1f", c.wLoad[k], c.wSlip[k]);
+            printf("\n");
+        }
+    }
+    printf("replay: speed %.1f km/h, bent %d, broken %d, plastic %.2f m, dead %d\n", c.speed * 3.6f, c.beamsDeformed, c.beamsBroken, c.deformation, c.dead);
+    sb::carFree(c);
+    sb::defFree(d);
+}
+
 int main(int argc, char** argv) {
+    if (getenv("SB_GRID") && argc > 1) {
+        replayGrid(argv[1], getenv("SB_GRID"), getenv("SB_AT") ? getenv("SB_AT") : "0 0 0 0");
+        return gFail ? 1 : 0;
+    }
     testDihedral();
     testBox();
     if (argc > 1) testReal(argv[1], argc > 2 ? argv[2] : nullptr);

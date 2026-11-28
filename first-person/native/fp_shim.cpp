@@ -1156,7 +1156,10 @@ void carFireLights(FakeBridge* bridge) {
     }
 }
 }  // namespace
-bool gDriving() { return drv::gDrive >= 0; }
+int gSbDrive = -1;  // the soft-body car the player drives (native/softbody_glue.h), or -1
+double gSbStepAt;   // when the last physics step ran
+// In a car: one of the level's (drv::gDrive) or a soft-body one.
+bool gDriving() { return drv::gDrive >= 0 || gSbDrive >= 0; }
 #include "fx_gl.h"
 #include "line_gl.h"
 #include "snow_particles.h"
@@ -1190,6 +1193,15 @@ void snowFrame(void* particles, float dt) {
 }
 
 namespace {
+
+// native/softbody_glue.h (included further down, after h_readAsset)
+namespace sbg {
+inline void frame(void* phys, void* sc, float dt);
+inline bool chaseCam(float dt);
+inline void flush(void* app);
+inline void explode(const Vec3& at, float size);
+inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool fast, double dt, bool* tap);
+}  // namespace sbg
 
 // ---- FIRE button and touch routing ----------------------------------------
 int gWinW, gWinH;
@@ -2073,8 +2085,11 @@ void h_physStep(void* phys, void* scene, float dt) {
     if (gModBeforeStep) gModBeforeStep(dt);
     o_physStep(phys, scene, dt);
     drv::after(phys, scene, dt);
+    sbg::frame(phys, scene, dt);
+    gSbStepAt = nowSec();
     drv::carFrame(dt);
     chaseCam(dt);
+    sbg::chaseCam(dt);
     gPerf.addMs(Perf::PHYS, t0);
     const double ts = nowSec();
     movingShadows(phys, scene, dt);
@@ -2320,7 +2335,7 @@ void netTick() {
         gMp.setLocal(fp, atan2f(f.x, f.z), asinf(fmaxf(-1.0f, fminf(1.0f, f.y))), gAnim.tool, gDead ? 1 : 0);
         float cp[3] = {}, cq[4] = {0, 0, 0, 1}, cv[3] = {}, steer = 0;
         int driving = -1;
-        if (gDriving() && gPhysScene) {
+        if (drv::gDrive >= 0 && gPhysScene) {  // soft-body cars are not shared
             const car::Car& c = drv::gW.cars[drv::gDrive];
             car::V3 p = car::chassisPos(gPhysScene, c);
             car::Q q = car::chassisQ(gPhysScene, c);
@@ -2559,6 +2574,7 @@ void explosionAt(void* app, const Vec3& pos, float size, bool mine, int cause) {
         cs::explosion(gShake, len(Vec3{pos.x - e.x, pos.y - e.y, pos.z - e.z}), size);
     }
     if (mine) explosionDamage(pos, size, cause);  // others' bombs: their phone does the damage
+    sbg::explode(pos, size);  // e_explode is the engine's own: the App::explode hook does not see it
     if (e_explode) e_explode(app, &pos, size);
 }
 
@@ -2694,6 +2710,7 @@ bool driveFrame(void* cam, float mx, float my, bool up, bool down, bool fast, fl
     const void* scene = gPhysScene;
     bool tap = gDriveTap;
     gDriveTap = false;
+    if (sbg::driveFrame(cam, lx, ly, up, down, fast, dt, &tap)) return true;  // in a soft-body car
     if (!scene || !drv::gW.n) { drv::gDrive = drv::gNear = -1; return false; }
     if (!gDriving()) {
         drv::gNear = gDead || gUiCapture ? -1 : car::nearest(drv::gW, scene, drv::v(bodyFeet()), 2.0f);
@@ -2762,7 +2779,7 @@ float gCamTargetY;
 void chaseCam(float dt) {
     void* cam = gCam;
     const void* scene = gPhysScene;
-    if (!cam || !gActive || !gDriving() || !scene) return;
+    if (!cam || !gActive || drv::gDrive < 0 || !scene) return;
     float fdt = dt > 0 ? fminf(dt, 0.1f) : 0.0f;
     double now = nowSec();
     car::Car& c = drv::gW.cars[drv::gDrive];
@@ -2883,6 +2900,7 @@ void h_updateShooting(void* app, int w, int h, float fovDeg) {
     }
     updateRockets(app, fdt);
     drv::flushSpawns(app);
+    sbg::flush(app);
     drv::flushBooms(app);
     for (int i = 0; i < kKeyBtns; ++i) {  // the HUD's key buttons, for this frame of the scripts
         KeyBtn& b = gKeyBtn[i];
@@ -3265,7 +3283,6 @@ void spawnEntry(lua_State* L, int i, const char* key, const char* name, const ch
 }
 bool modFilesDir(char* out, size_t n);
 #include "mod_glue.h"
-extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) { return modrt::debugCommand(cmd); }
 // A mod's sound files: the engine asks PlatformFile::readAsset for "fpmod/<mod>/<path>"
 // (modrt::wLoadSound names them "data/fpmod/..."); its fonts and images for "ui/fpmod/<mod>/<path>"
 // (modrt::modUiPath names them "fpmod/...", the engine's Ui adds "ui/"). Served from the mod's kept ZIP.
@@ -3300,6 +3317,11 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
         return true;
     }
     return o_readAsset(name, out);
+}
+#include "softbody_glue.h"
+// The harness: "sb ..." for the soft-body cars, anything else for the mods.
+extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
+    return !strncmp(cmd, "sb ", 3) ? sbg::debugCommand(cmd + 3) : modrt::debugCommand(cmd);
 }
 // The engine's line pass (shot tracers), every frame inside the 3D render with the scene's depth
 // buffer and view: the mod scripts' DrawLine / DebugLine lines are drawn right after it.
@@ -3340,6 +3362,7 @@ int lua_FpSpawnCatalog(lua_State* L) {
         spawnEntry(L, ++n, key, drv::spawnName(i), spawnCategory(i), "Built-in", false);
     }
     n = spawnModEntries(L, n);
+    n = sbg::catalogEntries(L, n);
     l_pushnumber(L, drv::gW.n < car::kMaxSpawned ? car::kMaxSpawned - drv::gW.n : 0);
     l_pushstring(L, nowSec() - drv::gSpawnMsgAt < 3.0 ? drv::gSpawnMsg : "");
     return 3;
@@ -3350,6 +3373,7 @@ int lua_FpSpawnItem(lua_State* L) {
     bool ok = false;
     if (key && !strncmp(key, "car:", 4)) ok = spawnCarIndex(atoi(key + 4) - 1);
     else if (key && !strncmp(key, "mod:", 4)) ok = spawnModItem(key + 4);
+    else if (key && !strncmp(key, "sb:", 3)) ok = sbg::requestSpawn(atoi(key + 3));
     snprintf(modrt::gLastSpawn, sizeof modrt::gLastSpawn, "%s %s", key ? key : "?", ok ? "ok" : "refused");
     l_pushboolean(L, ok);
     return 1;
@@ -3357,13 +3381,22 @@ int lua_FpSpawnItem(lua_State* L) {
 // FpVehicle() -> state ("none" | "near" | "nearride" | "driving" | "riding"),
 // speed in km/h, the car's health (0-100), whether its hood is on fire.
 int lua_FpVehicle(lua_State* L) {
-    int ci = gDriving() ? drv::gDrive : drv::gNear;
+    const char* sst;
+    float skmh, shealth;
+    if (drv::gDrive < 0 && sbg::vehicleState(&sst, &skmh, &shealth)) {
+        l_pushstring(L, sst);
+        l_pushnumber(L, skmh);
+        l_pushnumber(L, shealth);
+        l_pushboolean(L, false);
+        return 4;
+    }
+    int ci = drv::gDrive >= 0 ? drv::gDrive : drv::gNear;
     const car::Car* c = ci >= 0 && ci < drv::gW.n ? &drv::gW.cars[ci] : nullptr;
     const char* st = "none";
-    if (gDriving()) st = drv::gSeat == 0 ? "driving" : "riding";
+    if (drv::gDrive >= 0) st = drv::gSeat == 0 ? "driving" : "riding";
     else if (c) st = drv::gNearSeat == 0 ? "near" : "nearride";
     l_pushstring(L, st);
-    l_pushnumber(L, gDriving() && c ? fabsf(c->speed) * 3.6f : 0.0f);
+    l_pushnumber(L, drv::gDrive >= 0 && c ? fabsf(c->speed) * 3.6f : 0.0f);
     l_pushnumber(L, c ? c->health : 100.0f);
     l_pushboolean(L, c && c->burning >= 0);
     return 4;
@@ -4047,6 +4080,8 @@ __attribute__((constructor)) void init() {
     sym(core, "_ZN10VoxelStore9evictionsEv", e_storeEvictions);
     sym(core, "_ZN8Es2Scene9addShapesERK9SceneDataRKNSt6__ndk16vectorIiNS3_9allocatorIiEEEE", drv::e_es2AddShapes);
     sym(core, "_ZN13VoxelRenderer9addShapesERK9SceneDataRKNSt6__ndk16vectorIiNS3_9allocatorIiEEEE", drv::e_voxAddShapes);
+    sym(core, "_ZN13VoxelRenderer11uploadShapeERK9SceneDatai", sbg::e_voxUpload);
+    sym(core, "_ZN8Es2Scene10buildShapeERK9SceneDatai", sbg::e_es2Build);
     mv::ray = rayMove;
     sym(core, "_ZNK9ShapeGrid8queryBoxERK4Vec3S2_RNS_7ScratchE", e_queryBoxScratch);
     sym(core, "_ZNK9ShapeGrid15ensureLooseGridEv", e_ensureLoose);
@@ -4127,6 +4162,7 @@ __attribute__((constructor)) void init() {
         {"_ZN3App12guardedCarveERK4Vec3fffibRi", (void*)h_guardedCarve, (void**)&o_guardedCarve},
         {"_ZN5Audio9playSoundERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEf", (void*)h_playSound, (void**)&o_playSound},
         {"_ZN3App14stepFireSystemEv", (void*)h_stepFire, (void**)&o_stepFire},
+        {"_ZN3App7explodeERK4Vec3f", (void*)h_explode, (void**)&o_explode},
         {"_ZN15ParticleSystems9integrateEf", (void*)h_integrate, (void**)&o_integrate},
         {"_Z16drawTouchOverlayR2UiRK13TouchControlsRK10TouchFrameb", (void*)h_drawTouchOverlay, (void**)&o_drawTouchOverlay},
         {"_Z15drawTouchButtonR2UiRK15TouchButtonGeomPKcbf", (void*)h_drawTouchButton, (void**)&o_drawTouchButton},
