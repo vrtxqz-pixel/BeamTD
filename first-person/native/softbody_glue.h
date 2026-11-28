@@ -1,26 +1,20 @@
 // Soft-body cars in the running game (included by fp_shim.cpp inside its namespace, after
-// h_readAsset): native/softbody.h's cars made of engine voxel shapes.
+// h_readAsset): native/softbody.h's cars, drawn as BeamNG's own meshes by native/softbody_gl.h.
 //
 // A car is spawned from a .sbc (tools/beam_convert.py): bundled ones are listed in the APK's
 // assets/softbody/cars.txt ("file.sbc|Name" per line) and read through the engine's own asset
-// reader; the player's own sit in files/softbody/*.sbc. Its look is one static engine body holding
-// a voxel shape per piece and per wheel, in the car's palette, made the way spawn mods make theirs
-// (spawnDebrisBodies lending shape 0), kept out of collisions (skipPair), out of carving and out of
-// the ray grid (moved away while the grid is rebuilt), and posed every frame from the nodes;
-// pieces that dented are written back and re-uploaded (VoxelRenderer::uploadShape /
-// Es2Scene::buildShape; 64-bit, unpacked voxel store). The world the car hits is a voxel grid
-// sampled once a frame from the level's shapes around it; hard hits carve what they hit and push
-// loose bodies. Driving uses the vehicle controls (GAS, BRAKE, STOP, < >) and a chase camera.
-// Single player only: other phones do not see these cars.
+// reader; the player's own sit in files/softbody/*.sbc. It is not an engine body: its nodes collide
+// with a voxel grid sampled once a frame from the level's shapes around it; hard hits carve what they
+// hit and push loose bodies. Its look is its BeamNG mesh, bent on the GPU from the nodes and drawn
+// into the engine's G-buffer (or forward with the mesh renderer). Driving uses the vehicle controls
+// (GAS, BRAKE, STOP, < >) and a chase camera. Single player only: other phones do not see these cars.
 #include "softbody.h"
+#include "softbody_gl.h"
 
 namespace sbg {
 
-typedef void (*UploadShapeFn)(void* renderer, const void* scene, int shape);
-UploadShapeFn e_voxUpload;  // VoxelRenderer::uploadShape
-UploadShapeFn e_es2Build;   // Es2Scene::buildShape
-
 const int kMaxCars = 3, kMaxCat = 24;
+static_assert(kMaxCars <= sbgl::kMaxCarsGl && kMaxCat <= sbgl::kMaxDefs, "softbody_gl.h sizes");
 struct Entry { char file[160]; char name[64]; bool asset; };
 Entry gCat[kMaxCat];
 int gNCat;
@@ -32,18 +26,15 @@ struct Slot {
     bool used;
     int cat;
     sb::Car car;
-    int* shape;     // pieces, then wheels (-1: a wheel without a shape)
-    int nShape;
-    int body;
     bool driven;
 };
 Slot gCars[kMaxCars];
 const void* gScene;
-uint8_t gOwn[1 << 16];
 struct Req { int cat; float x, z, fx, fz, yaw, room; };  // room: how much further the view is clear
 Req gReq[2];
 int gNReq;
 char gMsg[96] = "";
+char gLoadErr[128] = "That car could not be read";
 double gMsgAt = -1;
 int gNear = -1;
 // controls while driving (driveFrame), and the harness's autopilot ("sb drive")
@@ -60,7 +51,6 @@ int gGridShape[4096];
 int gNGridShape;
 double gStepMs, gGridMs, gPoseMs;
 int gGridSeen, gGridRead, gGridSolid;  // the last grid: shapes in its box, of them read, solid cells
-int gUploads;
 float gFitGround;  // the last fit check: the ground it found, the level cells inside the car (-1: none checked)
 int gFitInside;
 
@@ -153,89 +143,21 @@ inline bool loadDef(int ci) {
     char* data = gCat[ci].asset ? readAssetFile(gCat[ci].file, &n) : readDiskFile(gCat[ci].file, &n);
     char err[128] = "";
     gDefOk[ci] = data && sb::defLoad(gDefs[ci], (const uint8_t*)data, n, err, sizeof err);
-    if (!gDefOk[ci]) LOG("soft-body car %s: %s", gCat[ci].file, data ? err : "cannot read it");
+    if (!gDefOk[ci]) {
+        LOG("soft-body car %s: %s", gCat[ci].file, data ? err : "cannot read it");
+        // a car converted before version 2 (voxels): the player is told to convert it again
+        snprintf(gLoadErr, sizeof gLoadErr, "%s", data ? err : "That car could not be read");
+    }
     free(data);
     return gDefOk[ci];
 }
 
-// ---- engine shapes ---------------------------------------------------------------------------------
+// ---- spawning ----------------------------------------------------------------------------------------
 inline void* physics() { return drv::gPhys ? drv::gPhys : gPhysLast; }
 
-inline void setPose(char* sh, sb::V3 p, sb::Q q, const int* dims, float scale) {
-    memcpy(sh, &p, 12);
-    memcpy(sh + 0xc, &q, 16);
-    // world box for culling: the grid's 8 corners
-    sb::V3 lo = sb::v3(1e30f, 1e30f, 1e30f), hi = sb::v3(-1e30f, -1e30f, -1e30f);
-    for (int k = 0; k < 8; ++k) {
-        sb::V3 c = sb::v3((k & 1) ? dims[0] * scale : 0, (k & 2) ? dims[1] * scale : 0, (k & 4) ? dims[2] * scale : 0);
-        sb::V3 w = p + sb::qrot(q, c);
-        lo = sb::v3(fminf(lo.x, w.x), fminf(lo.y, w.y), fminf(lo.z, w.z));
-        hi = sb::v3(fmaxf(hi.x, w.x), fmaxf(hi.y, w.y), fmaxf(hi.z, w.z));
-    }
-    float* box = (float*)(sh + car::kShAabb);
-    memcpy(box, &lo, 12);
-    memcpy(box + 3, &hi, 12);
-}
-
-// One engine shape with these voxels at this pose, on its own new body (spawnDebrisBodies), in
-// palette pal at voxel size scale. Returns the shape index (-1 on failure) and its body.
-inline int makeShape(void* sc, const uint8_t* vox, const int* dims, sb::V3 p, sb::Q q, float scale, int pal, int* bodyOut) {
-    const car::Api& a = drv::gApi;
-    size_t cells = (size_t)dims[0] * dims[1] * dims[2];
-    int64_t count = 0;
-    for (size_t k = 0; k < cells; ++k) count += vox[k] != 0;
-    if (!count) {
-        // an empty piece still gets a shape (it may fill when the car bends): one voxel in the middle
-        static uint8_t one[1] = {0};
-        (void)one;
-    }
-    uint8_t* copy = (uint8_t*)malloc(cells ? cells : 1);
-    if (!copy) return -1;
-    memcpy(copy, vox, cells);
-    if (!count) { copy[cells / 2] = 1; count = 1; }
-    char* src = car::shape(sc, 0);
-    unsigned char saved[0x30];
-    memcpy(saved, src, 0x30);
-    memcpy(src, &p, 12);
-    memcpy(src + 0xc, &q, 16);
-    memcpy(src + modrt::kShScale, &scale, 4);
-    memcpy(src + modrt::kShPal, &pal, 4);
-    alignas(16) unsigned char piece[0x40] = {};
-    *(int*)piece = 0;
-    memcpy(piece + car::kPcDims, dims, 12);
-    unsigned char* vv[3] = {copy, copy + cells, copy + cells};
-    memcpy(piece + car::kPcVox, vv, sizeof vv);
-    memcpy(piece + car::kPcCount, &count, 8);
-    unsigned char* pv[3] = {piece, piece + car::kPieceSz, piece + car::kPieceSz};
-    car::IntVec outS, outB;
-    a.spawnDebris(sc, pv, &outS, &outB);
-    memcpy(car::shape(sc, 0), saved, 0x30);
-    free(copy);
-    int si = -1;
-    if (outS.n() == 1 && outB.n() == 1) { si = outS.b[0]; *bodyOut = outB.b[0]; }
-    if (outS.b) a.freeMem(outS.b);
-    if (outB.b) a.freeMem(outB.b);
-    return si;
-}
-
-inline void hideShape(void* sc, int si) {
-    char* sh = car::shape(sc, si);
-    if (!sh) return;
-    sb::V3 far = sb::v3(0, -20000, 0);
-    int one[3] = {1, 1, 1};
-    setPose(sh, far, sb::Q{0, 0, 0, 1}, one, 0.1f);
-    if (gApp && !*((unsigned char*)gApp + drv::kAppUseEs2) && modrt::e_retireShape) modrt::e_retireShape((char*)gApp + drv::kAppVoxR, si);
-}
-
-inline void freeSlot(Slot& s, bool hide) {
-    void* sc = gPhysScene;
-    if (hide && sc == gScene)
-        for (int i = 0; i < s.nShape; ++i)
-            if (s.shape[i] >= 0) hideShape(sc, s.shape[i]);
-    for (int i = 0; i < s.nShape; ++i)
-        if (s.shape[i] >= 0 && s.shape[i] < (1 << 16)) gOwn[s.shape[i]] = 0;
+inline void freeSlot(Slot& s, bool) {
     if (s.driven && gSbDrive >= 0) gSbDrive = -1;
-    free(s.shape);
+    if (&s >= gCars && &s < gCars + kMaxCars) sbgl::release((int)(&s - gCars));
     sb::carFree(s.car);
     s = Slot();
 }
@@ -243,9 +165,8 @@ inline void freeSlot(Slot& s, bool hide) {
 inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     void* sc = gPhysScene;
     void* phys = physics();
-    const car::Api& a = drv::gApi;
-    if (!sc || !phys || !app || !a.spawnDebris || !a.addBody || !a.freeMem || !a.gridBuild || !car::shape(sc, 0)) { say("Not in a level"); return -1; }
-    if (!loadDef(ci)) { say("That car could not be read"); return -1; }
+    if (!sc || !phys || !app || !car::shape(sc, 0)) { say("Not in a level"); return -1; }
+    if (!loadDef(ci)) { say(gLoadErr); return -1; }
     if (gScene != sc) {
         for (Slot& s : gCars) if (s.used) freeSlot(s, false);
         gScene = sc;
@@ -258,71 +179,9 @@ inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     const sb::Def& d = gDefs[ci];
     if (!sb::carInit(s.car, d, at, yaw)) { say("Out of memory"); return -1; }
     sb::visuals(s.car);
-    s.nShape = d.nPieces + d.nWheels;
-    s.shape = (int*)malloc(sizeof(int) * (size_t)s.nShape);
-    if (!s.shape) { sb::carFree(s.car); s = Slot(); say("Out of memory"); return -1; }
-    int pal = modrt::palette(d.palette);
-    if (pal < 0) { freeSlot(s, false); say("No palette left for the car"); return -1; }
-    int mainBody = -1;
-    int made[4096];
-    int nMade = 0;
-    for (int i = 0; i < s.nShape; ++i) {
-        s.shape[i] = -1;
-        int body = -1, si = -1;
-        if (i < d.nPieces) {
-            const sb::PieceState& ps = s.car.piece[i];
-            si = makeShape(sc, ps.vox, d.pieces[i].dims, ps.pos, ps.q, d.voxel, pal, &body);
-        } else {
-            int w = i - d.nPieces;
-            if (d.wheels[w].shape < 0) continue;
-            si = makeShape(sc, d.wshape[w].vox, d.wshape[w].dims, s.car.wPos[w], s.car.wQ[w], d.voxel, pal, &body);
-        }
-        if (si < 0) continue;
-        s.shape[i] = si;
-        char* shp = car::shape(sc, si);
-        float dens = 1.0f;
-        memcpy(shp + modrt::kShDensity, &dens, 4);
-        shp[modrt::kShNoCarve] = 1;  // App::carve and damageScene skip it
-        if (si < (1 << 16)) { modrt::gNoColShape[si] = 1; gOwn[si] = 1; }
-        if (mainBody < 0) {
-            mainBody = body;
-            car::body(sc, body)[modrt::kBodyDyn] = 0;
-        } else {
-            char* b = car::body(sc, mainBody);
-            int* slotp = (int*)modrt::evecGrow(modrt::evec(b, modrt::kBodyShapes), sizeof(int));
-            if (slotp) *slotp = si;
-            *(int*)(shp + car::kShBody) = mainBody;
-            modrt::EVec* ov = modrt::evec(car::body(sc, body), modrt::kBodyShapes);
-            ov->e = ov->b;
-            car::body(sc, body)[modrt::kBodyDyn] = 0;
-        }
-        if (nMade < 4096) made[nMade++] = si;
-    }
-    if (mainBody < 0) { freeSlot(s, false); say("The car has no shapes"); return -1; }
-    s.body = mainBody;
-    a.addBody(phys, sc, mainBody);
-    // out of the ray grid: rebuilt with the car's shapes far away, then put back
-    for (int k = 0; k < nMade; ++k) {
-        char* sh = car::shape(sc, made[k]);
-        sb::V3 far = sb::v3(0, -20000, 0);
-        int one[3] = {1, 1, 1};
-        setPose(sh, far, sb::Q{0, 0, 0, 1}, one, 0.1f);
-    }
-    a.gridBuild((char*)sc + car::kSdGrid, sc, 8.0f);
-    for (int i = 0; i < s.nShape; ++i) {
-        if (s.shape[i] < 0) continue;
-        char* sh = car::shape(sc, s.shape[i]);
-        if (i < d.nPieces) setPose(sh, s.car.piece[i].pos, s.car.piece[i].q, d.pieces[i].dims, d.voxel);
-        else setPose(sh, s.car.wPos[i - d.nPieces], s.car.wQ[i - d.nPieces], d.wshape[i - d.nPieces].dims, d.voxel);
-    }
-    modrt::uploadPalettes();
-    const int* sv[3] = {made, made + nMade, made + nMade};
-    bool es2 = *((unsigned char*)app + drv::kAppUseEs2) != 0;
-    if (es2 && drv::e_es2AddShapes) drv::e_es2AddShapes((char*)app + drv::kAppEs2, sc, sv);
-    if (!es2 && drv::e_voxAddShapes) drv::e_voxAddShapes((char*)app + drv::kAppVoxR, sc, sv);
     s.used = true;
     s.cat = ci;
-    LOG("soft-body car %s spawned: %d shapes, %d nodes, %d beams", d.name, nMade, d.nNodes, d.nBeams);
+    LOG("soft-body car %s spawned: %d triangles, %d nodes, %d beams", d.name, d.nIdx / 3, d.nNodes, d.nBeams);
     return slot;
 }
 
@@ -335,7 +194,7 @@ inline void sampleLevel(void* sc, const float* org, const int* dims, float cell,
     size_t ns = shapes.n(car::kShapeSz);
     const car::Api& a = drv::gApi;
     for (size_t si = 0; si < ns; ++si) {
-        if (si < (1u << 16) && (gOwn[si] || modrt::gNoColShape[si] || modrt::gHidden[si])) continue;
+        if (si < (1u << 16) && (modrt::gNoColShape[si] || modrt::gHidden[si])) continue;
         char* sh = shapes.b + si * car::kShapeSz;
         const float* box = (const float*)(sh + car::kShAabb);
         if (box[3] < glo[0] || box[0] > ghi[0] || box[4] < glo[1] || box[1] > ghi[1] || box[5] < glo[2] || box[2] > ghi[2]) continue;
@@ -438,48 +297,6 @@ inline bool dumpGrid(const float* lo, const float* hi, const char* path) {
     return ok;
 }
 
-// ---- every physics step --------------------------------------------------------------------------------
-inline void writeShapes(Slot& s, void* sc) {
-    const sb::Def& d = *s.car.d;
-    bool es2 = gApp && *((unsigned char*)gApp + drv::kAppUseEs2) != 0;
-    bool canWrite = car::k64 && e_storeModeNow && e_storeModeNow() == 0 && (es2 ? e_es2Build != nullptr : e_voxUpload != nullptr);
-    const car::Api& a = drv::gApi;
-    for (int i = 0; i < s.nShape; ++i) {
-        int si = s.shape[i];
-        char* sh = si >= 0 ? car::shape(sc, si) : nullptr;
-        if (!sh) continue;
-        if (i < d.nPieces) {
-            sb::PieceState& ps = s.car.piece[i];
-            setPose(sh, ps.pos, ps.q, d.pieces[i].dims, d.voxel);
-            if (ps.dirty && canWrite && gUploads < 24) {
-                const int* dims = d.pieces[i].dims;
-                size_t cells = (size_t)dims[0] * dims[1] * dims[2];
-                alignas(16) unsigned char scope[64] = {};
-                if (a.voxScope) a.voxScope(scope, sh);
-                car::Span v = car::span(sh, car::kShVox);
-                if (v.n(1) == cells) {
-                    memcpy(v.b, ps.vox, cells);
-                    if (!ps.count) v.b[cells / 2] = 1;  // never an empty shape
-                    int64_t cnt = ps.count ? ps.count : 1;
-                    memcpy(sh + modrt::kShCount, &cnt, 8);
-                    ps.dirty = false;
-                    ++gUploads;
-                }
-                if (a.voxScopeEnd) a.voxScopeEnd(scope);
-                if (!ps.dirty) {
-                    if (es2) e_es2Build((char*)gApp + drv::kAppEs2, sc, si);
-                    else e_voxUpload((char*)gApp + drv::kAppVoxR, sc, si);
-                }
-            } else if (!canWrite) {
-                ps.dirty = false;  // drawn as the rigid pieces only
-            }
-        } else {
-            int w = i - d.nPieces;
-            setPose(sh, s.car.wPos[w], s.car.wQ[w], d.wshape[w].dims, d.voxel);
-        }
-    }
-}
-
 inline void impacts(Slot& s, void* sc, void* phys) {
     sb::Impact im[sb::kMaxImpacts];
     int n = sb::takeImpacts(s.car, im, sb::kMaxImpacts);
@@ -513,7 +330,6 @@ inline void frame(void* phys, void* sc, float dt) {
         for (Slot& s : gCars) if (s.used) freeSlot(s, false);
         gScene = nullptr;
     }
-    gUploads = 0;
     double now = nowSec();
     for (int i = 0; i < kMaxCars; ++i) {
         Slot& s = gCars[i];
@@ -539,7 +355,6 @@ inline void frame(void* phys, void* sc, float dt) {
             continue;
         }
         sb::visuals(c);
-        writeShapes(s, sc);
         impacts(s, sc, phys);
         double t3 = nowSec();
         gGridMs = (t1 - t0) * 1000;
@@ -630,7 +445,7 @@ inline void flush(void* app) {
     gNReq = 0;
     for (int i = 0; i < n; ++i) {
         const Req& r = gReq[i];
-        if (!loadDef(r.cat)) { say("That car could not be read"); continue; }
+        if (!loadDef(r.cat)) { say(gLoadErr); continue; }
         const float along[6] = {0, 1.5f, 0, 0, -0.8f, 3.0f}, side[6] = {0, 0, 1.6f, -1.6f, 0, 0};
         float searchTop = bodyFeet().y + 4.0f;
         sb::V3 at;
@@ -872,6 +687,9 @@ inline const char* debugCommand(const char* cmd) {
     } else if (!strncmp(cmd, "drive ", 6)) {
         gAuto = sscanf(cmd + 6, "%f %f %f", &gAutoT, &gAutoS, &gAutoB) >= 2;
         snprintf(out, sizeof out, "autopilot %d: throttle %.2f steer %.2f brake %.2f", gAuto, gAutoT, gAutoS, gAutoB);
+    } else if (!strncmp(cmd, "shadow ", 7)) {
+        sbgl::gShadowOn = atoi(cmd + 7) != 0;
+        snprintf(out, sizeof out, "contact shadow %s", sbgl::gShadowOn ? "on" : "off");
     } else if (!strcmp(cmd, "auto off")) {
         gAuto = false;
         snprintf(out, sizeof out, "autopilot off");
@@ -923,9 +741,9 @@ inline const char* debugCommand(const char* cmd) {
                 int cc[3];
                 if (gWorld.cells && gWorld.atP(sb::nodeP(c, k), cc)) ++inside;
             }
-            int n = snprintf(out, sizeof out, "car%d at %.2f %.2f %.2f heading %.1f speed %.1f km/h gear %d rpm %.0f bent %d broken %d plastic %.2f m asleep %d grid %.2f step %.2f pose %.2f ms uploads %d driven %d",
+            int n = snprintf(out, sizeof out, "car%d at %.2f %.2f %.2f heading %.1f speed %.1f km/h gear %d rpm %.0f bent %d broken %d plastic %.2f m asleep %d grid %.2f step %.2f pose %.2f ms drawn %d tris %d driven %d",
                              ci, c.origin.x, c.origin.y, c.origin.z, atan2f(c.fwd.x, c.fwd.z) * 57.29578f, c.speed * 3.6f, c.gear - 1, c.rpm, c.beamsDeformed,
-                             c.beamsBroken, c.deformation, c.asleep, gGridMs, gStepMs, gPoseMs, gUploads, gSbDrive == ci);
+                             c.beamsBroken, c.deformation, c.asleep, gGridMs, gStepMs, gPoseMs, sbgl::gDrawn, sbgl::gTris, gSbDrive == ci);
             if (n > 0 && n < (int)sizeof out)
                 snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d", sqrtf(v2max), fast, c.x[fast], c.y[fast], c.z[fast], inside);
         } else {
@@ -971,9 +789,9 @@ inline const char* debugCommand(const char* cmd) {
                     const float* box = (const float*)(sh + car::kShAabb);
                     sb::V3 p = sb::v3(ro.x, ro.y - dist - 0.03f, ro.z);
                     sb::V3 l = sb::qrot(sb::qconj(sq), p - sp) * (1.0f / scale);
-                    n += snprintf(out + n, sizeof out - n, " dims %d %d %d scale %.3f pos %.2f %.2f %.2f q %.2f %.2f %.2f %.2f box %.1f %.1f %.1f %.1f %.1f %.1f local %.1f %.1f %.1f own %d nocol %d hid %d",
+                    n += snprintf(out + n, sizeof out - n, " dims %d %d %d scale %.3f pos %.2f %.2f %.2f q %.2f %.2f %.2f %.2f box %.1f %.1f %.1f %.1f %.1f %.1f local %.1f %.1f %.1f nocol %d hid %d",
                                   sd[0], sd[1], sd[2], scale, sp.x, sp.y, sp.z, sq.x, sq.y, sq.z, sq.w, box[0], box[1], box[2], box[3], box[4], box[5],
-                                  l.x, l.y, l.z, hs < (1 << 16) ? gOwn[hs] : -1, hs < (1 << 16) ? modrt::gNoColShape[hs] : -1, hs < (1 << 16) ? (int)modrt::gHidden[hs] : -1);
+                                  l.x, l.y, l.z, hs < (1 << 16) ? modrt::gNoColShape[hs] : -1, hs < (1 << 16) ? (int)modrt::gHidden[hs] : -1);
                 }
             }
         }
@@ -982,6 +800,36 @@ inline const char* debugCommand(const char* cmd) {
     }
     LOG("sb %s -> %s", cmd, out);
     return out;
+}
+
+// ---- drawing (native/softbody_gl.h) ------------------------------------------------------------
+inline void drawCars(bool forward, const float* vp, const float* stable, const float* old, const float* light) {
+    bool any = false;
+    for (int i = 0; i < kMaxCars; ++i) any = any || gCars[i].used;
+    if (!any && !sbgl::gNDead) {
+        sbgl::gDrawn = sbgl::gTris = 0;
+        return;
+    }
+    sbgl::Frame f;
+    if (!sbgl::begin(f, forward, vp, stable, old, light, gSwaps)) return;
+    for (int i = 0; i < kMaxCars; ++i)
+        if (gCars[i].used && gDefOk[gCars[i].cat]) sbgl::drawSlot(f, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car);
+    sbgl::end(f);
+}
+
+// After VoxelRenderer::render: the G-buffer is bound with the world in it.
+inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old) {
+    GLint fb = 0, db = GL_NONE;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    glGetIntegerv(GL_DRAW_BUFFER0, &db);
+    if (!fb || db == GL_NONE) return;  // not the G-buffer
+    const Mat4Ret vp = h_viewProj(cam, w, h, fov);
+    drawCars(false, vp.m, (const float*)stable, (const float*)old, nullptr);
+}
+
+// Before the mesh renderer's particles: its scene target is bound, depth and all.
+inline void drawForward(const void* vp, const void* light) {
+    drawCars(true, (const float*)vp, (const float*)vp, (const float*)vp, (const float*)light);
 }
 
 }  // namespace sbg

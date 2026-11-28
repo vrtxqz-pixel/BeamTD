@@ -10,11 +10,11 @@
 // its inward speed, with Coulomb friction along the face. Hard hits are reported (impacts) for the
 // caller to carve and to push the bodies they hit.
 //
-// The look is BeamNG's meshes as voxels bound to nodes (three nodes and coefficients each, like a
-// flexbody vertex), split into pieces: every frame each piece gets the rigid pose that best fits
-// its nodes, and a piece whose voxels have moved off their cells in that pose is voxelized again
-// (dirty) for the caller to upload, so the engine draws dents as they happen. Wheels are one
-// voxel shape each, posed from the hub nodes and their spin.
+// The look is BeamNG's own meshes and textures (version 2: the MSH1 section below), every vertex
+// bound to three nodes like a flexbody vertex, bent on the GPU from the node positions each frame
+// (native/softbody_gl.h), so panels dent and tear as the structure does. Version 1's voxel-piece
+// fields and code (PieceDef, visuals' re-voxelizing) remain but are empty for a version 2 car; the
+// mesh's wheel poses come from renderNodes.
 //
 // Engine independent (tools/test_softbody.cpp); fp_shim.cpp glues it to the engine
 // (native/softbody_glue.h). No C++ library: malloc/free and plain arrays.
@@ -109,6 +109,23 @@ static_assert(sizeof(SlideDef) == 32, "sbc layout");
 struct WheelShape { int32_t dims[3]; float centre[3]; const uint8_t* vox; };
 const int kMaxWheels = 16, kMaxTorque = 64, kMaxGears = 16;
 
+// ---- the look (version 2: the MSH1 section, tools/beam_render.py) ----
+// A vertex: three nodes and coefficients, p = n0 + c0 e1 + c1 e2 + c2 e3 (e1 = n1 - n0, e2 = n2 - n0,
+// e3 = (e1 x e2) / sqrt|e1 x e2|), and the normal covector m (snorm16): the normal is
+// m0 (e2 x e3) + m1 (e3 x e1) + m2 (e1 x e2). Nodes past the car's are the wheels' pseudo-nodes:
+// wheel w's hub centre, centre + axle, centre + spoke at nNodes + 3w, +1, +2 (renderNodes).
+struct MeshVert { uint16_t n[3], pad; float c[3]; int16_t m[3], pad2; float uv[2]; };
+// tex: -1 none; flags 1 glass (alpha: opacity), 2 cutout (alpha < 0.5: hole), 4 paint (alpha: how
+// much is paint), 8 two-sided (BeamNG's doubleSided; every other material's back faces are culled,
+// as BeamNG draws them); colour multiplies the texture (sRGB-like, as BeamNG's); base and paint:
+// reflectivity, shininess, metallic, emissive (the engine's material channels), mixed by the paint alpha.
+struct MeshMat { int32_t tex; uint32_t flags; float colour[4], base[4], paint[4]; };
+struct SubMesh { uint32_t first, count, mat, wheel; };  // wheel 0xFFFFFFFF: the body
+struct MeshTex { int w, h, format, levels; const uint8_t* data[14]; uint32_t size[14]; };
+enum { MAT_GLASS = 1, MAT_CUTOUT = 2, MAT_PAINT = 4, MAT_TWO_SIDED = 8 };
+const uint32_t kEtc2Srgba = 0x9279;  // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
+static_assert(sizeof(MeshVert) == 36 && sizeof(MeshMat) == 56 && sizeof(SubMesh) == 16, "sbc layout");
+
 struct Def {
     uint8_t* blob = nullptr;  // the file, owned; the arrays point into it
     char name[64] = "";
@@ -131,10 +148,17 @@ struct Def {
     const FitDef* fit = nullptr;
     const PointDef* points = nullptr;
     WheelShape wshape[kMaxWheels] = {};
+    int nTex = 0, nMat = 0, nVert = 0, nIdx = 0, nSub = 0;
+    MeshTex* tex = nullptr;  // owned
+    const MeshMat* mats = nullptr;
+    const MeshVert* verts = nullptr;
+    const uint32_t* idx = nullptr;
+    const SubMesh* subs = nullptr;
 };
 
 inline void defFree(Def& d) {
     free(d.blob);
+    free(d.tex);
     d = Def();
 }
 
@@ -165,7 +189,8 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
     for (int i = 0; i < 9; ++i) r.get(&cnt[i]);
     for (int i = 0; i < 4; ++i) r.get(&d.paint[i]);
     const uint8_t* nm = r.take(64);
-    if (r.bad || ver != 1) return fail("unsupported soft-body car version");
+    if (!r.bad && ver == 1) return fail("this car was converted for voxels: convert it again with the current beam_convert.py");
+    if (r.bad || ver != 2) return fail("unsupported soft-body car version");
     memcpy(d.name, nm, 63);
     d.name[63] = 0;
     if (!(d.voxel >= 0.01f && d.voxel <= 0.5f) || !(d.rate >= 500 && d.rate <= 8000)) return fail("bad voxel size or rate");
@@ -206,6 +231,54 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
             return fail("bad wheel shape");
         ws.vox = r.take((size_t)ws.dims[0] * ws.dims[1] * ws.dims[2]);
         if (r.bad) return fail("truncated wheel shape");
+    }
+    // the look: BeamNG's meshes bound to the nodes
+    const uint8_t* ms = r.take(4);
+    if (!ms || memcmp(ms, "MSH1", 4)) return fail("no mesh in the soft-body car");
+    uint32_t mc[5];
+    for (int i = 0; i < 5; ++i) r.get(&mc[i]);
+    if (r.bad || mc[0] > 256 || mc[1] > 4096 || mc[2] > (4u << 20) || mc[3] > (24u << 20) || mc[3] % 3 || mc[4] > 4096 || !mc[2] || !mc[4])
+        return fail("bad mesh size");
+    d.nTex = (int)mc[0]; d.nMat = (int)mc[1]; d.nVert = (int)mc[2]; d.nIdx = (int)mc[3]; d.nSub = (int)mc[4];
+    d.tex = (MeshTex*)calloc(d.nTex ? d.nTex : 1, sizeof(MeshTex));
+    if (!d.tex) return fail("out of memory");
+    for (int t = 0; t < d.nTex; ++t) {
+        MeshTex& mt = d.tex[t];
+        uint32_t hd[4];
+        for (int k = 0; k < 4; ++k) r.get(&hd[k]);
+        if (r.bad || hd[0] < 1 || hd[0] > 4096 || hd[1] < 1 || hd[1] > 4096 || hd[2] != kEtc2Srgba || hd[3] < 1 || hd[3] > 14)
+            return fail("bad mesh texture");
+        mt.w = (int)hd[0]; mt.h = (int)hd[1]; mt.format = (int)hd[2]; mt.levels = (int)hd[3];
+        for (int l = 0; l < mt.levels; ++l) {
+            uint32_t sz = 0;
+            r.get(&sz);
+            uint32_t lw = (uint32_t)mt.w >> l, lh = (uint32_t)mt.h >> l;
+            lw = lw ? lw : 1; lh = lh ? lh : 1;
+            if (r.bad || sz != ((lw + 3) / 4) * ((lh + 3) / 4) * 16) return fail("bad mesh texture level");
+            mt.size[l] = sz;
+            mt.data[l] = r.take(sz);
+            r.take((4 - sz % 4) % 4);
+        }
+        if (r.bad) return fail("truncated mesh texture");
+    }
+    d.mats = (const MeshMat*)r.take(sizeof(MeshMat) * (size_t)d.nMat);
+    d.verts = (const MeshVert*)r.take(sizeof(MeshVert) * (size_t)d.nVert);
+    d.idx = (const uint32_t*)r.take(sizeof(uint32_t) * (size_t)d.nIdx);
+    d.subs = (const SubMesh*)r.take(sizeof(SubMesh) * (size_t)d.nSub);
+    if (r.bad) return fail("truncated mesh");
+    for (int i = 0; i < d.nMat; ++i)
+        if (d.mats[i].tex < -1 || d.mats[i].tex >= d.nTex) return fail("mesh material texture out of range");
+    const uint32_t nAll = (uint32_t)d.nNodes + 3u * (uint32_t)d.nWheels;
+    for (int i = 0; i < d.nVert; ++i)
+        for (int k = 0; k < 3; ++k)
+            if (d.verts[i].n[k] >= nAll) return fail("mesh vertex node out of range");
+    for (int i = 0; i < d.nIdx; ++i)
+        if (d.idx[i] >= (uint32_t)d.nVert) return fail("mesh index out of range");
+    for (int i = 0; i < d.nSub; ++i) {
+        const SubMesh& s = d.subs[i];
+        if (s.first % 3 || s.count % 3 || (uint64_t)s.first + s.count > (uint64_t)d.nIdx || s.mat >= (uint32_t)d.nMat ||
+            (s.wheel != 0xFFFFFFFFu && s.wheel >= (uint32_t)d.nWheels))
+            return fail("bad submesh");
     }
     for (int i = 0; i < d.nBeams; ++i)
         if (d.beams[i].a >= d.nNodes || d.beams[i].b >= d.nNodes) return fail("beam node out of range");
@@ -1080,6 +1153,46 @@ inline void visuals(Car& c) {
         V3 ctr = (p1 + p2) * 0.5f;
         c.wPos[i] = ctr - qrot(q, v3(ws.centre[0], ws.centre[1], ws.centre[2]));
     }
+}
+
+// The nodes the mesh is bound to (MeshVert), 4 floats each: the car's, then three per wheel - its
+// hub centre, centre + axle, centre + spoke, the spoke turned by the wheel's angle (as visuals()).
+inline int renderNodeCount(const Def& d) { return d.nNodes + 3 * d.nWheels; }
+inline void renderNodes(const Car& c, float* out) {
+    const Def& d = *c.d;
+    for (int i = 0; i < c.n; ++i) {
+        out[4 * i] = c.x[i]; out[4 * i + 1] = c.y[i]; out[4 * i + 2] = c.z[i]; out[4 * i + 3] = 1.0f;
+    }
+    for (int i = 0; i < d.nWheels; ++i) {
+        const WheelDef& wd = d.wheels[i];
+        V3 p1 = nodeP(c, wd.n1), p2 = nodeP(c, wd.n2);
+        V3 ax = unit(p2 - p1);
+        V3 u0 = unit(c.up - ax * dot(c.up, ax));
+        V3 w0 = cross(ax, u0);
+        float ca = cosf(c.wAngle[i]), sa = sinf(c.wAngle[i]);
+        V3 ctr = (p1 + p2) * 0.5f;
+        V3 q[3] = {ctr, ctr + ax, ctr + (u0 * ca + w0 * sa)};
+        for (int k = 0; k < 3; ++k) {
+            float* o = out + 4 * (c.n + 3 * i + k);
+            o[0] = q[k].x; o[1] = q[k].y; o[2] = q[k].z; o[3] = 1.0f;
+        }
+    }
+}
+
+// A bound vertex's position and unit normal for renderNodes' nodes: what the vertex shader does
+// (native/softbody_gl.h), for the tests.
+inline V3 skinVertex(const float* rn, const MeshVert& v, V3* normal) {
+    V3 a = v3(rn[4 * v.n[0]], rn[4 * v.n[0] + 1], rn[4 * v.n[0] + 2]);
+    V3 e1 = v3(rn[4 * v.n[1]], rn[4 * v.n[1] + 1], rn[4 * v.n[1] + 2]) - a;
+    V3 e2 = v3(rn[4 * v.n[2]], rn[4 * v.n[2] + 1], rn[4 * v.n[2] + 2]) - a;
+    V3 cr = cross(e1, e2);
+    float l = len(cr);
+    V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : v3(0, 0, 0);
+    if (normal) {
+        const float s = 1.0f / 32767.0f;
+        *normal = unit(cross(e2, e3) * (v.m[0] * s) + cross(e3, e1) * (v.m[1] * s) + cr * (v.m[2] * s));
+    }
+    return a + e1 * v.c[0] + e2 * v.c[1] + e3 * v.c[2];
 }
 
 // Takes the impacts reported since the last call.

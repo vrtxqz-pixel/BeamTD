@@ -5,6 +5,7 @@ softbody/cars.txt ("file.sbc|Name" per line), which native/softbody_glue.h reads
   softbody_assets.py <apk-assets> <car.sbc>..."""
 import os
 import shutil
+import struct
 import sys
 
 out, cars = sys.argv[1], sys.argv[2:]
@@ -15,6 +16,8 @@ for path in cars:
     head = open(path, 'rb').read(136)
     if len(head) < 136 or head[:4] != b'SBC1':
         sys.exit('softbody_assets: %s is not a converted car (.sbc)' % path)
+    if struct.unpack_from('<I', head, 4)[0] != 2:
+        sys.exit('softbody_assets: %s is an old (voxel) car; convert it again with tools/beam_convert.py' % path)
     name = head[72:136].split(b'\0')[0].decode('utf-8', 'replace').replace('|', ' ').strip() or os.path.basename(path)
     base = os.path.basename(path)
     if '|' in base or not base.endswith('.sbc'):

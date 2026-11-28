@@ -102,11 +102,13 @@ def shots_saved(log, tag, n):
 
 def stat(log, frame, i):
     s = mod(log, frame, 'sb stat %d' % i)
-    m = re.search(r'at ([-\d.]+) ([-\d.]+) ([-\d.]+) heading ([-\d.]+) speed ([-\d.]+) km/h .* bent (\d+) broken (\d+) plastic ([\d.]+) m', s)
+    m = re.search(r'at ([-\d.]+) ([-\d.]+) ([-\d.]+) heading ([-\d.]+) speed ([-\d.]+) km/h .* bent (\d+) broken (\d+) plastic ([\d.]+) m'
+                  r'.* drawn (\d+) tris (\d+)', s)
     if not m:
         return None
-    x, y, z, hd, v, bent, broken, plastic = m.groups()
-    return dict(x=float(x), y=float(y), z=float(z), heading=float(hd), speed=float(v), bent=int(bent), broken=int(broken), plastic=float(plastic))
+    x, y, z, hd, v, bent, broken, plastic, drawn, tris = m.groups()
+    return dict(x=float(x), y=float(y), z=float(z), heading=float(hd), speed=float(v), bent=int(bent), broken=int(broken), plastic=float(plastic),
+                drawn=int(drawn), tris=int(tris))
 
 
 rc, log = run('voxel', assets, script)
@@ -123,6 +125,7 @@ check(s1 is not None, 'and appears there')
 for i, s in ((0, s0), (1, s1)):
     check(s is not None and abs(s['speed']) < 0.5 and s['bent'] == 0 and s['broken'] == 0,
           'car %d settles on its wheels undamaged: %s' % (i, s and '%.1f km/h, %d bent, %d broken' % (s['speed'], s['bent'], s['broken'])))
+check(s0 is not None and s0['drawn'] >= 1 and s0['tris'] > 1000, 'drawn as its BeamNG mesh in the G-buffer: %s' % (s0 and '%d cars, %d triangles' % (s0['drawn'], s0['tris'])))
 check(mod(log, 77, 'sb enter') == 'enter: 0', 'the player gets in (chase camera)')
 d1 = stat(log, 126, 0)
 check(d1 is not None and d1['speed'] > 15 and abs(d1['heading']) < 5 and d1['z'] > s0['z'] + 2,
@@ -140,13 +143,15 @@ shots_saved(log, 'voxel renderer', 5)
 
 # the mesh renderer (Graphics VeryLow): spawned and dented pieces rebuilt by Es2Scene::buildShape; a second
 # car on top of the first is refused
-rc, log = run('mesh', assets_mesh, lines([(25, 'sb spawn %s 21 1.6 -20 3.14159' % name), (26, 'sb spawn %s 21 1.6 -20 3.14159' % name),
+rc, log = run('mesh', assets_mesh, lines([(20, 'tp 19 1.6 -26'), (25, 'sb spawn %s 21 1.6 -20 3.14159' % name), (26, 'sb spawn %s 21 1.6 -20 3.14159' % name),
+                                          (40, 'sb enter'),  # the chase camera: the car on screen
                                           (65, 'sb stat 0'), (66, 'sb boomat 0 0 0.6 2.6 1.0'), (105, 'sb stat 0')], [65, 105], 106))
 check(rc == 0 and 'mesh renderer (ES2 path) 1' in log, 'mesh renderer run (exit %d)' % rc)
 m0, m1 = stat(log, 65, 0), stat(log, 105, 0)
 check('slot 0' in mod(log, 25, 'sb spawn'), 'spawned there: %s' % mod(log, 25, 'sb spawn'))
 check('blocked' in mod(log, 26, 'sb spawn'), 'no second car on top of the first: %s' % mod(log, 26, 'sb spawn'))
 check(m0 is not None and m1 is not None and m0['bent'] == 0, 'the car settles and survives a blast there: %s' % (m1 and '%.2f m bent' % m1['plastic']))
+check(m0 is not None and m0['drawn'] >= 1 and m0['tris'] > 1000, 'drawn forward with the mesh renderer\'s light: %s' % (m0 and '%d cars, %d triangles' % (m0['drawn'], m0['tris'])))
 shots_saved(log, 'mesh renderer', 2)
 shutil.rmtree(files + '/softbody', ignore_errors=True)  # other harness runs see no Soft-body car category
 print('soft-body car: in the engine' if not fails else '%d soft-body car checks failed' % fails)

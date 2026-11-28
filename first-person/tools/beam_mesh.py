@@ -22,13 +22,21 @@ def _ints(text):
 
 
 class Mesh:
-    """Triangles of one scene node: positions (T,3,3) in its parent's space, uvs (T,3,2), materials."""
+    """Triangles of one scene node: positions (T,3,3) in its parent's space, normals (T,3,3) in the
+    same space (unit; the face normal where the file has none), uvs (T,3,2), materials."""
 
     def __init__(self, name):
         self.name = name
         self.tris = np.zeros((0, 3, 3))
+        self.nrms = np.zeros((0, 3, 3))
         self.uvs = np.zeros((0, 3, 2))
         self.mat = []  # per-triangle material name
+
+
+def face_normals(tris):
+    n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    return np.repeat(n[:, None, :], 3, axis=1)
 
 
 class Collada:
@@ -89,7 +97,7 @@ class Collada:
             return None
         world, insts = self.nodes[name]
         out = Mesh(name)
-        tris, uvs, mats = [], [], []
+        tris, nrms, uvs, mats = [], [], [], []
         for inst in insts:
             g = self.geoms.get(inst.get('url', '').lstrip('#'))
             if g is None:
@@ -97,9 +105,10 @@ class Collada:
             binds = {}
             for im in inst.iter(NS + 'instance_material'):
                 binds[im.get('symbol')] = self.materials.get(im.get('target', '').lstrip('#'), im.get('symbol'))
-            t, u, mm = self._geometry(g, binds)
+            t, nn, u, mm = self._geometry(g, binds)
             if len(t):
                 tris.append(t)
+                nrms.append(nn)
                 uvs.append(u)
                 mats += mm
         if not tris:
@@ -107,6 +116,13 @@ class Collada:
         t = np.concatenate(tris)
         h = np.concatenate([t, np.ones(t.shape[:2] + (1,))], axis=2)
         out.tris = (h @ world.T)[:, :, :3] * self.unit
+        # normals by the inverse transpose of the node's matrix (row vectors: n @ inv(W))
+        try:
+            nw = np.concatenate(nrms) @ np.linalg.inv(world[:3, :3])
+            nw /= np.maximum(np.linalg.norm(nw, axis=2, keepdims=True), 1e-12)
+        except np.linalg.LinAlgError:
+            nw = face_normals(out.tris)
+        out.nrms = nw
         out.uvs = np.concatenate(uvs)
         out.mat = mats
         return out
@@ -114,7 +130,7 @@ class Collada:
     def _geometry(self, g, binds):
         mesh = g.find(NS + 'mesh')
         if mesh is None:
-            return np.zeros((0, 3, 3)), np.zeros((0, 3, 2)), []
+            return np.zeros((0, 3, 3)), np.zeros((0, 3, 3)), np.zeros((0, 3, 2)), []
         sources = {}
         for s in mesh.findall(NS + 'source'):
             fa = s.find(NS + 'float_array')
@@ -122,24 +138,30 @@ class Collada:
             stride = int(acc.get('stride', '1')) if acc is not None else 1
             if fa is not None:
                 sources[s.get('id')] = _floats(fa.text).reshape(-1, stride)
-        verts = {}
+        verts, vnorms = {}, {}
         for v in mesh.findall(NS + 'vertices'):
             for inp in v.findall(NS + 'input'):
                 if inp.get('semantic') == 'POSITION':
                     verts[v.get('id')] = inp.get('source', '').lstrip('#')
-        T, U, M = [], [], []
+                elif inp.get('semantic') == 'NORMAL':
+                    vnorms[v.get('id')] = inp.get('source', '').lstrip('#')
+        T, N, U, M = [], [], [], []
         for prim in list(mesh.findall(NS + 'triangles')) + list(mesh.findall(NS + 'polylist')) + list(mesh.findall(NS + 'polygons')):
             inputs = prim.findall(NS + 'input')
             if not inputs:
                 continue
             stride = max(int(i.get('offset', '0')) for i in inputs) + 1
-            pos_src = uv_src = None
-            pos_off = uv_off = 0
+            pos_src = uv_src = nrm_src = None
+            pos_off = uv_off = nrm_off = 0
             uv_set = None
             for i in inputs:
                 sem, src, off = i.get('semantic'), i.get('source', '').lstrip('#'), int(i.get('offset', '0'))
                 if sem == 'VERTEX':
                     pos_src, pos_off = verts.get(src, src), off
+                    if src in vnorms and nrm_src is None:
+                        nrm_src, nrm_off = vnorms[src], off
+                elif sem == 'NORMAL':
+                    nrm_src, nrm_off = src, off
                 elif sem == 'TEXCOORD':
                     st = int(i.get('set', '0'))
                     if uv_set is None or st < uv_set:
@@ -167,15 +189,21 @@ class Collada:
                 corners = idx[np.array(fan, dtype=np.int64)] if fan else np.zeros((0, 3, stride), dtype=np.int64)
             if not len(corners):
                 continue
-            T.append(P[corners[:, :, pos_off]])
+            tri = P[corners[:, :, pos_off]]
+            T.append(tri)
+            NS_ = sources.get(nrm_src) if nrm_src else None
+            if NS_ is not None and NS_.shape[1] >= 3 and corners[:, :, nrm_off].max() < len(NS_):
+                N.append(NS_[corners[:, :, nrm_off]][:, :, :3])
+            else:
+                N.append(face_normals(tri))
             if UVs is not None:
                 U.append(UVs[corners[:, :, uv_off]][:, :, :2])
             else:
                 U.append(np.zeros((len(corners), 3, 2)))
             M += [binds.get(prim.get('material'), prim.get('material') or '')] * len(corners)
         if not T:
-            return np.zeros((0, 3, 3)), np.zeros((0, 3, 2)), []
-        return np.concatenate(T), np.concatenate(U), M
+            return np.zeros((0, 3, 3)), np.zeros((0, 3, 3)), np.zeros((0, 3, 2)), []
+        return np.concatenate(T), np.concatenate(N), np.concatenate(U), M
 
 
 class MeshLibrary:
@@ -236,6 +264,7 @@ class Materials:
                             continue
                         for k, m in data.items():
                             if isinstance(m, dict):
+                                m = dict(m, _dir=root)  # a bare texture name is in this folder
                                 key = m.get('mapTo', k)
                                 if key not in self.mats:
                                     self.mats[key] = m
@@ -243,16 +272,16 @@ class Materials:
                                     self.mats[k] = m
         self.tex = {}
 
-    def texture(self, rel):
-        if not rel or not isinstance(rel, str):
+    def texture(self, rel, cap=512, here=None):
+        if not rel or not isinstance(rel, str) or rel.startswith('@'):  # '@...': made by the game at run time
             return None
-        if rel in self.tex:
-            return self.tex[rel]
+        if (rel, cap, here) in self.tex:
+            return self.tex[(rel, cap, here)]
         img = None
         base = rel.lstrip('/')
         stem, _ = os.path.splitext(base)
         cands = []
-        for r in self.roots:
+        for r in ([here] if here else []) + self.roots:
             cands.append(os.path.join(r, base))
             for ext in ('.dds', '.DDS', '.png', '.jpg'):
                 cands.append(os.path.join(r, stem + ext))
@@ -260,13 +289,13 @@ class Materials:
             if os.path.exists(c):
                 try:
                     im = Image.open(c).convert('RGBA')
-                    if max(im.size) > 512:
-                        im = im.resize((min(512, im.size[0]), min(512, im.size[1])), Image.BILINEAR)
+                    if max(im.size) > cap:
+                        im = im.resize((min(cap, im.size[0]), min(cap, im.size[1])), Image.BILINEAR)
                     img = np.asarray(im, dtype=np.float32) / 255.0
                 except Exception:
                     img = None
                 break
-        self.tex[rel] = img
+        self.tex[(rel, cap, here)] = img
         return img
 
     def info(self, name):

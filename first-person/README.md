@@ -89,9 +89,11 @@ for everyone.
 - Soft-body cars (`docs/SOFTBODY.md`): BeamNG vehicles, converted on a computer
   from the player's own BeamNG data (`tools/beam_convert.py`), run BeamNG-style
   node-and-beam physics (plastic dents, breaking parts, shocks, steering, tyres,
-  gearbox) and are drawn as engine voxel shapes re-voxelized as they dent. They
-  are in the Spawn panel under Soft-body car and drive with the vehicle controls;
-  hard hits carve the level and blasts throw them. Single player.
+  gearbox) and are drawn as BeamNG's own meshes and textures, skinned to the
+  physics nodes on the GPU so they bend as they dent, in the engine's G-buffer
+  (forward-lit on Graphics VeryLow). They are in the Spawn panel under Soft-body
+  car and drive with the vehicle controls; hard hits carve the level and blasts
+  throw them. Single player.
 - Mods (`.tdmod`, `docs/TDMOD-FORMAT.md`; replaces the old `.bin` map
   importer): **Play > Mods > Install .tdmod** picks a file with the Android
   picker; `native/mods.h` checks the whole archive (names, sizes, CRCs, the

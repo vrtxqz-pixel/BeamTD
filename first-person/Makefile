@@ -115,6 +115,9 @@ test: all
 	$(OUT)/test/test_broker
 	c++ -std=c++17 -Wall -Wextra -o $(OUT)/test/test_gl tools/test_gl.cpp -lEGL -lGLESv2
 	EGL_PLATFORM=surfaceless $(OUT)/test/test_gl $(OUT)/test
+	# soft-body cars' renderer (native/softbody_gl.h): G-buffer outputs, forward light, bending, GL state
+	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody_gl tools/test_softbody_gl.cpp -lEGL -lGLESv2
+	EGL_PLATFORM=surfaceless $(OUT)/test/test_softbody_gl
 	lua5.1 tools/test_hud.lua assets/ui/hud.lua
 	lua5.1 tools/test_menu_mp.lua assets/ui/menu.lua
 	python3 tools/check_shim.py $(OUT) $(TC)/llvm-readelf

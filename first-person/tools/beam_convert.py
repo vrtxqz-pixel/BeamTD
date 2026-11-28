@@ -2,18 +2,18 @@
 """BeamNG vehicle -> soft-body car (.sbc) for Breakdown (native/softbody.h).
 
     beam_convert.py --root <dir with vehicles/> [--root ...] --vehicle hatch [--config DXi_M.pc]
-                    [--paint "Sea Blue"] [--voxel 0.1] -o hatch.sbc [--preview hatch.png] [--report hatch.json]
+                    [--paint "Sea Blue"] -o hatch.sbc [--report hatch.json]
 
 The roots are folders holding vehicles/<name>/ and vehicles/common/ as BeamNG unpacks them
 (content/vehicles/<name>.zip and common.zip extracted). The physics is the vehicle's JBeam
 (tools/beam_jbeam.py): nodes, beams, steering hydros, anti-roll torsion bars, the wheels' hub
 nodes and tyre settings, and the drivetrain (torque curve, gears, the ratios on the way to each
-driven wheel). Its look is BeamNG's own meshes and textures (tools/beam_mesh.py) turned into
-voxels of --voxel metres; each voxel is bound to three nodes the way BeamNG binds a flexbody
-vertex (a point in the frame of its nearest node and two neighbours), and the voxels are split
-into pieces that the game draws as engine shapes and re-voxelizes as the car bends. Wheel meshes
-become one spinning shape per wheel. Coordinates: BeamNG (x left, y back, z up) -> engine
-(-x, z, y), the engine's car forward being -Z. File layout: native/softbody_file.h.
+driven wheel). Its look is BeamNG's own meshes (tools/beam_mesh.py) with every vertex bound to three
+nodes the way BeamNG binds a flexbody (a point in the frame of its nearest node and two neighbours),
+so the game bends the mesh with the nodes, and each material's texture stages baked into one ETC2
+texture (tools/beam_render.py). Wheel meshes turn with their wheel. Coordinates: BeamNG (x left,
+y back, z up) -> engine (-x, z, y), the engine's car forward being -Z. File layout: version 2,
+native/softbody.h (defLoad).
 
 The output is build data from the player's own copy of the game: keep it out of git."""
 import argparse, json, math, os, struct, sys, time
@@ -25,8 +25,9 @@ from scipy.spatial import cKDTree
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import beam_jbeam as jb  # noqa: E402
 import beam_mesh as bm  # noqa: E402
+import beam_render as br  # noqa: E402
 
-MAGIC, VERSION = b'SBC1', 1
+MAGIC, VERSION = b'SBC1', 2
 GLASS, WOOD, METAL, PLASTIC, HARDMETAL = 1, 2, 5, 10, 11
 F32_MAX = 3.0e38
 
@@ -105,7 +106,7 @@ def drive_ratios(v):
     return out
 
 
-# ---- meshes to voxels ------------------------------------------------------------------------
+# ---- materials ------------------------------------------------------------------------------
 def material_class(name):
     low = name.lower()
     if 'glass' in low or 'lens' in low:
@@ -115,56 +116,6 @@ def material_class(name):
     if any(k in low for k in ('chrome', 'mech', 'engine', 'brake', 'exhaust', 'wheel', 'hub', 'suspension')):
         return HARDMETAL
     return METAL  # body panels and paint
-
-
-def sample_triangles(tris, uvs, spacing):
-    """Points over each triangle no farther apart than `spacing`: (points (N,3), uvs (N,2), tri index (N,))."""
-    if not len(tris):
-        return np.zeros((0, 3)), np.zeros((0, 2)), np.zeros(0, dtype=np.int64)
-    e = np.stack([np.linalg.norm(tris[:, 1] - tris[:, 0], axis=1), np.linalg.norm(tris[:, 2] - tris[:, 1], axis=1),
-                  np.linalg.norm(tris[:, 0] - tris[:, 2], axis=1)], axis=1).max(axis=1)
-    sub = np.clip(np.ceil(e / spacing).astype(np.int64), 1, 200)
-    P, U, I = [], [], []
-    for s in np.unique(sub):
-        idx = np.nonzero(sub == s)[0]
-        bary = np.array([(1 - (i + j) / s, i / s, j / s) for i in range(s + 1) for j in range(s + 1 - i)])
-        if s == 1:
-            bary = np.vstack([bary, [1 / 3, 1 / 3, 1 / 3]])
-        P.append(np.einsum('bk,tkd->tbd', bary, tris[idx]).reshape(-1, 3))
-        U.append(np.einsum('bk,tkd->tbd', bary, uvs[idx]).reshape(-1, 2))
-        I.append(np.repeat(idx, len(bary)))
-    return np.concatenate(P), np.concatenate(U), np.concatenate(I)
-
-
-def voxelize(mesh, transform, materials, paint, cell, frame):
-    """Filled cells of one mesh: dict cell -> [sum rgb, sum alpha, count, glass votes, {class: votes}].
-    `transform` maps mesh points into the car frame (BeamNG axes); `frame` maps car points (engine
-    axes) into the grid's frame."""
-    tris = to_engine(transform(mesh.tris.reshape(-1, 3)).reshape(-1, 3, 3))
-    pts, uv, ti = sample_triangles(tris, mesh.uvs, cell * 0.5)
-    pts = frame(pts)
-    cells = np.floor(pts / cell).astype(np.int64)
-    mats = np.array(mesh.mat, dtype=object)[ti] if len(ti) else np.zeros(0, dtype=object)
-    acc = {}
-    for mname in set(mats.tolist()):
-        sel = np.nonzero(mats == mname)[0]
-        rgba, glass = bm.shade(materials, mname, uv[sel], paint)
-        cls = GLASS if glass else material_class(mname)
-        keys = cells[sel]
-        order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
-        keys, rgba = keys[order], rgba[order]
-        uniq, start, counts = np.unique(keys, axis=0, return_index=True, return_counts=True)
-        sums = np.add.reduceat(rgba, start, axis=0)
-        for k, s, c in zip(map(tuple, uniq), sums, counts):
-            a = acc.get(k)
-            if a is None:
-                a = acc[k] = [np.zeros(3), 0.0, 0, 0, {}]
-            a[0] += s[:3]
-            a[1] += s[3]
-            a[2] += int(c)
-            a[3] += int(c) if cls == GLASS else 0
-            a[4][cls] = a[4].get(cls, 0) + int(c)
-    return acc
 
 
 def flex_transform(fb):
@@ -187,54 +138,6 @@ def flex_transform(fb):
     R = euler_xyz(rot or {})
     s = np.array([float((scl or {}).get(a, 1) or 1) for a in 'xyz'])
     return lambda p: (p * s) @ R.T + t
-
-
-def palette_entry(rgb, alpha, mtype, refl, shine, metal, emissive=0.0):
-    return struct.pack('<B3ff3ff', mtype, *[float(x) for x in rgb], float(alpha), refl, shine, metal, emissive) + b'\0'
-
-
-def build_palette(cells_by_class):
-    """(palette bytes 256*34, function (class, rgb, alpha) -> index 1..255): k-means per material
-    class, the 255 entries shared out by voxel count."""
-    total = sum(len(v) for v in cells_by_class.values()) or 1
-    entries = [palette_entry((0, 0, 0), 0, 0, 0, 0, 0)]
-    centers = {}
-    classes = sorted(cells_by_class, key=lambda c: -len(cells_by_class[c]))
-    for ci, cls in enumerate(classes):
-        cols = np.array(cells_by_class[cls], dtype=np.float64)
-        left = 255 - len(entries)
-        rest = len(classes) - ci - 1
-        k = max(1, min(left - rest, int(round(254 * len(cols) / total)), len(cols)))
-        if cls == GLASS:
-            k = min(k, 6)
-        rng = np.random.default_rng(1234 + cls)
-        c = cols[rng.choice(len(cols), size=k, replace=False)].copy() if len(cols) > k else cols.copy()
-        for _ in range(12):
-            lab = ((cols[:, None, :3] - c[None, :, :3]) ** 2).sum(-1).argmin(1)
-            for j in range(len(c)):
-                sel = cols[lab == j]
-                if len(sel):
-                    c[j] = sel.mean(0)
-        base = len(entries)
-        for col in c:
-            rgb, a = col[:3], float(col[3])
-            if cls == GLASS:
-                entries.append(palette_entry(rgb, max(0.25, min(0.6, a if a < 0.95 else 0.4)), GLASS, 0.5, 0.8, 0.0))
-            elif cls == METAL:
-                entries.append(palette_entry(rgb, 1.0, METAL, 0.25, 0.7, 0.35))
-            elif cls == HARDMETAL:
-                entries.append(palette_entry(rgb, 1.0, HARDMETAL, 0.15, 0.4, 0.6))
-            else:
-                entries.append(palette_entry(rgb, 1.0, cls, 0.02, 0.2, 0.0))
-        centers[cls] = (base, c)
-    while len(entries) < 256:
-        entries.append(palette_entry((0, 0, 0), 0, 0, 0, 0, 0))
-
-    def index(cls, rgb, alpha):
-        base, c = centers[cls]
-        return base + int(((c[:, :3] - np.asarray(rgb)[None, :]) ** 2).sum(-1).argmin())
-
-    return b''.join(entries), index
 
 
 def bind_points(points, node_pos, node_sets):
@@ -292,10 +195,7 @@ def main():
     ap.add_argument('--vehicle', required=True)
     ap.add_argument('--config')
     ap.add_argument('--paint')
-    ap.add_argument('--voxel', type=float, default=0.05)
-    ap.add_argument('--piece', type=float, default=0.8, help='piece size (m)')
     ap.add_argument('-o', '--out', required=True)
-    ap.add_argument('--preview')
     ap.add_argument('--report')
     a = ap.parse_args()
     t0 = time.time()
@@ -344,10 +244,9 @@ def main():
             groups[lst[0]] = len(groups)
         return groups[lst[0]]
 
-    # ---- meshes
+    # ---- meshes: BeamNG's own, bound to the nodes as its flexbodies are (tools/beam_render.py)
     lib = bm.MeshLibrary([vdir] + cdirs)
     mats = bm.Materials([vdir] + cdirs, roots)
-    cell = a.voxel
     wheel_of = {}
     for wi, w in enumerate(v.wheels):
         for g in (w['hubGroup'], w['group'], 'hubcap_' + w['name'], 'wheel_' + w['name'], 'tire_' + w['name']):
@@ -364,7 +263,8 @@ def main():
     step('mesh index: %d files' % len(lib.files))
     meshes = lib.find_many(sorted(set(wanted)))
     step('meshes: %d of %d found, %d triangles' % (len(meshes), len(set(wanted)), sum(len(m.tris) for m in meshes.values())))
-    body_cells, wheel_acc, missing, used = [], [dict() for _ in v.wheels], [], []
+    builder = br.Builder()
+    missing, used, area = [], [], {}
     for fi, fb in enumerate(v.flexbodies):
         if fb['mesh'].endswith('_dmg'):
             continue
@@ -372,101 +272,66 @@ def main():
         if mesh is None:
             missing.append(fb['mesh'])
             continue
-        used.append(fb['mesh'])
         tf = flex_transform(fb)
-        span = np.ptp(tf(mesh.tris.reshape(-1, 3)), axis=0).max() if len(mesh.tris) else 0
+        tris = to_engine(tf(mesh.tris.reshape(-1, 3))).reshape(-1, 3, 3)
+        span = np.ptp(tris.reshape(-1, 3), axis=0).max() if len(tris) else 0
         if span > 12.0:  # a mesh bigger than any car: wrong units or placement; leave it out
             missing.append('%s (%.0f m across)' % (fb['mesh'], span))
-            used.pop()
             continue
+        used.append(fb['mesh'])
+        lin = np.stack([tf(e) - tf(np.zeros(3)) for e in np.eye(3)])  # row vectors: p @ lin
+        nrms = to_engine(mesh.nrms.reshape(-1, 3) @ np.linalg.inv(lin).T).reshape(-1, 3, 3)
         wi = next((wheel_of[g] for g in fb['groups'] if g in wheel_of), None)
-        if wi is not None:
-            o, R = wframes[wi]
-            for k, val in voxelize(mesh, tf, mats, paint, cell, lambda p, o=o, R=R: (p - o) @ R.T).items():
-                e = wheel_acc[wi].get(k)
-                if e is None:
-                    wheel_acc[wi][k] = val
-                    continue
-                e[0] += val[0]; e[1] += val[1]; e[2] += val[2]; e[3] += val[3]
-                for c, n in val[4].items():
-                    e[4][c] = e[4].get(c, 0) + n
-            continue
-        for k, val in voxelize(mesh, tf, mats, paint, cell, lambda p: p).items():
-            body_cells.append((fi, k, val))
+        builder.add(tuple(fb['groups']) if wi is None else ('wheel', wi), wi, tris, nrms, mesh.uvs, mesh.mat)
+        tri_area = 0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
+        names, inv = np.unique(np.array(mesh.mat, dtype=object), return_inverse=True)
+        for k, nm in enumerate(names):
+            area[nm] = area.get(nm, 0.0) + float(tri_area[inv.reshape(-1) == k].sum())
         step('  %s: %d triangles' % (fb['mesh'], len(mesh.tris)))
     del meshes
-    step('voxelized: %d body cells, wheel cells %s' % (len(body_cells), [len(x) for x in wheel_acc]))
 
-    # ---- palette
-    def summary(val):
-        return val[0] / max(val[2], 1), val[1] / max(val[2], 1), max(val[4].items(), key=lambda kv: kv[1])[0]
-    body_summ = [summary(val) for _, _, val in body_cells]
-    wheel_summ = [{k: summary(val) for k, val in acc.items()} for acc in wheel_acc]
-    by_class = {}
-    for rgb, alpha, cls in body_summ + [s for ws in wheel_summ for s in ws.values()]:
-        by_class.setdefault(cls, []).append(list(rgb) + [alpha])
-    pal, pindex = build_palette(by_class)
-    step('palette')
-
-    # ---- points, bindings, pieces
-    pts = np.array([(np.array(k) + 0.5) * cell for _, k, _ in body_cells]) if body_cells else np.zeros((0, 3))
-    pal_idx = np.array([pindex(cls, rgb, alpha) for rgb, alpha, cls in body_summ], dtype=np.int64)
-    fbi = np.array([fi for fi, _, _ in body_cells], dtype=np.int64)
     node_groups = {}
     for i, n in enumerate(v.nodes):
         for g in n['groups']:
             node_groups.setdefault(g, []).append(i)
-    sets = {}
-    for i, fi in enumerate(fbi):
-        sets.setdefault(tuple(v.flexbodies[fi]['groups']), []).append(i)
-    node_sets = {}
-    for key, idxs in sets.items():
-        mem = sorted({m for g in key for m in node_groups.get(g, [])})
-        node_sets[key] = (mem if len(mem) >= 3 else list(range(len(v.nodes))), idxs)
-    step('binding %d points' % len(pts))
-    bind_n, bind_c = bind_points(pts, npos, node_sets)
-    step('bound')
 
-    keys = {}
-    for i in range(len(pts)):
-        fb = v.flexbodies[fbi[i]]
-        grp = fb['groups'][0] if fb['groups'] else fb['mesh']
-        keys.setdefault((grp, tuple(np.floor(pts[i] / a.piece).astype(np.int64))), []).append(i)
-    pieces = [list(ix) for ix in keys.values()]
-    big = [p for p in pieces if len(p) >= 24] or pieces
-    small = [p for p in pieces if len(p) < 24] if big is not pieces else []
-    cent = np.array([pts[p].mean(0) for p in big])
-    for p in small:
-        big[int(((cent - pts[p].mean(0)) ** 2).sum(1).argmin())] += p
-    margin = 3
-    piece_recs, fit_recs, order = [], [], []
-    for p in big:
-        P = pts[p]
-        lo = np.floor(P.min(0) / cell + 1e-6) - margin
-        hi = np.floor(P.max(0) / cell + 1e-6) + margin + 1
-        counts = {}
-        for i in p:
-            for nn in bind_n[i]:
-                counts[int(nn)] = counts.get(int(nn), 0) + 1
-        fit = sorted(counts.items(), key=lambda kv: -kv[1])[:48]
-        piece_recs.append((lo * cell, (hi - lo).astype(np.int64), len(order), len(p), len(fit_recs), len(fit)))
-        fit_recs += [(nn, min(c, 65535)) for nn, c in fit]
-        order += p
+    def bind(points, sets):
+        node_sets = {}
+        for key, idxs in sets.items():
+            mem = sorted({m for g in key for m in node_groups.get(g, [])})
+            node_sets[key] = (mem if len(mem) >= 3 else list(range(len(v.nodes))), list(idxs))
+        return bind_points(points, npos, node_sets)
 
-    # ---- wheel shapes (voxels z-major: index = x + dx * (y + dy * z))
-    wheel_shapes = []
-    for wi, acc in enumerate(wheel_acc):
-        if not acc:
-            wheel_shapes.append(None)
-            continue
-        ks = np.array(list(acc.keys()))
-        lo = ks.min(0)
-        dims = ks.max(0) - lo + 1
-        vox = np.zeros(tuple(dims[::-1]), dtype=np.uint8)
-        for k, (rgb, alpha, cls) in wheel_summ[wi].items():
-            x, y, z = np.array(k) - lo
-            vox[z, y, x] = pindex(cls, rgb, alpha)
-        wheel_shapes.append((dims, -lo.astype(np.float64) * cell, vox))
+    rmesh = builder.build(bind, wframes, npos, step)
+    pseudo = np.concatenate([np.stack([o, o + R[0], o + R[1]]) for o, R in wframes]) if wframes else np.zeros((0, 3))
+    p_rec, n_rec = br.skin(np.concatenate([npos, pseudo]), rmesh['nodes'], rmesh['coef'], rmesh['cov'])
+    bind_err = np.linalg.norm(p_rec - rmesh['pos'], axis=1)
+    nrm_err = np.degrees(np.arccos(np.clip((n_rec * rmesh['nrm']).sum(1), -1, 1)))
+    step('bound: position error max %.5f m (%d over 1 cm), normal error max %.2f deg' % (
+        bind_err.max(initial=0), int((bind_err > 0.01).sum()), nrm_err.max(initial=0)))
+
+    # ---- materials: the stages baked into one ETC2 texture each, sized by how much of the car they cover
+    cls_params = {GLASS: (0.1, 1.0, 0.0, 0.0), METAL: (0.25, 0.7, 0.35, 0.0), HARDMETAL: (0.15, 0.4, 0.6, 0.0)}
+    plain = (0.02, 0.2, 0.0, 0.0)
+    textures, mats_out, tex_bytes, mat_rep = [], [], 0, []
+    for mname, mid in sorted(builder.mat_ids.items(), key=lambda kv: kv[1]):
+        ar = area.get(mname, 0.0)
+        rgba, colour, flags = br.bake(mats, mname, paint, 1024 if ar >= 2.0 else 512 if ar >= 0.25 else 256)
+        cls = GLASS if flags & br.FLAG_GLASS else material_class(mname)
+        base = paintp = cls_params.get(cls, plain)
+        if flags & br.FLAG_PAINT:
+            base, paintp = plain, cls_params[METAL]  # the trim between the panels; the paint
+        ti = -1
+        if rgba is not None:
+            levels = br.etc2_levels(rgba)
+            ti = len(textures)
+            textures.append((rgba.shape[1], rgba.shape[0], levels))
+            tex_bytes += sum(len(lv) for lv in levels)
+        mats_out.append((ti, flags, colour, base, paintp))
+        mat_rep.append({'name': mname, 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': round(ar, 3)})
+    step('materials: %d (%d two-sided), textures: %d (%.1f MB ETC2)' % (
+        len(mats_out), sum(1 for m in mats_out if m[1] & br.FLAG_TWO_SIDED), len(textures), tex_bytes / 1e6))
+    section, n_sub = br.pack(rmesh, mats_out, textures)
 
     ref = [v.ref.get(k, -1) for k in ('ref', 'back', 'left', 'up')]
     eng = v.sections.get('mainEngine') if isinstance(v.sections.get('mainEngine'), dict) else {}
@@ -483,9 +348,9 @@ def main():
     f = lambda x: float(min(x, F32_MAX)) if x is not None else 0.0
     out = bytearray()
     nm = name.encode('utf-8')[:63]
-    out += MAGIC + struct.pack('<IIff', VERSION, 0, cell, float(rate))
+    out += MAGIC + struct.pack('<IIff', VERSION, 0, 0.05, float(rate))  # 0.05: the voxel size field of version 1
     out += struct.pack('<9I', len(v.nodes), len(v.beams), len(v.hydros), len(v.torsionbars), len(v.wheels),
-                       len(piece_recs), len(order), len(fit_recs), len(v.slidenodes))
+                       0, 0, 0, len(v.slidenodes))  # no voxel pieces, points or fit nodes since version 2
     out += struct.pack('<4f', *paint) + nm + b'\0' * (64 - len(nm))
     for i, n in enumerate(v.nodes):
         flags = (1 if n['collision'] else 0) | (2 if n['selfCollision'] else 0) | (4 if n['fixed'] else 0)
@@ -516,86 +381,34 @@ def main():
         r = ratios.get(w['name'], 0.0)
         out += struct.pack('<3hBB9fi', w['n1'], w['n2'], w['arm'], 1 if r > 0 else 0, 0, w['radius'], w['width'], w['friction'],
                            w['slidingFriction'], w['brakeTorque'], w['parkingTorque'], r, wheel_mass[wi], w['pressurePSI'],
-                           wi if wheel_shapes[wi] is not None else -1)
+                           -1)  # no voxel wheel shape
     out += struct.pack('<I6fI', len(torque), idle, maxrpm, revlim, jb.num(eng.get('inertia'), 0.1), jb.num(eng.get('friction'), 10),
                        jb.num(eng.get('engineBrakeTorque'), 30), len(gears))
     out += struct.pack('<%df' % len(gears), *gears)
     for rpm, tq in torque:
         out += struct.pack('<2f', rpm, tq)
     out += struct.pack('<4i', *ref)
-    out += pal
-    for lo, dims, fp, n, ff, nf in piece_recs:
-        out += struct.pack('<3f3i4I', *lo, *[int(x) for x in dims], fp, n, ff, nf)
-    for n, c in fit_recs:
-        out += struct.pack('<HH', n, c)
-    for i in order:
-        out += struct.pack('<3f3HBx3f', *pts[i], *[int(x) for x in bind_n[i]], int(pal_idx[i]), *bind_c[i])
-    for ws in wheel_shapes:
-        if ws is not None:
-            dims, centre, vox = ws
-            out += struct.pack('<3i3f', *[int(x) for x in dims], *centre) + vox.tobytes()
+    out += b'\0' * (256 * 34)  # the voxel palette of version 1, unused
+    out += section
     Path(a.out).write_bytes(bytes(out))
 
     rep = {
-        'name': name, 'config': cfg_name, 'paint': paint, 'voxel': cell, 'rate_hz': rate, 'omega_max': wmax, 'damp_max': cmax,
+        'name': name, 'config': cfg_name, 'paint': paint, 'rate_hz': rate, 'omega_max': wmax, 'damp_max': cmax,
         'nodes': len(v.nodes), 'beams': len(v.beams), 'hydros': len(v.hydros), 'torsionbars': len(v.torsionbars),
         'slidenodes': len(v.slidenodes), 'beams_missing': v.missing_beams[:20],
-        'wheels': [{'name': w['name'], 'radius': w['radius'], 'drive_ratio': ratios.get(w['name'], 0.0), 'mass': wheel_mass[i],
-                    'voxels': int((wheel_shapes[i][2] > 0).sum()) if wheel_shapes[i] is not None else 0} for i, w in enumerate(v.wheels)],
-        'mass_kg': float(node_mass.sum()), 'pieces': len(piece_recs), 'points': len(order), 'fit_nodes': len(fit_recs),
+        'wheels': [{'name': w['name'], 'radius': w['radius'], 'drive_ratio': ratios.get(w['name'], 0.0), 'mass': wheel_mass[i]}
+                   for i, w in enumerate(v.wheels)],
+        'mass_kg': float(node_mass.sum()), 'triangles': int(len(rmesh['tris'])), 'vertices': int(len(rmesh['pos'])),
+        'materials': len(mats_out), 'material_list': mat_rep, 'textures': len(textures), 'texture_bytes': tex_bytes, 'submeshes': n_sub,
+        'bind_error_max_m': round(float(bind_err.max(initial=0)), 5), 'bind_over_1cm': int((bind_err > 0.01).sum()),
         'break_groups': len(groups), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
         'torque_peak': max(t for _, t in torque), 'bytes': len(out), 'seconds': round(time.time() - t0, 1), 'log': log[:20],
-        'piece_dims_max': [int(x) for x in np.max([r[1] for r in piece_recs], axis=0)] if piece_recs else [],
     }
     if a.report:
         Path(a.report).write_text(json.dumps(rep, indent=1))
-    print(json.dumps({k: rep[k] for k in rep if k not in ('log', 'meshes_missing')}))
+    print(json.dumps({k: rep[k] for k in rep if k not in ('log', 'meshes_missing', 'material_list')}))
     if missing:
         print('missing meshes:', ', '.join(missing))
-    if a.preview:
-        preview(a.preview, pts[order], pal_idx[order], pal, wheel_shapes, wframes, cell)
-
-
-def preview(path, pts, pidx, pal, wheel_shapes, wframes, cell):
-    """Side, front, top and three-quarter orthographic views of the voxels (nearest drawn last)."""
-    from PIL import Image
-    cols = np.array([struct.unpack_from('<3f', pal, i * 34 + 1) for i in range(256)])
-    allp, allc = [pts], [pidx]
-    for ws, (o, R) in zip(wheel_shapes, wframes):
-        if ws is None:
-            continue
-        dims, centre, vox = ws
-        z, y, x = np.nonzero(vox)
-        allp.append(((np.stack([x, y, z], 1) + 0.5) * cell - centre) @ R + o)
-        allc.append(vox[z, y, x])
-    P = np.concatenate(allp)
-    C = cols[np.concatenate(allc)]
-
-    def view(right, up, fwd, scale=90):
-        u, w, d = P @ right, P @ up, P @ fwd
-        W, H = 420, 260
-        img = np.full((H, W, 3), 40.0)
-        cx, cy = (u.max() + u.min()) / 2, (w.max() + w.min()) / 2
-        px = ((u - cx) * scale + W / 2).astype(int)
-        py = (H / 2 - (w - cy) * scale).astype(int)
-        r = max(1, int(cell * scale / 2 + 0.5))
-        for i in np.argsort(-d):
-            x0, y0 = px[i], py[i]
-            if 0 <= x0 < W and 0 <= y0 < H:
-                img[max(0, y0 - r):y0 + r, max(0, x0 - r):x0 + r] = C[i] * 255
-        return img
-
-    ang = math.radians(35)
-    r3 = np.array([math.cos(ang), 0, -math.sin(ang)])
-    f3 = np.array([math.sin(ang), -0.5, math.cos(ang)])
-    f3 /= np.linalg.norm(f3)
-    u3 = np.cross(r3, f3)
-    views = [view(np.array([0, 0, -1.0]), np.array([0, 1.0, 0]), np.array([1.0, 0, 0])),
-             view(np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])),
-             view(np.array([0, 0, -1.0]), np.array([1.0, 0, 0]), np.array([0, -1.0, 0])),
-             view(r3, -u3 if u3[1] < 0 else u3, f3)]
-    img = np.concatenate([np.concatenate(views[:2], axis=1), np.concatenate(views[2:], axis=1)], axis=0)
-    Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(path)
 
 
 if __name__ == '__main__':

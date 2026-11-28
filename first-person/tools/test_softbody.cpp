@@ -199,45 +199,88 @@ static void testBox() {
     sb::carFree(k);
 }
 
+// The skinned mesh (sb::renderNodes + sb::skinVertex, the vertex shader's formula) for car c.
+static void skinAll(const sb::Car& c, std::vector<sb::V3>& pos, std::vector<sb::V3>& nrm) {
+    const sb::Def& d = *c.d;
+    std::vector<float> rn((size_t)sb::renderNodeCount(d) * 4);
+    sb::renderNodes(c, rn.data());
+    pos.resize((size_t)d.nVert);
+    nrm.resize((size_t)d.nVert);
+    for (int i = 0; i < d.nVert; ++i) pos[i] = sb::skinVertex(rn.data(), d.verts[i], &nrm[i]);
+}
+
 static void writePPM(const char* path, const sb::Car& c) {
-    // side view of every piece's voxels in its world pose (x right = -Z, y up)
+    // side view of the skinned mesh (x right = -Z, y up), lit from the camera's side and above
     const int W = 640, H = 300;
     std::vector<unsigned char> img((size_t)W * H * 3, 40);
     std::vector<float> depth((size_t)W * H, 1e30f);
     const sb::Def& d = *c.d;
+    std::vector<sb::V3> pos, nrm;
+    skinAll(c, pos, nrm);
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
     float cx = (lo.z + hi.z) * 0.5f, cy = (lo.y + hi.y) * 0.5f, scale = 120;
-    for (int pi = 0; pi < d.nPieces; ++pi) {
-        const sb::PieceDef& p = d.pieces[pi];
-        const sb::PieceState& s = c.piece[pi];
-        for (int z = 0; z < p.dims[2]; ++z)
-            for (int y = 0; y < p.dims[1]; ++y)
-                for (int x = 0; x < p.dims[0]; ++x) {
-                    uint8_t v = s.vox[x + p.dims[0] * (y + p.dims[1] * z)];
-                    if (!v) continue;
-                    sb::V3 wp = s.pos + sb::qrot(s.q, sb::v3((x + 0.5f) * d.voxel, (y + 0.5f) * d.voxel, (z + 0.5f) * d.voxel));
-                    int px = (int)((cx - wp.z) * scale + W / 2), py = (int)(H / 2 - (wp.y - cy) * scale);
-                    float dep = wp.x;
-                    const uint8_t* m = d.palette + v * 34;
-                    float rgb[3];
-                    memcpy(rgb, m + 1, 12);
-                    for (int oy = -2; oy <= 2; ++oy)
-                        for (int ox = -2; ox <= 2; ++ox) {
-                            int qx = px + ox, qy = py + oy;
-                            if (qx < 0 || qy < 0 || qx >= W || qy >= H) continue;
-                            size_t o = (size_t)qy * W + qx;
-                            if (dep > depth[o]) continue;
-                            depth[o] = dep;
-                            for (int k = 0; k < 3; ++k) img[o * 3 + k] = (unsigned char)fminf(255, rgb[k] * 255);
-                        }
+    sb::V3 light = sb::unit(sb::v3(-0.6f, 0.7f, 0.2f));
+    for (int s = 0; s < d.nSub; ++s) {
+        const sb::SubMesh& sm = d.subs[s];
+        const sb::MeshMat& mt = d.mats[sm.mat];
+        float base = mt.tex >= 0 ? 0.7f : (mt.colour[0] + mt.colour[1] + mt.colour[2]) / 3.0f;
+        for (uint32_t t = sm.first; t < sm.first + sm.count; t += 3) {
+            float sx[3], sy[3], sz[3];
+            sb::V3 n = sb::v3(0, 0, 0);
+            for (int k = 0; k < 3; ++k) {
+                const sb::V3& p = pos[d.idx[t + k]];
+                sx[k] = (cx - p.z) * scale + W / 2;
+                sy[k] = H / 2 - (p.y - cy) * scale;
+                sz[k] = p.x;
+                n = n + nrm[d.idx[t + k]];
+            }
+            float shade = base * (0.35f + 0.65f * fabsf(sb::dot(sb::unit(n), light)));
+            int x0 = (int)fmaxf(0, floorf(fminf(sx[0], fminf(sx[1], sx[2])))), x1 = (int)fminf(W - 1, ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2]))));
+            int y0 = (int)fmaxf(0, floorf(fminf(sy[0], fminf(sy[1], sy[2])))), y1 = (int)fminf(H - 1, ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2]))));
+            float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+            if (fabsf(area) < 1e-6f) continue;
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    float px = x + 0.5f, py = y + 0.5f;
+                    float w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area;
+                    float w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area;
+                    float w2 = 1 - w0 - w1;
+                    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                    float dep = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+                    size_t o = (size_t)y * W + x;
+                    if (dep > depth[o]) continue;
+                    depth[o] = dep;
+                    for (int k = 0; k < 3; ++k) img[o * 3 + k] = (unsigned char)fminf(255, shade * 255);
                 }
+        }
     }
     FILE* f = fopen(path, "wb");
     if (!f) return;
     fprintf(f, "P6\n%d %d\n255\n", W, H);
     fwrite(img.data(), 1, img.size(), f);
     fclose(f);
+}
+
+// The mesh along the car (its extent on z, the car facing -z) and checks that it is whole.
+static float meshLength(const sb::Car& c, const char* what, float* front) {
+    std::vector<sb::V3> pos, nrm;
+    skinAll(c, pos, nrm);
+    sb::V3 lo, hi;
+    sb::bounds(c, &lo, &hi);
+    float zlo = 1e30f, zhi = -1e30f;
+    int bad = 0, outside = 0;
+    for (size_t i = 0; i < pos.size(); ++i) {
+        const sb::V3& p = pos[i];
+        if (!(fabsf(p.x) < 1e6f && fabsf(p.y) < 1e6f && fabsf(p.z) < 1e6f) || !(fabsf(sb::len(nrm[i]) - 1) < 1e-3f)) ++bad;
+        if (p.x < lo.x - 0.5f || p.x > hi.x + 0.5f || p.y < lo.y - 0.5f || p.y > hi.y + 0.5f || p.z < lo.z - 0.5f || p.z > hi.z + 0.5f) ++outside;
+        zlo = fminf(zlo, p.z);
+        zhi = fmaxf(zhi, p.z);
+    }
+    CHECK(!bad, "%s: every vertex finite with a unit normal (%d bad)", what, bad);
+    CHECK(outside == 0, "%s: the mesh stays within 0.5 m of the nodes (%d vertices outside)", what, outside);
+    if (front) *front = zlo;
+    return zhi - zlo;
 }
 
 static void testReal(const char* path, const char* ppm) {
@@ -256,8 +299,8 @@ static void testReal(const char* path, const char* ppm) {
     float mass = 0;
     for (int i = 0; i < d.nNodes; ++i) mass += d.nodes[i].mass;
     if (getenv("SB_RATE")) d.rate = (float)atof(getenv("SB_RATE"));
-    printf("%s: %d nodes, %d beams, %d hydros, %d torsion bars, %d slide nodes, %d wheels, %d pieces, %d voxels, %.0f kg, %.0f Hz\n", d.name, d.nNodes,
-           d.nBeams, d.nHydros, d.nTors, d.nSlides, d.nWheels, d.nPieces, d.nPoints, mass, d.rate);
+    printf("%s: %d nodes, %d beams, %d hydros, %d torsion bars, %d slide nodes, %d wheels, %d triangles, %d vertices, %d materials, %d textures, %.0f kg, %.0f Hz\n",
+           d.name, d.nNodes, d.nBeams, d.nHydros, d.nTors, d.nSlides, d.nWheels, d.nIdx / 3, d.nVert, d.nMat, d.nTex, mass, d.rate);
     TestWorld tw;
     tw.build(0);
     sb::Car c;
@@ -278,6 +321,8 @@ static void testReal(const char* path, const char* ppm) {
     double t1 = now();
     printf("settle: %.2f ms per simulated second, max node speed %.4f m/s, lowest node %.3f m, dead %d\n", (t1 - t0) * 1000 / 4, maxSpeed(c), minY(c), c.dead);
     CHECK(!c.dead, "settles without blowing up");
+    float len0 = meshLength(c, "settled", nullptr);
+    printf("mesh at rest: %.3f m long\n", len0);
     CHECK(maxSpeed(c) < 0.15f, "at rest after 4 s: %.3f m/s", maxSpeed(c));
     float hub0 = 0;
     for (int i = 0; i < d.nWheels; ++i) hub0 += (c.y[d.wheels[i].n1] + c.y[d.wheels[i].n2]) * 0.5f / d.nWheels;
@@ -336,9 +381,10 @@ static void testReal(const char* path, const char* ppm) {
     CHECK(!k.dead, "survives the crash numerically");
     CHECK(minZ(k) > -25.05f, "nothing passes through the wall: %.3f", minZ(k));
     CHECK(k.beamsDeformed > 50, "the front crumples: %d beams", k.beamsDeformed);
-    int dirty = 0;
-    for (int i = 0; i < d.nPieces; ++i) dirty += k.piece[i].dirty;
-    printf("pieces re-voxelized since spawn: %d of %d\n", dirty, d.nPieces);
+    float front = 0, len1 = meshLength(k, "after the crash", &front);
+    printf("mesh after the crash: %.3f m long (was %.3f), front at z %.3f\n", len1, len0, front);
+    CHECK(len1 < len0 - 0.05f, "the mesh crumples with the nodes: %.3f -> %.3f m", len0, len1);
+    CHECK(front > -25.15f, "the bumper's mesh stops at the wall: front z %.3f", front);
     if (ppm) writePPM(ppm, k);
     sb::carFree(k);
     sb::defFree(d);

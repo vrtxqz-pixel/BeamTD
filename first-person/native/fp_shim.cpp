@@ -1201,6 +1201,8 @@ inline bool chaseCam(float dt);
 inline void flush(void* app);
 inline void explode(const Vec3& at, float size);
 inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool fast, double dt, bool* tap);
+inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
+inline void drawForward(const void* vp, const void* light);
 }  // namespace sbg
 
 // ---- FIRE button and touch routing ----------------------------------------
@@ -2278,6 +2280,7 @@ long h_particleRender(void* r, void* ps, const void* cam, int w, int h, float fo
             gFillDrawn = pp::budget((uint8_t*)ps, gFillCover, ends, gFillBudget);
         }
     }
+    if (outer && light) sbg::drawForward(m0, light);  // the mesh renderer: soft-body cars before the particles
     ++gParticleDrawDepth;
     long ret = o_particleRender(r, ps, cam, w, h, fov, a, b, c, m0, m1, light);
     if (--gParticleDrawDepth == 0) gPerf.addMs(Perf::PARTICLE_DRAW, t0);
@@ -2431,7 +2434,9 @@ void saveBans() {
     fclose(f);
 }
 
+unsigned gSwaps;  // frames shown (the soft-body cars' last-frame node positions)
 unsigned h_swap(void* display, void* surface) {
+    ++gSwaps;
     netTick();
     gPerf.endFrame(nowSec());
     return o_swap(display, surface);
@@ -2444,6 +2449,7 @@ long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
     long ret = o_voxelRender(r, cam, w, h, fov, a, b, c, d, m0, m1, cull);
+    sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
     gPerf.addMs(Perf::WORLD_DRAW, t0);
     return ret;
 }
@@ -4080,8 +4086,6 @@ __attribute__((constructor)) void init() {
     sym(core, "_ZN10VoxelStore9evictionsEv", e_storeEvictions);
     sym(core, "_ZN8Es2Scene9addShapesERK9SceneDataRKNSt6__ndk16vectorIiNS3_9allocatorIiEEEE", drv::e_es2AddShapes);
     sym(core, "_ZN13VoxelRenderer9addShapesERK9SceneDataRKNSt6__ndk16vectorIiNS3_9allocatorIiEEEE", drv::e_voxAddShapes);
-    sym(core, "_ZN13VoxelRenderer11uploadShapeERK9SceneDatai", sbg::e_voxUpload);
-    sym(core, "_ZN8Es2Scene10buildShapeERK9SceneDatai", sbg::e_es2Build);
     mv::ray = rayMove;
     sym(core, "_ZNK9ShapeGrid8queryBoxERK4Vec3S2_RNS_7ScratchE", e_queryBoxScratch);
     sym(core, "_ZNK9ShapeGrid15ensureLooseGridEv", e_ensureLoose);
