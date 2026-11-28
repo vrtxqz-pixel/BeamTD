@@ -292,13 +292,16 @@ def main():
     ap.add_argument('--vehicle', required=True)
     ap.add_argument('--config')
     ap.add_argument('--paint')
-    ap.add_argument('--voxel', type=float, default=0.1)
+    ap.add_argument('--voxel', type=float, default=0.05)
     ap.add_argument('--piece', type=float, default=0.8, help='piece size (m)')
     ap.add_argument('-o', '--out', required=True)
     ap.add_argument('--preview')
     ap.add_argument('--report')
     a = ap.parse_args()
     t0 = time.time()
+
+    def step(msg):
+        print('[%6.1fs] %s' % (time.time() - t0, msg), file=sys.stderr, flush=True)
     roots = [os.path.abspath(r) for r in a.root]
     vdir = next((os.path.join(r, 'vehicles', a.vehicle) for r in roots if os.path.isdir(os.path.join(r, 'vehicles', a.vehicle))), None)
     cdirs = [os.path.join(r, 'vehicles', 'common') for r in roots if os.path.isdir(os.path.join(r, 'vehicles', 'common'))]
@@ -328,7 +331,9 @@ def main():
         wheel_mass.append(m)
         node_mass[w['n1']] += m * 0.5
         node_mass[w['n2']] += m * 0.5
+    step('vehicle: %d nodes, %d beams' % (len(v.nodes), len(v.beams)))
     rate, wmax, cmax = substep_rate(v, node_mass)
+    step('substep rate %d Hz' % rate)
 
     groups = {}
 
@@ -356,7 +361,9 @@ def main():
         up /= np.linalg.norm(up) or 1
         wframes.append(((p1 + p2) * 0.5, np.stack([ax, up, np.cross(ax, up)])))
     wanted = [fb['mesh'] for fb in v.flexbodies if not fb['mesh'].endswith('_dmg')]
+    step('mesh index: %d files' % len(lib.files))
     meshes = lib.find_many(sorted(set(wanted)))
+    step('meshes: %d of %d found, %d triangles' % (len(meshes), len(set(wanted)), sum(len(m.tris) for m in meshes.values())))
     body_cells, wheel_acc, missing, used = [], [dict() for _ in v.wheels], [], []
     for fi, fb in enumerate(v.flexbodies):
         if fb['mesh'].endswith('_dmg'):
@@ -367,6 +374,11 @@ def main():
             continue
         used.append(fb['mesh'])
         tf = flex_transform(fb)
+        span = np.ptp(tf(mesh.tris.reshape(-1, 3)), axis=0).max() if len(mesh.tris) else 0
+        if span > 12.0:  # a mesh bigger than any car: wrong units or placement; leave it out
+            missing.append('%s (%.0f m across)' % (fb['mesh'], span))
+            used.pop()
+            continue
         wi = next((wheel_of[g] for g in fb['groups'] if g in wheel_of), None)
         if wi is not None:
             o, R = wframes[wi]
@@ -381,7 +393,9 @@ def main():
             continue
         for k, val in voxelize(mesh, tf, mats, paint, cell, lambda p: p).items():
             body_cells.append((fi, k, val))
+        step('  %s: %d triangles' % (fb['mesh'], len(mesh.tris)))
     del meshes
+    step('voxelized: %d body cells, wheel cells %s' % (len(body_cells), [len(x) for x in wheel_acc]))
 
     # ---- palette
     def summary(val):
@@ -392,6 +406,7 @@ def main():
     for rgb, alpha, cls in body_summ + [s for ws in wheel_summ for s in ws.values()]:
         by_class.setdefault(cls, []).append(list(rgb) + [alpha])
     pal, pindex = build_palette(by_class)
+    step('palette')
 
     # ---- points, bindings, pieces
     pts = np.array([(np.array(k) + 0.5) * cell for _, k, _ in body_cells]) if body_cells else np.zeros((0, 3))
@@ -408,7 +423,9 @@ def main():
     for key, idxs in sets.items():
         mem = sorted({m for g in key for m in node_groups.get(g, [])})
         node_sets[key] = (mem if len(mem) >= 3 else list(range(len(v.nodes))), idxs)
+    step('binding %d points' % len(pts))
     bind_n, bind_c = bind_points(pts, npos, node_sets)
+    step('bound')
 
     keys = {}
     for i in range(len(pts)):
@@ -421,7 +438,7 @@ def main():
     cent = np.array([pts[p].mean(0) for p in big])
     for p in small:
         big[int(((cent - pts[p].mean(0)) ** 2).sum(1).argmin())] += p
-    margin = 2
+    margin = 3
     piece_recs, fit_recs, order = [], [], []
     for p in big:
         P = pts[p]
@@ -468,7 +485,7 @@ def main():
     nm = name.encode('utf-8')[:63]
     out += MAGIC + struct.pack('<IIff', VERSION, 0, cell, float(rate))
     out += struct.pack('<9I', len(v.nodes), len(v.beams), len(v.hydros), len(v.torsionbars), len(v.wheels),
-                       len(piece_recs), len(order), len(fit_recs), len(groups) and 0)
+                       len(piece_recs), len(order), len(fit_recs), len(v.slidenodes))
     out += struct.pack('<4f', *paint) + nm + b'\0' * (64 - len(nm))
     for i, n in enumerate(v.nodes):
         flags = (1 if n['collision'] else 0) | (2 if n['selfCollision'] else 0) | (4 if n['fixed'] else 0)
@@ -491,6 +508,10 @@ def main():
                            f(h['beamDamp']), f(h['beamDeform']), f(h['beamStrength']), f(h['beamPrecompression']))
     for t in v.torsionbars:
         out += struct.pack('<4HHH4f', *t['n'], gid(t['breakGroup']), 0, f(t['spring']), f(t['damp']), f(t['deform']), f(t['strength']))
+    for s in v.slidenodes:
+        rail = (s['rail'] + [0] * 8)[:8]
+        flags = (1 if s['looped'] else 0) | (2 if s['capped'] else 0) | (4 if s['attached'] else 0)
+        out += struct.pack('<HBB8H3f', s['node'], min(len(s['rail']), 8), flags, *rail, f(s['spring']), f(s['strength']), f(s['tolerance']))
     for wi, w in enumerate(v.wheels):
         r = ratios.get(w['name'], 0.0)
         out += struct.pack('<3hBB9fi', w['n1'], w['n2'], w['arm'], 1 if r > 0 else 0, 0, w['radius'], w['width'], w['friction'],
@@ -518,6 +539,7 @@ def main():
     rep = {
         'name': name, 'config': cfg_name, 'paint': paint, 'voxel': cell, 'rate_hz': rate, 'omega_max': wmax, 'damp_max': cmax,
         'nodes': len(v.nodes), 'beams': len(v.beams), 'hydros': len(v.hydros), 'torsionbars': len(v.torsionbars),
+        'slidenodes': len(v.slidenodes), 'beams_missing': v.missing_beams[:20],
         'wheels': [{'name': w['name'], 'radius': w['radius'], 'drive_ratio': ratios.get(w['name'], 0.0), 'mass': wheel_mass[i],
                     'voxels': int((wheel_shapes[i][2] > 0).sum()) if wheel_shapes[i] is not None else 0} for i, w in enumerate(v.wheels)],
         'mass_kg': float(node_mass.sum()), 'pieces': len(piece_recs), 'points': len(order), 'fit_nodes': len(fit_recs),

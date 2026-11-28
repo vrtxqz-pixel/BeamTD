@@ -560,14 +560,13 @@ def build_vehicle(db, main_name, config, log=None):
            'beamDamp': num(resolve_value(v.options.get('beamDamp'), variables), 580.0),
            'beamDeform': num(resolve_value(v.options.get('beamDeform'), variables), 220000.0),
            'beamStrength': num(resolve_value(v.options.get('beamStrength'), variables), INF)}
-    v.beams, missing = [], 0
+    v.beams, missing = [], []
     for row in process_table(main.get('beams', [])):
         row = resolve_value(row, variables)
         a, b = ni(row.get('id1:')), ni(row.get('id2:'))
         if a is None or b is None or a == b:
-            missing += 1
-            continue
-        if row.get('optional') is True and (a is None or b is None):
+            if row.get('optional') is not True:
+                missing.append('%s-%s' % (row.get('id1:'), row.get('id2:')))
             continue
         bt = row.get('beamType', 0)
         bt = bt if isinstance(bt, int) and not isinstance(bt, bool) else 0
@@ -599,11 +598,21 @@ def build_vehicle(db, main_name, config, log=None):
             continue
         h = {'n': (a, b), 'input': row.get('inputSource', 'steering') or 'steering',
              'factor': num(row.get('inputFactor'), 1.0), 'inRate': num(row.get('inRate'), 2.0),
-             'outRate': num(row.get('outRate'), 2.0), 'inLimit': num(row.get('inLimit'), 0.0),
+             'outRate': num(row.get('outRate'), num(row.get('inRate'), 2.0)), 'inLimit': num(row.get('inLimit'), 0.0),
              'outLimit': num(row.get('outLimit'), 2.0), 'autoCenterRate': num(row.get('autoCenterRate'), num(row.get('inRate'), 2.0)),
              'beamSpring': num(row.get('beamSpring'), opt['beamSpring']), 'beamDamp': num(row.get('beamDamp'), opt['beamDamp']),
              'beamDeform': num(row.get('beamDeform'), opt['beamDeform']), 'beamStrength': num(row.get('beamStrength'), opt['beamStrength']),
              'beamPrecompression': num(row.get('beamPrecompression'), 1.0)}
+        # hydros.lua: a beam hydro's length ratio is centred on 1; "factor" (or extentFactor) sets both
+        # extents (1 -/+ |factor|) and the input's direction (stage2.lua does the same for torsion hydros)
+        if isinstance(row.get('inExtent'), (int, float)):
+            h['inLimit'] = float(row['inExtent'])
+        if isinstance(row.get('outExtent'), (int, float)):
+            h['outLimit'] = float(row['outExtent'])
+        fac = row.get('extentFactor', row.get('factor'))
+        if isinstance(fac, (int, float)) and not isinstance(fac, bool):
+            h['inLimit'], h['outLimit'] = 1.0 - abs(fac), 1.0 + abs(fac)
+            h['factor'] = 1.0 if fac >= 0 else -1.0
         bg = row.get('breakGroup')
         h['breakGroup'] = [g for g in (bg if isinstance(bg, list) else [bg]) if isinstance(g, str) and g]
         v.hydros.append(h)
@@ -669,6 +678,27 @@ def build_vehicle(db, main_name, config, log=None):
             i = ni(row.get(k))
             if i is not None:
                 v.ref[k[:-1]] = i
+
+    # rails (dict of named node polylines) and slide nodes held on them: the steering rack slides
+    # between the Covet's subframe nodes this way, and nothing else keeps it from swinging
+    rails = main.get('rails') if isinstance(main.get('rails'), dict) else {}
+    v.rails = {}
+    for name, r in rails.items():
+        if not isinstance(r, dict):
+            continue
+        links = [ni(x) for x in (r.get('links:') or []) if isinstance(x, str)]
+        if len(links) >= 2 and all(x is not None for x in links):
+            v.rails[name] = {'nodes': links, 'looped': r.get('looped') is True, 'capped': r.get('capped') is not False}
+    v.slidenodes = []
+    for row in process_table(main.get('slidenodes', [])):
+        row = resolve_value(row, variables)
+        nd = ni(row.get('id:'))
+        rail = v.rails.get(row.get('railName'))
+        if nd is None or rail is None or nd in rail['nodes']:
+            continue
+        v.slidenodes.append({'node': nd, 'rail': rail['nodes'], 'looped': rail['looped'], 'capped': rail['capped'],
+                             'attached': row.get('attached') is not False, 'tolerance': num(row.get('tolerance'), 0.0),
+                             'spring': num(row.get('spring'), opt['beamSpring']), 'strength': num(row.get('strength'), INF)})
 
     # powertrain: device rows plus the sections named after devices
     v.powertrain = []

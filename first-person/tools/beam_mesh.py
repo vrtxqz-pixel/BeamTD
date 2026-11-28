@@ -35,6 +35,14 @@ class Collada:
     def __init__(self, path):
         self.path = path
         root = ET.parse(path).getroot()
+        # <asset><unit meter="0.01"/>: the common wheels, tyres and hubcaps are modelled in centimetres
+        self.unit = 1.0
+        u = root.find('%sasset/%sunit' % (NS, NS))
+        if u is not None:
+            try:
+                self.unit = float(u.get('meter', '1'))
+            except ValueError:
+                self.unit = 1.0
         self.materials = {}
         for m in root.iter(NS + 'material'):
             self.materials[m.get('id')] = m.get('name') or re.sub(r'-material$', '', m.get('id', ''))
@@ -98,7 +106,7 @@ class Collada:
             return out
         t = np.concatenate(tris)
         h = np.concatenate([t, np.ones(t.shape[:2] + (1,))], axis=2)
-        out.tris = (h @ world.T)[:, :, :3]
+        out.tris = (h @ world.T)[:, :, :3] * self.unit
         out.uvs = np.concatenate(uvs)
         out.mat = mats
         return out
@@ -304,6 +312,8 @@ def shade(materials, name, uv, paint):
         c[:, :3] *= dcv
         if st.get('instanceDiffuse'):
             c[:, :3] *= np.array(paint[:3], dtype=np.float32)
+            # the paint layer's mask tops out at alpha 0.5 (hatch_c.dds and kin): 0.5 is full paint
+            c[:, 3] = np.clip(c[:, 3] * 2.0, 0.0, 1.0)
         a = c[:, 3:4]
         if i == 0:
             out[:, :3] = c[:, :3]
