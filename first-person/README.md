@@ -86,6 +86,12 @@ for everyone.
   their fonts, images and sounds read from the ZIP and their `DrawLine`s drawn
   in the engine's own line pass. A function the host lacks stops that script
   with a plain on-screen error.
+- Soft-body cars (`docs/SOFTBODY.md`): BeamNG vehicles, converted on a computer
+  from the player's own BeamNG data (`tools/beam_convert.py`), run BeamNG-style
+  node-and-beam physics (plastic dents, breaking parts, shocks, steering, tyres,
+  gearbox) and are drawn as engine voxel shapes re-voxelized as they dent. They
+  are in the Spawn panel under Soft-body car and drive with the vehicle controls;
+  hard hits carve the level and blasts throw them. Single player.
 - Mods (`.tdmod`, `docs/TDMOD-FORMAT.md`; replaces the old `.bin` map
   importer): **Play > Mods > Install .tdmod** picks a file with the Android
   picker; `native/mods.h` checks the whole archive (names, sizes, CRCs, the
@@ -157,6 +163,11 @@ make APK_DIR=<extracted v4.2 apk> NDK=<android-ndk-r27c> OUT=build test
 python3 tools/package_apk.py <v4.2.apk> build assets build/Breakdown-FirstPerson.apk
 ```
 
+Soft-body cars are never in git (they come from BeamNG's data): `make test
+SB_CAR=hatch.sbc` adds the real-car checks, and `make apk-assets
+SOFTBODY_CARS="hatch.sbc ..."` bundles cars for `package_apk.py <v4.2.apk>
+build build/apk_assets <out.apk>`. See `docs/SOFTBODY.md`.
+
 The packager renames the manifest package (default `com.breakdown.zylxdev`),
 sets the launcher label (Breakdown) and icons (`res/`), adds
 `android.permission.INTERNET`, rewrites the scripts' data path and signs v1+v2
@@ -172,4 +183,5 @@ public brokers are free test services with no uptime promise; if all three
 are down, use your own relay. Destruction from before a player joined is not sent, and debris
 physics differs per phone. Placed bombs and other players are hidden by a
 line-of-sight ray, not a depth test. Blowtorch, extinguisher, spray can, plank
-and ammo are not implemented.
+and ammo are not implemented. Soft-body cars have only run in the desktop
+engine harness, not on a phone; their CPU cost there is untested.

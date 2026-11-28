@@ -15,7 +15,7 @@ os.makedirs(out, exist_ok=True)
 rr = os.path.abspath(render_run)
 files = '/data/data/' + rr + '/files'  # the shim's files dir (appFile reads the process name)
 os.makedirs(files, exist_ok=True)
-subprocess.run(['rm', '-rf', files + '/spawnmods'])
+subprocess.run(['rm', '-rf', files + '/spawnmods', files + '/softbody'])  # soft-body cars (rh_softbody.py) add a category
 modzip = os.path.join(out, 'line-test.zip')
 subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'make_line_mod.py'), modzip], check=True)
 

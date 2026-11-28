@@ -127,5 +127,6 @@ check(rc == 0 and 'mesh renderer (ES2 path) 1' in log, 'mesh renderer run (exit 
 m0, m1 = stat(log, 100, 0), stat(log, 140, 0)
 check('blocked' in mod(log, 61, 'sb spawn'), 'no second car on top of the first: %s' % mod(log, 61, 'sb spawn'))
 check(m0 is not None and m1 is not None and m0['bent'] == 0, 'the car spawns, settles and survives a blast there: %s' % (m1 and '%.2f m bent' % m1['plastic']))
+shutil.rmtree(files + '/softbody', ignore_errors=True)  # other harness runs see no Soft-body car category
 print('soft-body car: in the engine' if not fails else '%d soft-body car checks failed' % fails)
 sys.exit(1 if fails else 0)
