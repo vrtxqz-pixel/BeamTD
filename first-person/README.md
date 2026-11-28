@@ -168,6 +168,11 @@ SB_CAR=hatch.sbc` adds the real-car checks, and `make apk-assets
 SOFTBODY_CARS="hatch.sbc ..."` bundles cars for `package_apk.py <v4.2.apk>
 build build/apk_assets <out.apk>`. See `docs/SOFTBODY.md`.
 
+With only a Breakdown release at hand (no v4.2 APK), `tools/v42_from_build.py
+<breakdown.apk> <APK_DIR>` rebuilds `APK_DIR` and `tools/base_from_build.py
+<breakdown.apk> <base.apk>` makes the base `package_apk.py` takes instead of the
+v4.2 APK.
+
 The packager renames the manifest package (default `com.breakdown.zylxdev`),
 sets the launcher label (Breakdown) and icons (`res/`), adds
 `android.permission.INTERNET`, rewrites the scripts' data path and signs v1+v2

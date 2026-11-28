@@ -68,6 +68,7 @@ static int gW = 1200, gH = 540;
 
 // ---- the engine's window and platform ----
 static int gFrame, gFrames = 120;
+static bool gModEnd;  // RH_MOD_SCRIPT's "end": the run stops before gFrames
 static const char* gOut = ".";
 static const char* gCmdLine = "";
 static int gShots[8], gNShots;
@@ -215,7 +216,7 @@ extern "C" __attribute__((visibility("default"))) bool _ZN6Window6createEiiiPKc(
     return true;
 }
 extern "C" __attribute__((visibility("default"))) void _ZN6Window10pollEventsEv(char* self) {
-    if (gFrame >= gFrames) self[0x10] = 1;  // App::run ends its loop
+    if (gFrame >= gFrames || gModEnd) self[0x10] = 1;  // App::run ends its loop
 }
 static void savePpm(int frame) {
     typedef void (*ReadPixels)(int, int, int, int, unsigned, unsigned, void*);
@@ -371,12 +372,27 @@ static void shadowsStep() {
 
 // RH_MOD_SCRIPT=<file>: lines "<frame> <command>" for the shim's fp_debug_mod (spawn mods and
 // their scripts: install, place, key, look, state, reg, body), each run at the start of its frame.
+// "+<n> <command>": n frames after the level's physics first ran (fp_debug_scene), however long the
+// level took to load (the mesh renderer's: about 110 frames here). Two commands are render_run's
+// own: "shot" saves the frame, "end" ends the run.
 static const char* (*gModCmd)(const char*);
+static void* (*gModScene)();
 static char gModLines[256][320];
-static int gModFrames[256], gNModLines;
+static int gModFrames[256], gNModLines, gModLevel = -1;
+static bool gModRel[256];
 static void modStep() {
-    for (int i = 0; i < gNModLines; ++i)
-        if (gModFrames[i] == gFrame) { printf("mod %d: %s -> %s\n", gFrame, gModLines[i], gModCmd(gModLines[i])); fflush(stdout); }
+    if (gModLevel < 0 && gModScene && gModScene()) {
+        gModLevel = gFrame;
+        printf("mod: level running at frame %d\n", gFrame);
+    }
+    for (int i = 0; i < gNModLines; ++i) {
+        int at = gModRel[i] ? (gModLevel < 0 ? -1 : gModLevel + gModFrames[i]) : gModFrames[i];
+        if (at != gFrame) continue;
+        const char* c = gModLines[i];
+        const char* r = !strcmp(c, "shot") ? (savePpm(gFrame), "saved") : !strcmp(c, "end") ? (gModEnd = true, "ending") : gModCmd(c);
+        printf(gModRel[i] ? "mod +%d: %s -> %s\n" : "mod %d: %s -> %s\n", gModFrames[i], c, r);
+        fflush(stdout);
+    }
 }
 // RH_PROF=<from>-<to>: a CPU sample every millisecond of process time (every thread, the GL driver's
 // too) between those frames, then the 30 functions most samples fell in (dladdr: exported names).
@@ -671,6 +687,7 @@ int main(int argc, char** argv) {
     }
     if (const char* mf = getenv("RH_MOD_SCRIPT")) {
         gModCmd = (const char* (*)(const char*))dlsym(lib, "fp_debug_mod");
+        gModScene = (void* (*)())dlsym(lib, "fp_debug_scene");
         FILE* f = fopen(mf, "r");
         if (!gModCmd || !f) { fprintf(stderr, "render_run: RH_MOD_SCRIPT needs the shim (fp_debug_mod) and the file\n"); return 2; }
         char line[400];
@@ -679,6 +696,8 @@ int main(int argc, char** argv) {
             if (sscanf(line, "%d %n", &fr, &used) < 1 || line[0] == '#') continue;
             char* c = line + used;
             c[strcspn(c, "\r\n")] = 0;
+            gModRel[gNModLines] = line[strspn(line, " \t")] == '+';
+            if (gModRel[gNModLines] && !gModScene) { fprintf(stderr, "render_run: \"+<n>\" lines need the shim's fp_debug_scene\n"); return 2; }
             gModFrames[gNModLines] = fr;
             snprintf(gModLines[gNModLines++], sizeof gModLines[0], "%s", c);
         }

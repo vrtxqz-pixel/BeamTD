@@ -55,6 +55,8 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
 - `make test SB_CAR=hatch.sbc`: `tools/test_softbody.cpp` (a synthetic car, then the real car
   settling, parking, accelerating, steering and hitting a wall) and `tools/harness/rh_softbody.py` in
   the real x86_64 engine on both renderers. Without `SB_CAR`, only the synthetic car runs.
+  `rh_softbody.py` times its steps from the level's first physics step (render_run's `+<n>` script
+  lines): the mesh renderer's level takes over 100 frames to load in the harness.
 - Harness commands through `fp_debug_mod("sb ...")`: `spawn`, `stat [i]`, `drive t s [b]`, `enter`,
   `boom`, `boomat`, `grid`, `dumpgrid`.
 - A level's ground as the game samples it can be replayed on the desktop:
@@ -69,4 +71,5 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
 - Dents are redrawn on 64-bit phones only; 32-bit builds draw rigid pieces.
 - Holding GAS with full steering into a wall after a crash can make a few crushed nodes jitter
   (bounded, the car stays together).
-- Only the Ibishu Covet (`hatch`) has been converted and tested so far.
+- Converted and tested so far (desktop and engine harness, default configuration each): the Ibishu
+  Covet (`hatch`), the Ibishu Pessima (`pessima`) and the Gavril D-Series (`pickup`).
