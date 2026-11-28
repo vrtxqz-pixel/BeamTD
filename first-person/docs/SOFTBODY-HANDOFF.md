@@ -38,7 +38,16 @@
   G-buffer and forward, full throttle 1.6 s (Covet 21.5 km/h, Pessima 20.1, D-Series 17.8), brakes
   to a stop, steers (36 / 33 / 17 degrees), a blast dents and moves it; mesh renderer: a second car on
   top refused, survives a blast. Frames: skill ZIP `logs/first-person/v73/evidence/`.
-- `make -i test SB_CAR=hatch.sbc`: see `logs/first-person/v73/make-test.txt` in the skill ZIP.
+- `make -i test APK_DIR=<hard-linked copy> SB_CAR=hatch.sbc` (skill ZIP
+  `logs/first-person/v73/make-test.txt`): every desktop suite passes, `test_softbody_gl` included, and
+  the shim links with 58 hooks on all four ABIs; render tests startup, autodetect, lights, lines, the
+  Spawn panel by touch and the Covet's soft-body run pass. As in v72, rh_upscale (two GSR checks) and
+  rh_shadows fail from this sandbox's Mesa: the engine alone already moves a body's shadow here
+  (0 -> 515 texels where it lands), so "Off" fails, and "on"/"smooth" must beat that number and tie
+  it this run (v72's run: 493, so they passed; the shim from before the soft-body work, `7a15144`,
+  failed "smooth" the same way at 505 against 509).
+- APK: 101.7 MB, `apksigner verify` (v1 + v2) and `zipalign -c -p 4` pass, cert 7e519bac...92dccb.
+  Against v72: 8 entries changed (the three cars, four shims, `hud.lua`), the other 459 identical.
 - Only the x86_64 build runs here; the other three ABIs are built from the same code (the render
   hooks are found by symbol on every ABI) but not run.
 
