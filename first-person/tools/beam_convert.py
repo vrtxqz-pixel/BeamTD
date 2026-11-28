@@ -390,6 +390,12 @@ def main():
     out += struct.pack('<4i', *ref)
     out += b'\0' * (256 * 34)  # the voxel palette of version 1, unused
     out += section
+    # TRI1 (optional, after the mesh): the collision triangles other cars and the player meet
+    tris = [t for t in v.triangles if all(i < len(v.nodes) for i in t['n'])]
+    out += b'TRI1' + struct.pack('<I', len(tris))
+    for t in tris:
+        out += struct.pack('<4H', *t['n'], gid(t['breakGroup']))
+    step('collision triangles: %d' % len(tris))
     Path(a.out).write_bytes(bytes(out))
 
     rep = {
@@ -401,7 +407,7 @@ def main():
         'mass_kg': float(node_mass.sum()), 'triangles': int(len(rmesh['tris'])), 'vertices': int(len(rmesh['pos'])),
         'materials': len(mats_out), 'material_list': mat_rep, 'textures': len(textures), 'texture_bytes': tex_bytes, 'submeshes': n_sub,
         'bind_error_max_m': round(float(bind_err.max(initial=0)), 5), 'bind_over_1cm': int((bind_err > 0.01).sum()),
-        'break_groups': len(groups), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
+        'break_groups': len(groups), 'collision_triangles': len(tris), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
         'torque_peak': max(t for _, t in torque), 'bytes': len(out), 'seconds': round(time.time() - t0, 1), 'log': log[:20],
     }
     if a.report:

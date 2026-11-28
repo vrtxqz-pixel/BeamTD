@@ -17,11 +17,12 @@ static int gFail = 0;
 
 static double now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-// ground (y < 0), 140 m of it ahead of z = 0, and when wallZ > 0 a wall 2 m thick facing +Z at z = -wallZ
+// ground (y < 0), 140 m of it ahead of z = 0, and when wallZ > 0 a wall 2 m thick facing +Z at z = -wallZ;
+// when curbZ > 0 a curb curbH tall and 1 m deep with its face at z = -curbZ
 struct TestWorld {
     sb::World w;
     std::vector<uint16_t> cells;
-    void build(float wallZ) {
+    void build(float wallZ, float curbZ = 0, float curbH = 0.2f) {
         w.cell = 0.1f;
         w.org[0] = -12; w.org[1] = -1; w.org[2] = -130;
         w.dims[0] = 240; w.dims[1] = 50; w.dims[2] = 1400;
@@ -32,12 +33,53 @@ struct TestWorld {
                     float wy = w.org[1] + (y + 0.5f) * w.cell, wz = w.org[2] + (z + 0.5f) * w.cell, wx = w.org[0] + (x + 0.5f) * w.cell;
                     bool solid = wy < 0;
                     if (wallZ > 0 && wz < -wallZ && wz > -wallZ - 2 && wy < 3 && wx > -6 && wx < 6) solid = true;
+                    if (curbZ > 0 && wz < -curbZ && wz > -curbZ - 1 && wy < curbH && wx > -6 && wx < 6) solid = true;
                     if (solid) cells[(size_t)x + (size_t)w.dims[0] * ((size_t)y + (size_t)w.dims[1] * z)] = 1;
                 }
         w.cells = cells.data();
         w.friction = 1.0f;
     }
 };
+
+// As the game does once a frame (native/softbody_glue.h): the hits sb::carveRadius says break what
+// they hit cut a hole in it. Returns the cells removed; *ground gets those below y = 0.
+static int carveFrame(sb::Car& c, sb::World& w, uint16_t* cells, int* ground) {
+    sb::Impact im[sb::kMaxImpacts];
+    int ni = sb::takeImpacts(c, im, sb::kMaxImpacts), nh = 0, removed = 0;
+    sb::V3 hits[8];
+    float hr[8];
+    for (int k = 0; k < ni && nh < 3; ++k) {
+        float r = sb::carveRadius(im[k]);
+        if (r <= 0) continue;
+        sb::V3 at = im[k].at - im[k].normal * 0.12f;
+        bool close = false;
+        for (int j = 0; j < nh && !close; ++j) close = sb::len(hits[j] - at) < r;
+        if (close) continue;
+        hits[nh] = at;
+        hr[nh++] = r;
+    }
+    for (int k = 0; k < nh; ++k) {
+        int c0[3], c1[3];
+        for (int a = 0; a < 3; ++a) {
+            float p = (&hits[k].x)[a];
+            c0[a] = (int)floorf((p - hr[k] - w.org[a]) / w.cell);
+            c1[a] = (int)ceilf((p + hr[k] - w.org[a]) / w.cell);
+        }
+        for (int zc = c0[2]; zc <= c1[2]; ++zc)
+            for (int yc = c0[1]; yc <= c1[1]; ++yc)
+                for (int xc = c0[0]; xc <= c1[0]; ++xc) {
+                    if ((unsigned)xc >= (unsigned)w.dims[0] || (unsigned)yc >= (unsigned)w.dims[1] || (unsigned)zc >= (unsigned)w.dims[2]) continue;
+                    sb::V3 q = sb::v3(w.org[0] + (xc + 0.5f) * w.cell, w.org[1] + (yc + 0.5f) * w.cell, w.org[2] + (zc + 0.5f) * w.cell);
+                    uint16_t& cell = cells[(size_t)xc + (size_t)w.dims[0] * ((size_t)yc + (size_t)w.dims[1] * zc)];
+                    if (cell && sb::len(q - hits[k]) < hr[k]) {
+                        cell = 0;
+                        ++removed;
+                        if (ground && q.y < 0) ++*ground;
+                    }
+                }
+    }
+    return removed;
+}
 
 static void testDihedral() {
     sb::V3 p[4] = {sb::v3(0.1f, 0.3f, 0.05f), sb::v3(0, 0, 0), sb::v3(1, 0.1f, 0.05f), sb::v3(1.2f, 0.4f, -0.3f)};
@@ -283,6 +325,8 @@ static float meshLength(const sb::Car& c, const char* what, float* front) {
     return zhi - zlo;
 }
 
+static void testCollisions(const sb::Def& d);
+
 static void testReal(const char* path, const char* ppm) {
     FILE* f = fopen(path, "rb");
     if (!f) { printf("no %s: real car skipped\n", path); return; }
@@ -387,7 +431,176 @@ static void testReal(const char* path, const char* ppm) {
     CHECK(front > -25.15f, "the bumper's mesh stops at the wall: front z %.3f", front);
     if (ppm) writePPM(ppm, k);
     sb::carFree(k);
+    testCollisions(d);
     sb::defFree(d);
+}
+
+// The collisions added after the phone test of v73: a wreck held on the throttle against a wall
+// with the game's carving (it dug through the floor), a car started inside the ground, a curb in
+// front of the tyres, two cars driven into each other, and the player's rays against a car.
+static float lowestNodeRest(const sb::Def& d) {
+    float lo = 1e30f;
+    for (int k = 0; k < d.nNodes; ++k) lo = fminf(lo, d.nodes[k].pos[1]);
+    return lo;
+}
+static float lowestRest(const sb::Def& d) {
+    float lo = lowestNodeRest(d);
+    for (int k = 0; k < d.nWheels; ++k) lo = fminf(lo, d.nodes[d.wheels[k].n1].pos[1] - d.wheels[k].radius);
+    return lo;
+}
+static float maxZ(const sb::Car& c) { float m = -1e30f; for (int i = 0; i < c.n; ++i) m = fmaxf(m, c.z[i]); return m; }
+
+static void testCollisions(const sb::Def& d) {
+    printf("collision triangles: %d\n", d.nTris);
+    CHECK(d.nTris > 100, "the car has BeamNG's collision triangles: %d", d.nTris);
+    // the carving rule: never the ground, never a parked car's ringing node
+    {
+        sb::Impact ground = {}, ringing = {}, crash = {};
+        ground.normal = sb::v3(0, 1, 0); ground.speed = 30; ground.carIn = 30;
+        ringing.normal = sb::v3(0, 0, 1); ringing.speed = 60; ringing.carIn = 0.2f;
+        crash.normal = sb::v3(0, 0, 1); crash.speed = 14; crash.carIn = 13.9f;
+        CHECK(sb::carveRadius(ground) == 0, "a hit on the ground carves nothing");
+        CHECK(sb::carveRadius(ringing) == 0, "a node ringing on a parked wreck carves nothing");
+        CHECK(sb::carveRadius(crash) > 0.2f, "a 50 km/h crash breaks the wall: %.2f m", sb::carveRadius(crash));
+    }
+    const float base = -lowestRest(d) + 0.05f;
+    // 1. 50 km/h into a wall, then 5 s of full throttle and full steering against it, carving as the
+    // game does: the wall breaks, the floor does not, and the car stays on it
+    {
+        TestWorld tw;
+        tw.build(25);
+        sb::Car k;
+        CHECK(sb::carInit(k, d, sb::v3(0, base, -15), 0), "wreck init");
+        run(k, tw.w, 2);
+        for (int i = 0; i < k.n; ++i) k.vz[i] -= 13.9f;
+        for (int i = 0; i < d.nWheels; ++i) k.wOmega[i] = k.wSign[i] * 13.9f / d.wheels[i].radius;
+        k.handbrake = false;
+        int wall = 0, floor = 0;
+        float low = 1e30f;
+        for (int fr = 0; fr < 210 && !k.dead; ++fr) {
+            if (fr == 60) k.throttle = 1;  // pinned against the wall: 3 s straight, then 2 s full lock
+            if (fr == 150) k.steer = 1;
+            sb::step(k, tw.w, 1.0f / 30);
+            sb::visuals(k);
+            wall += carveFrame(k, tw.w, tw.cells.data(), &floor);
+            low = fminf(low, minY(k));
+        }
+        printf("wreck on the throttle: wall cells carved %d, floor cells %d, lowest node %.3f, origin y %.2f, dead %d\n", wall, floor, low,
+               k.origin.y, k.dead);
+        // the floor the car stands on, short of the wall's foot (a carve low on the wall dents that)
+        int holes = 0;
+        for (int zc = 0; zc < tw.w.dims[2]; ++zc)
+            for (int xc = 0; xc < tw.w.dims[0]; ++xc) {
+                float wz = tw.w.org[2] + (zc + 0.5f) * tw.w.cell, wx = tw.w.org[0] + (xc + 0.5f) * tw.w.cell;
+                if (wz > -24.4f && wz < -10 && fabsf(wx) < 3 && !tw.w.at(xc, 9, zc)) ++holes;  // y index 9: the floor's top cells
+            }
+        CHECK(!k.dead, "the wreck holds together");
+        CHECK(wall > 0, "the crash breaks the wall: %d cells", wall);
+        CHECK(holes == 0, "nothing digs into the floor under the car: %d cells gone (%d at the wall's foot)", holes, floor);
+        CHECK(low > -0.12f, "the wreck stays on the floor: lowest node %.3f", low);
+        // and it is not stuck: stopped, then in reverse, it backs away from the wall
+        float x0 = k.origin.x, z0 = k.origin.z;
+        k.steer = 0;
+        k.throttle = 0;
+        k.brake = 1;
+        for (int fr = 0; fr < 60 && !k.dead && fabsf(k.speed) > 0.3f; ++fr) sb::step(k, tw.w, 1.0f / 30);
+        k.brake = 0;
+        k.throttle = -1;
+        for (int fr = 0; fr < 120 && !k.dead; ++fr) {
+            sb::step(k, tw.w, 1.0f / 30);
+            carveFrame(k, tw.w, tw.cells.data(), nullptr);
+        }
+        printf("wreck at x %.2f z %.2f against the wall (face -25), then in reverse: backed %.2f m in 4 s\n", x0, z0, k.origin.z - z0);
+        CHECK(z0 > -25.0f, "the wreck is still in front of the wall: z %.2f", z0);
+        CHECK(k.origin.z - z0 > 1.0f, "the wreck backs away from the wall: %.2f m", k.origin.z - z0);
+        sb::carFree(k);
+    }
+    TestWorld flat;
+    flat.build(0);
+    // 2. started with its lowest nodes 15 cm inside the ground (as when the world changes round a
+    // car): led out, not dropped through
+    {
+        sb::Car k;
+        CHECK(sb::carInit(k, d, sb::v3(0, -lowestNodeRest(d) - 0.15f, 0), 0), "sunk init");
+        int inside0 = 0;
+        for (int i = 0; i < k.n; ++i) inside0 += k.y[i] < 0;
+        run(k, flat.w, 3);
+        printf("started sunk (%d nodes inside the ground): lowest node %.3f after 3 s, origin y %.2f, dead %d\n", inside0, minY(k), k.origin.y, k.dead);
+        CHECK(inside0 > 0, "some nodes start inside the ground: %d", inside0);
+        CHECK(!k.dead, "the sunk car holds together");
+        CHECK(minY(k) > -0.03f, "every node is led out of the ground: lowest %.3f", minY(k));
+        sb::carFree(k);
+    }
+    // 3. a 15 cm curb ahead at half throttle: the tyres meet its face and climb it instead of sinking in
+    {
+        TestWorld tc;
+        const float kerb = getenv("SB_KERB") ? (float)atof(getenv("SB_KERB")) : 0.1f;
+        tc.build(0, 8, kerb);
+        sb::Car k;
+        CHECK(sb::carInit(k, d, sb::v3(0, base, 0), 0), "curb init");
+        run(k, tc.w, 2);
+        k.handbrake = false;
+        k.throttle = getenv("SB_KERB_T") ? (float)atof(getenv("SB_KERB_T")) : 0.5f;
+        float worst = 0;
+        for (int fr = 0; fr < 150 && !k.dead; ++fr) {
+            sb::step(k, tc.w, 1.0f / 30);
+            for (int i = 0; i < d.nWheels; ++i) {
+                sb::V3 h = (sb::nodeP(k, d.wheels[i].n1) + sb::nodeP(k, d.wheels[i].n2)) * 0.5f;
+                float cy = fminf(h.y, kerb), cz = sb::clampf(h.z, -9.0f, -8.0f);
+                float pen = d.wheels[i].radius - sqrtf((h.y - cy) * (h.y - cy) + (h.z - cz) * (h.z - cz));
+                worst = fmaxf(worst, pen / d.wheels[i].radius);
+            }
+        }
+        printf("curb: deepest tyre into it %.0f%% of its radius, origin z %.2f, dead %d\n", worst * 100, k.origin.z, k.dead);
+        CHECK(!k.dead, "the curb car holds together");
+        // with the ground fan alone the tyres sank 45% into the face and the car stuck there (Covet)
+        CHECK(worst < 0.42f, "no tyre sinks into the curb's face: %.0f%% of its radius", worst * 100);
+        CHECK(k.origin.z < -8.0f, "the car climbs the curb at a gentle throttle: origin z %.2f (face at -8)", k.origin.z);
+        sb::carFree(k);
+    }
+    // 4. 30 km/h into the back of a parked car: they meet and push, neither passes through the other
+    if (d.nTris) {
+        sb::Car a, b;
+        CHECK(sb::carInit(a, d, sb::v3(0, base, 0), 0) && sb::carInit(b, d, sb::v3(0, base, -10), 0), "two cars init");
+        sb::Car* cars[2] = {&a, &b};
+        const sb::World* worlds[2] = {&flat.w, &flat.w};
+        for (int fr = 0; fr < 60; ++fr) sb::stepTogether(cars, worlds, 2, 1.0f / 30);
+        float gap0 = a.origin.z - b.origin.z, len0 = maxZ(a) - minZ(a);
+        for (int i = 0; i < a.n; ++i) a.vz[i] -= 8.3f;
+        for (int i = 0; i < d.nWheels; ++i) a.wOmega[i] = a.wSign[i] * 8.3f / d.wheels[i].radius;
+        a.handbrake = false;
+        float closest = 1e30f, bFast = 0, overlap = 0;
+        for (int fr = 0; fr < 120 && !a.dead && !b.dead; ++fr) {
+            sb::stepTogether(cars, worlds, 2, 1.0f / 30);
+            closest = fminf(closest, a.origin.z - b.origin.z);
+            bFast = fmaxf(bFast, b.speed);  // along its own forward (-Z), the way it is shoved
+            overlap = fmaxf(overlap, maxZ(b) - minZ(a));
+        }
+        printf("rear-ended at 30 km/h: centres %.2f m apart at closest (car %.2f m long), parked car pushed to %.1f km/h, deepest overlap %.2f m, %d contacts, dead %d %d\n",
+               closest, len0, bFast * 3.6f, overlap, a.carHits, a.dead, b.dead);
+        CHECK(!a.dead && !b.dead, "both cars hold together");
+        CHECK(gap0 > 9.5f, "they start 10 m apart: %.2f", gap0);
+        CHECK(a.carHits > 0, "they touch: %d contacts", a.carHits);
+        CHECK(closest > len0 * 0.6f, "the moving car does not drive through the parked one: centres %.2f m apart", closest);
+        CHECK(bFast * 3.6f > 8.0f, "the parked car is shoved forward: %.1f km/h", bFast * 3.6f);
+        // the player's rays: they meet the car's skin and tyres, and miss what is beside it
+        sb::V3 o = b.origin;
+        float side = sb::rayCar(b, sb::v3(o.x + 3, o.y, o.z), sb::v3(-1, 0, 0), 6);
+        float top = sb::rayCar(b, sb::v3(o.x, o.y + 4, o.z), sb::v3(0, -1, 0), 8);
+        float miss = sb::rayCar(b, sb::v3(o.x + 3, o.y, o.z + 20), sb::v3(-1, 0, 0), 6);
+        const sb::WheelDef& w0 = d.wheels[0];
+        sb::V3 h1 = sb::nodeP(b, w0.n1), h2 = sb::nodeP(b, w0.n2), ax = sb::unit(h2 - h1);
+        sb::V3 hub = (h1 + h2) * 0.5f;
+        float out = sb::dot(hub - o, ax) > 0 ? 1.0f : -1.0f;  // from outside the car, along the axle
+        float tyre = sb::rayCar(b, hub + ax * (out * 1.5f), ax * -out, 3);
+        printf("rays at the parked car: side %.2f m, roof %.2f m below, beside it %.2f, tyre %.2f m along the axle\n", side, top, miss, tyre);
+        CHECK(side > 1.6f && side < 2.6f, "a ray from 3 m beside it meets its side: %.2f m", side);
+        CHECK(top > 2.2f && top < 3.6f, "a ray from 4 m above meets its roof: %.2f m", top);
+        CHECK(miss < 0, "a ray beside it misses: %.2f", miss);
+        CHECK(tyre > 1.3f && tyre < 1.5f, "a ray along the axle meets the tyre: %.2f m", tyre);
+        sb::carFree(a);
+        sb::carFree(b);
+    }
 }
 
 // SB_GRID=<file from the harness's "sb dumpgrid"> SB_AT="x ground z yaw": the car on the level's
@@ -447,38 +660,7 @@ static void replayGrid(const char* sbc, const char* gridPath, const char* at) {
         }
         sb::step(c, w, 1.0f / 30);
         sb::visuals(c);
-        if (getenv("SB_CARVE")) {
-            // as the game does once a frame: hard hits (> 9 m/s) cut a hole in what they hit
-            sb::Impact im[sb::kMaxImpacts];
-            int ni = sb::takeImpacts(c, im, sb::kMaxImpacts), nh = 0;
-            sb::V3 hits[8];
-            float hr[8];
-            for (int k = 0; k < ni && nh < 8; ++k) {
-                if (im[k].speed <= 9.0f) continue;
-                float r = fminf(0.2f + 0.025f * (im[k].speed - 9.0f), 0.55f);
-                sb::V3 at = im[k].at - im[k].normal * 0.12f;
-                bool close = false;
-                for (int j = 0; j < nh && !close; ++j) close = sb::len(hits[j] - at) < r;
-                if (close) continue;
-                hits[nh] = at;
-                hr[nh++] = r;
-            }
-            for (int k = 0; k < nh; ++k) {
-                int c0[3], c1[3];
-                for (int a = 0; a < 3; ++a) {
-                    float p = (&hits[k].x)[a];
-                    c0[a] = (int)floorf((p - hr[k] - w.org[a]) / w.cell);
-                    c1[a] = (int)ceilf((p + hr[k] - w.org[a]) / w.cell);
-                }
-                for (int zc = c0[2]; zc <= c1[2]; ++zc)
-                    for (int yc = c0[1]; yc <= c1[1]; ++yc)
-                        for (int xc = c0[0]; xc <= c1[0]; ++xc) {
-                            if ((unsigned)xc >= (unsigned)w.dims[0] || (unsigned)yc >= (unsigned)w.dims[1] || (unsigned)zc >= (unsigned)w.dims[2]) continue;
-                            sb::V3 q = sb::v3(w.org[0] + (xc + 0.5f) * w.cell, w.org[1] + (yc + 0.5f) * w.cell, w.org[2] + (zc + 0.5f) * w.cell);
-                            if (sb::len(q - hits[k]) < hr[k]) cells[(size_t)xc + (size_t)w.dims[0] * ((size_t)yc + (size_t)w.dims[1] * zc)] = 0;
-                        }
-            }
-        }
+        if (getenv("SB_CARVE")) carveFrame(c, w, cells.data(), nullptr);  // as the game carves
         if (fr % 5 == 0 || fr == frames - 1 || c.dead) {
             printf("  fr %3d at %.2f %.2f %.2f speed %5.1f km/h rpm %4.0f bent %3d broken %2d plastic %6.2f lowest %.3f |", fr, c.origin.x, c.origin.y,
                    c.origin.z, c.speed * 3.6f, c.rpm, c.beamsDeformed, c.beamsBroken, c.deformation, minY(c));

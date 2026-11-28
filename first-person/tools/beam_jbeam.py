@@ -589,6 +589,19 @@ def build_vehicle(db, main_name, config, log=None):
         v.beams.append(beam)
     v.missing_beams = missing
 
+    # collision triangles: BeamNG's skin that other vehicles' nodes collide with (NONCOLLIDABLE ones
+    # are for the aerodynamics only); one with a break group goes when that group breaks
+    v.triangles = []
+    for row in process_table(main.get('triangles', [])):
+        row = resolve_value(row, variables)
+        ids = [ni(row.get(k)) for k in ('id1:', 'id2:', 'id3:')]
+        if any(i is None for i in ids) or len(set(ids)) < 3:
+            continue
+        if str(row.get('triangleType', '')).upper() == 'NONCOLLIDABLE':
+            continue
+        bg = row.get('breakGroup')
+        v.triangles.append({'n': tuple(ids), 'breakGroup': [g for g in (bg if isinstance(bg, list) else [bg]) if isinstance(g, str) and g]})
+
     # hydros (steering and the like): beams whose length follows an input
     v.hydros = []
     for row in process_table(main.get('hydros', [])):

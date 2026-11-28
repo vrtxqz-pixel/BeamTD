@@ -1,3 +1,60 @@
+# v74 work in progress (2026-11-28; stopped early, the user's usage ran out)
+
+Branch `hoplite/thespiai-689af0dd--collisions-wip` (from v73 `4cccb9d`), not in PR #1, nothing
+packaged. Converted cars are not kept: run `beam_convert.py` again (it now writes `TRI1`).
+
+## The user's phone test of v73
+"Worked really well" (BeamNG's models, crashes). Problems: cars get stuck in walls and objects after
+a crash and sometimes clip and fall into the void; soft-body cars do not collide with each other; the
+player walks through them. Video frames in the skill ZIP (`logs/first-person/v74-wip/`): the Pessima
+hits a garage hedge at 57 km/h, ENGINE DEAD, then sinks through the ground in about a second.
+
+## Causes found
+- Every node impact over 9 m/s carved what it hit, the ground too (up to 0.55 m, 8 a frame), judged
+  by the node's own speed: crushed nodes ringing at the 60 m/s cap on a parked wreck dug it into the
+  floor and walls.
+- A node already inside a solid cell was ignored, so it passed through floors.
+- Tyre contact was 5 rays within 40 degrees of down: a kerb or wall ahead was invisible until the
+  tyre had sunk 40-45% of its radius into it; wheels went into walls up to the hub.
+- Nothing collided cars with each other or with the player.
+
+## Done (compiles; desktop tests)
+- `beam_jbeam.py` / `beam_convert.py`: BeamNG's `triangles` (the collision skin; NONCOLLIDABLE ones
+  skipped) in an optional `TRI1` section after `MSH1` (Covet 413, Pessima 452, D-Series 448);
+  `softbody.h` reads it (older files load without it).
+- `softbody.h`: `Impact.carIn` with `carveRadius` / `pushSpeed` (never carve an upward face; the
+  carve speed is capped by the car's own speed into the face); nodes inside solids led out
+  (`World::exitDir`, at most 3 m/s); tyre contact = the nearest solid cell in the tyre's disc (the
+  deepest is the rolling contact with drive and friction, the deepest facing elsewhere a plain push);
+  `step` split into `stepBegin`, `substepsFor`, `throttleIn`, `stepEnd`; `stepTogether` runs touching
+  cars on common substeps with node-vs-triangle contacts both ways (`buildContacts` / `contactsFor`
+  broadphase every 8 substeps, `solveContacts` impulses, `kTriThick` 5 cm); `rayCar` (triangles and
+  tyre cylinders) for the player's rays.
+- `test_softbody.cpp`: `testCollisions` (the carve rule; a wreck held on the throttle against a wall
+  with carving; a car started 15 cm inside the ground; a kerb, `SB_KERB` / `SB_KERB_T`; a 30 km/h
+  rear-end; rays) and a shared `carveFrame` (the replay's `SB_CARVE` uses the new rule).
+- Results (logs in the skill ZIP): all three cars: the wall is carved, the floor stays intact, the
+  wreck stays on it and backs away; 78-103 sunk nodes all led out; the rear-ended car is shoved to
+  16-17 km/h and the centres never come closer than 93% of a car length; rays right. Only failure:
+  the Pessima does not climb a 15 cm kerb at half throttle from a stop (a rigid wheel at a step half
+  its radius high needs about 6 kN of drive; it has about 2.5 kN).
+
+## Next steps
+1. Kerb check: settle on 10 cm (one voxel) at half throttle (`SB_KERB=0.1`). Wreck test: the car
+   rebounds about 6 m and sits in neutral while rolling back; hold it (handbrake) through the
+   rebound so it is really pinned before the throttle phases.
+2. Glue (`native/softbody_glue.h`), not started: grid buffers and shape tags per car (arrays beside
+   `gCars`: `s = Slot()` resets a slot); group cars whose boxes (+0.3 m + speed x dt) overlap and run
+   them with `sb::stepTogether`; `impacts()` through `sb::carveRadius` / `sb::pushSpeed`, at most 3
+   carves a car a frame; remove a car whose origin falls below y -120; `stat` shows `carHits`.
+3. Player (`fp_shim.cpp`): `rayMove` (the movement rays) also takes `sb::rayCar` of each car (skip
+   cars whose box the ray misses); `mv::pushOut` every frame near a car, so a car driving into a
+   standing player pushes them; the chase camera's and exit's rays stay off cars.
+4. `rh_softbody.py`: the player walks into a parked car and stops; car 0 driven into car 1; a crash
+   into a wall on the throttle stays above the ground.
+5. Reconvert the cars, `make test`, label v74, docs (`SOFTBODY.md`: collisions), package, skill ZIP,
+   draft release, PR. Later: rockets and bullets do not hit soft-body cars (the engine's raycast).
+
 # BeamTD soft-body cars: handoff (2026-11-28, v73)
 
 ## Where things are

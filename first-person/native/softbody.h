@@ -125,6 +125,10 @@ struct MeshTex { int w, h, format, levels; const uint8_t* data[14]; uint32_t siz
 enum { MAT_GLASS = 1, MAT_CUTOUT = 2, MAT_PAINT = 4, MAT_TWO_SIDED = 8 };
 const uint32_t kEtc2Srgba = 0x9279;  // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
 static_assert(sizeof(MeshVert) == 36 && sizeof(MeshMat) == 56 && sizeof(SubMesh) == 16, "sbc layout");
+// A collision triangle (the optional TRI1 section after the mesh): three nodes and the break group
+// that removes it (0xFFFF none).
+struct TriDef { uint16_t n[3], group; };
+static_assert(sizeof(TriDef) == 8, "sbc layout");
 
 struct Def {
     uint8_t* blob = nullptr;  // the file, owned; the arrays point into it
@@ -154,6 +158,8 @@ struct Def {
     const MeshVert* verts = nullptr;
     const uint32_t* idx = nullptr;
     const SubMesh* subs = nullptr;
+    int nTris = 0;                    // TRI1: BeamNG's collision triangles (none in older files)
+    const TriDef* tris = nullptr;
 };
 
 inline void defFree(Def& d) {
@@ -310,6 +316,19 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
             if (d.points[i].n[k] >= d.nNodes) return fail("point node out of range");
     for (int i = 0; i < d.nNodes; ++i)
         if (!(d.nodes[i].mass > 0) || !(d.nodes[i].mass < 1e5f)) return fail("bad node mass");
+    // optional collision triangles after the mesh (cars converted before them have none)
+    if (r.n - r.at >= 8 && !memcmp(r.p + r.at, "TRI1", 4)) {
+        r.take(4);
+        uint32_t nt = 0;
+        r.get(&nt);
+        if (r.bad || nt > 20000) return fail("bad collision triangles");
+        d.tris = (const TriDef*)r.take(sizeof(TriDef) * (size_t)nt);
+        if (r.bad) return fail("truncated collision triangles");
+        d.nTris = (int)nt;
+        for (int i = 0; i < d.nTris; ++i)
+            for (int k = 0; k < 3; ++k)
+                if (d.tris[i].n[k] >= d.nNodes) return fail("collision triangle node out of range");
+    }
     return true;
 }
 
@@ -361,12 +380,53 @@ struct World {
         }
         return -1;
     }
+    // The way out of solid cell ci for a point p inside it: the axis direction to the nearest open
+    // cell within 6 cells, up and `toward` (unit) winning near ties; *dist is how far its face is.
+    bool exitDir(V3 p, const int* ci, V3 toward, V3* dir, float* dist) const {
+        const float pk[3] = {p.x, p.y, p.z}, tw[3] = {toward.x, toward.y, toward.z};
+        float best = 1e30f, bd = 0;
+        int bk = -1, bs = 0;
+        for (int k = 0; k < 3; ++k)
+            for (int s = -1; s <= 1; s += 2) {
+                int nb[3] = {ci[0], ci[1], ci[2]};
+                for (int j = 1; j <= 6; ++j) {
+                    nb[k] = ci[k] + s * j;
+                    if (at(nb[0], nb[1], nb[2])) continue;
+                    float face = org[k] + cell * (float)(s > 0 ? ci[k] + j : ci[k] - j + 1);
+                    float dd = s > 0 ? face - pk[k] : pk[k] - face;
+                    float score = dd - (k == 1 && s > 0 ? 0.06f : 0.0f) - (tw[k] * (float)s > 0.3f ? 0.04f : 0.0f);
+                    if (score < best) { best = score; bk = k; bs = s; bd = dd; }
+                    break;
+                }
+            }
+        if (bk < 0) return false;
+        *dir = v3(0, 0, 0);
+        (&dir->x)[bk] = (float)bs;
+        *dist = fmaxf(bd, 0.0f);
+        return true;
+    }
 };
 
 // ---- the running car -------------------------------------------------------------------------
-struct Impact { V3 at, normal; float speed, mass; uint16_t who; };
+// carIn: how fast the car as a whole (its mean velocity this frame) moved into the face.
+struct Impact { V3 at, normal; float speed, mass, carIn; uint16_t who; };
 const int kMaxImpacts = 32;
 const float kMaxRel = 60.0f;  // m/s, a node's speed relative to the car (crashes stay well below)
+const float kOutSpeed = 3.0f;  // m/s, the fastest a node inside the level is led out
+
+// What a hit breaks (the radius the caller carves, 0 none). The car itself must be moving into it: a
+// crushed node ringing at the speed cap on a parked wreck dug the car through the floor and into
+// walls. Never the ground under the car (BeamNG leaves terrain alone).
+inline float carveRadius(const Impact& ip) {
+    if (ip.normal.y > 0.6f) return 0.0f;
+    float v = fminf(ip.speed, ip.carIn + 2.0f);
+    return v > 9.0f ? fminf(0.2f + 0.025f * (v - 9.0f), 0.55f) : 0.0f;
+}
+// The speed a hit pushes a loose body with: the same limit.
+inline float pushSpeed(const Impact& ip) { return fmaxf(0.0f, fminf(ip.speed, ip.carIn + 4.0f)); }
+
+// Car-to-car contact: a node of this car near a collision triangle of another car (stepTogether).
+struct Contact { uint16_t node, tri; uint8_t other; int8_t side; };
 
 struct PieceState {
     V3 pos;            // world position of the piece's grid corner (engine shape pose)
@@ -398,6 +458,7 @@ struct Car {
     float wSign[kMaxWheels] = {};  // +1 when spinning up (about n1->n2) rolls the car forward
     bool wContact[kMaxWheels] = {};
     float wPrevPen[kMaxWheels] = {};
+    float wPrevRim[kMaxWheels] = {};  // the tyre's side or top against a wall (rim contacts)
     // drivetrain
     int gear = 1;            // index into Def::gears (0 reverse, 1 neutral, 2.. forward)
     float rpm = 800, shiftT = 0;
@@ -418,6 +479,10 @@ struct Car {
     Impact impacts[kMaxImpacts];
     int nImpacts = 0;
     float maxImpact = 0;
+    // contacts with other cars (stepTogether), rebuilt every few substeps
+    Contact* cc = nullptr;
+    int nCc = 0, capCc = 0;
+    int carHits = 0;          // car-to-car contacts pushed apart since the caller last looked
     // visuals
     PieceState* piece = nullptr;
     uint32_t* pointCell = nullptr;      // cell index each point was last put in (per point)
@@ -446,6 +511,7 @@ inline void carFree(Car& c) {
         for (int i = 0; i < c.d->nPieces; ++i) free(c.piece[i].vox);
     free(c.piece);
     free(c.pointCell);
+    free(c.cc);
     c = Car();
 }
 
@@ -810,24 +876,50 @@ inline void substep(Car& c, const World& w, float dt) {
         V3 ctr = (p1 + p2) * 0.5f;
         V3 vc = (nodeV(c, a) + nodeV(c, e)) * 0.5f;
         float I = fmaxf(0.5f * wd.mass * wd.radius * wd.radius, 0.05f);
-        // the ground: rays fanned in the wheel plane around "down"
-        V3 down = v3(0, -1, 0);
-        down = unit(down - axis * dot(down, axis));
-        if (dot(down, down) < 0.5f) down = unit(c.up * -1.0f - axis * dot(c.up * -1.0f, axis));
-        V3 fwdw = unit(cross(axis, down * -1.0f));
-        float best = 0;
-        V3 nrm = v3(0, 1, 0);
-        uint16_t who = 0;
-        const float angs[5] = {0.0f, 0.35f, -0.35f, 0.7f, -0.7f};
-        for (int k = 0; k < 5; ++k) {
-            V3 dir = unit(down * cosf(angs[k]) + fwdw * sinf(angs[k]));
-            uint16_t ww = 0;
-            float hit = w.ray(ctr, dir, wd.radius + 0.02f, &ww);
-            if (hit < 0) continue;
-            float pen = wd.radius - hit;
-            if (pen > best) { best = pen; nrm = dir * -1.0f; who = ww; }
+        // The tyre against the world: every solid cell within its radius, in a slab as wide as the
+        // tyre, at its point nearest the hub. The deepest is what it rolls on (the ground, or a kerb's
+        // edge it climbs); the deepest facing another way (a wall beside the ground, the kerb's face)
+        // pushes the hub back. A fan of rays round "down" missed edges between its rays and anything
+        // ahead: tyres sank into kerbs and walls up to the hub.
+        float best = 0, rim = 0;
+        V3 nrm = v3(0, 1, 0), rimN = v3(0, 0, 0);
+        if (w.cells) {
+            const float R = wd.radius, hw = fmaxf(0.5f * wd.width, 0.05f);
+            const float cv[3] = {ctr.x, ctr.y, ctr.z}, av[3] = {axis.x, axis.y, axis.z};
+            int c0[3], c1[3];
+            for (int k = 0; k < 3; ++k) {
+                float ext = R * sqrtf(fmaxf(0.0f, 1.0f - av[k] * av[k])) + hw * fabsf(av[k]);
+                c0[k] = (int)floorf((cv[k] - ext - w.org[k]) / w.cell);
+                c1[k] = (int)floorf((cv[k] + ext - w.org[k]) / w.cell);
+            }
+            float pen[48];
+            V3 dirs[48];
+            int nh = 0;
+            for (int z = c0[2]; z <= c1[2]; ++z)
+                for (int y = c0[1]; y <= c1[1]; ++y)
+                    for (int x = c0[0]; x <= c1[0]; ++x) {
+                        if (!w.at(x, y, z)) continue;
+                        float lx = w.org[0] + x * w.cell, ly = w.org[1] + y * w.cell, lz = w.org[2] + z * w.cell;
+                        V3 q = v3(clampf(cv[0], lx, lx + w.cell) - cv[0], clampf(cv[1], ly, ly + w.cell) - cv[1], clampf(cv[2], lz, lz + w.cell) - cv[2]);
+                        float qa = dot(q, axis);
+                        if (fabsf(qa) > hw) continue;
+                        V3 rad = q - axis * qa;
+                        float dist = len(rad);
+                        if (dist >= R || dist < 1e-4f) continue;
+                        V3 n = rad * (-1.0f / dist);  // from the contact to the hub
+                        if (R - dist > best) { best = R - dist; nrm = n; }
+                        if (nh < 48) { pen[nh] = R - dist; dirs[nh++] = n; }
+                    }
+            for (int k = 0; k < nh; ++k)
+                if (dot(dirs[k], nrm) < 0.85f && pen[k] > rim) { rim = pen[k]; rimN = dirs[k]; }
         }
-        (void)who;
+        if (rim > 0) {
+            float rate = clampf((rim - c.wPrevRim[i]) / dt, -6.0f, 6.0f);
+            V3 f = rimN * (0.5f * clampf(1.2e5f * rim + 1500.0f * rate, 0.0f, 6.0e4f));
+            c.fx[a] += f.x; c.fy[a] += f.y; c.fz[a] += f.z;
+            c.fx[e] += f.x; c.fy[e] += f.y; c.fz[e] += f.z;
+        }
+        c.wPrevRim[i] = rim;
         float torque = wd.powered ? c.wSign[i] * wheelTorque * wd.ratio : 0.0f;
         float brakeT = wd.brake * c.brake + (c.handbrake ? fmaxf(wd.park, wd.brake * 0.5f) : 0.0f);
         float Flong = 0;
@@ -945,6 +1037,7 @@ inline void substep(Car& c, const World& w, float dt) {
                     if (-vn > 4.0f && c.nImpacts < kMaxImpacts) {
                         Impact& ip = c.impacts[c.nImpacts++];
                         ip.at = v3(nx, ny, nz); ip.normal = nrmv; ip.speed = -vn; ip.mass = c.mass[i]; ip.who = who;
+                        ip.carIn = -dot(c.vel, nrmv);
                     }
                     if (-vn > c.maxImpact) c.maxImpact = -vn;
                     vxn -= vn * nrmv.x; vyn -= vn * nrmv.y; vzn -= vn * nrmv.z;
@@ -956,6 +1049,18 @@ inline void substep(Car& c, const World& w, float dt) {
                         vxn *= k; vyn *= k; vzn *= k;
                     }
                 }
+            } else if (who) {
+                // Inside at both ends of the substep: the world changed round the node (a carved
+                // hole's debris, a body pushed into the car) or the push-back above landed it in
+                // another solid cell. Led out through the nearest open face at a bounded speed (half
+                // a cell in one substep would blow the car up); left alone it sank through floors.
+                V3 dir;
+                float dist;
+                if (w.exitDir(v3(nx, ny, nz), ci, unit(c.origin - v3(nx, ny, nz)), &dir, &dist)) {
+                    float want = fminf(0.5f + 15.0f * dist, kOutSpeed);
+                    float vd = vxn * dir.x + vyn * dir.y + vzn * dir.z;
+                    if (vd < want) { vxn += (want - vd) * dir.x; vyn += (want - vd) * dir.y; vzn += (want - vd) * dir.z; }
+                }
             }
         }
         VX[i] = vxn; VY[i] = vyn; VZ[i] = vzn;
@@ -963,13 +1068,10 @@ inline void substep(Car& c, const World& w, float dt) {
     }
 }
 
-// Runs the car for dt seconds of game time (substeps at the car's rate, at most maxSteps a call:
-// a slower frame runs in slow motion rather than falling apart). Inputs are read from the car.
-inline void step(Car& c, const World& w, float dt) {
-    if (!c.d || c.dead || dt <= 0) return;
+// The frame's controls before its substeps (steering rate, gearbox). False when the car sleeps
+// through the frame; *input: someone is driving it.
+inline bool stepBegin(Car& c, float dt, bool* input) {
     const Def& d = *c.d;
-    dt = fminf(dt, 0.1f);
-    float h = 1.0f / d.rate;
     // steering command with the hydros' rate (input units per second)
     float rate = d.nHydros ? (fabsf(c.steer) > fabsf(c.steerState) ? d.hydros[0].outRate : d.hydros[0].centerRate) : 2.0f;
     float ds = c.steer - c.steerState, mx = rate * dt;
@@ -989,20 +1091,31 @@ inline void step(Car& c, const World& w, float dt) {
         else if (rpmRoad < d.maxRpm * 0.38f && c.gear > 2) { --c.gear; c.shiftT = 0.3f; }
     }
     // sleeping: parked, nobody driving and everything still
-    bool input = c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake;
-    if (c.asleep && !input) return;
-    c.asleep = false;
+    *input = c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake;
+    return !c.asleep || *input;
+}
+
+// Substeps of h for dt (at most maxSteps: a slower frame runs in slow motion rather than falling
+// apart).
+inline int substepsFor(Car& c, float dt, float h) {
     c.acc += dt;
     int steps = (int)(c.acc / h);
     c.timeScale = 1;
     if (steps > c.maxSteps) { c.timeScale = (float)c.maxSteps / (float)steps; steps = c.maxSteps; c.acc = 0; }
     else c.acc -= steps * h;
+    return steps;
+}
+
+// The throttle the substeps see (a magnitude; reverse is the gear), and back.
+inline float throttleIn(Car& c) {
     float throttle = c.throttle;
     c.throttle = fabsf(throttle);
     if (c.gear == 0 && throttle > 0) c.throttle = 0;
-    for (int s = 0; s < steps; ++s) substep(c, w, h);
-    c.throttle = throttle;
-    // blown up?
+    return throttle;
+}
+
+// After the substeps: blown up, the car's frame, falling asleep.
+inline void stepEnd(Car& c, float dt, bool input) {
     float vmax = 0;
     for (int i = 0; i < c.n; ++i) {
         float v2 = c.vx[i] * c.vx[i] + c.vy[i] * c.vy[i] + c.vz[i] * c.vz[i];
@@ -1013,6 +1126,282 @@ inline void step(Car& c, const World& w, float dt) {
     updateFrame(c);
     if (!input && sqrtf(vmax) < 0.06f) c.stillT += dt; else c.stillT = 0;
     if (c.stillT > 2.0f) c.asleep = true;
+}
+
+// Runs the car for dt seconds of game time (substeps at the car's rate). Inputs are read from the car.
+inline void step(Car& c, const World& w, float dt) {
+    if (!c.d || c.dead || dt <= 0) return;
+    dt = fminf(dt, 0.1f);
+    bool input;
+    if (!stepBegin(c, dt, &input)) return;
+    c.asleep = false;
+    float h = 1.0f / c.d->rate;
+    int steps = substepsFor(c, dt, h);
+    float throttle = throttleIn(c);
+    for (int s = 0; s < steps; ++s) substep(c, w, h);
+    c.throttle = throttle;
+    stepEnd(c, dt, input);
+}
+
+// ---- car against car ----------------------------------------------------------------------------
+// BeamNG's vehicle collision: each car's nodes against the other's collision triangles, both ways.
+const float kTriThick = 0.05f;  // m: a node this close to a triangle is pushed off it
+inline void bounds(const Car& c, V3* lo, V3* hi);
+
+inline bool triActive(const Car& c, int t) {
+    uint16_t g = c.d->tris[t].group;
+    return g == kNoGroup || g >= c.nGroups || !c.groupBroken[g];
+}
+
+// Broadphase scratch: B's triangles bucketed in cells over the region where the cars overlap.
+struct Broad {
+    struct Item { int tri, next; };
+    int* head = nullptr;
+    Item* item = nullptr;
+    V3 *tlo = nullptr, *thi = nullptr;
+    int capHead = 0, capItem = 0, capTri = 0;
+};
+inline Broad& broad() { static Broad b; return b; }
+template <class T> inline bool growTo(T** p, int* cap, int want) {
+    if (want <= *cap) return true;
+    int nc = want + want / 2 + 16;
+    T* q = (T*)realloc(*p, (size_t)nc * sizeof(T));
+    if (!q) return false;
+    *p = q;
+    *cap = nc;
+    return true;
+}
+
+// A's nodes that may meet B's triangles in the next substeps (within margin), appended to A.cc.
+inline void contactsFor(Car& A, V3 alo, V3 ahi, Car& B, int bi, V3 blo, V3 bhi, float margin) {
+    V3 m3 = v3(margin, margin, margin);
+    V3 lo = v3(fmaxf(alo.x, blo.x), fmaxf(alo.y, blo.y), fmaxf(alo.z, blo.z)) - m3;
+    V3 hi = v3(fminf(ahi.x, bhi.x), fminf(ahi.y, bhi.y), fminf(ahi.z, bhi.z)) + m3;
+    if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) return;
+    const Def& db = *B.d;
+    Broad& br = broad();
+    const float l3[3] = {lo.x, lo.y, lo.z}, ext[3] = {hi.x - lo.x, hi.y - lo.y, hi.z - lo.z};
+    float cs = fmaxf(0.3f, fmaxf(ext[0], fmaxf(ext[1], ext[2])) / 16.0f);
+    int dim[3];
+    for (int k = 0; k < 3; ++k) dim[k] = (int)clampf(ceilf(ext[k] / cs), 1.0f, 16.0f);
+    auto cellOf = [&](float v, int k) { return (int)clampf(floorf((v - l3[k]) / cs), 0.0f, (float)(dim[k] - 1)); };
+    int ncell = dim[0] * dim[1] * dim[2];
+    if (!growTo(&br.head, &br.capHead, ncell)) return;
+    if (db.nTris > br.capTri) {
+        V3* a = (V3*)realloc(br.tlo, (size_t)db.nTris * sizeof(V3));
+        if (a) br.tlo = a;
+        V3* b = a ? (V3*)realloc(br.thi, (size_t)db.nTris * sizeof(V3)) : nullptr;
+        if (b) br.thi = b;
+        if (!a || !b) return;
+        br.capTri = db.nTris;
+    }
+    for (int i = 0; i < ncell; ++i) br.head[i] = -1;
+    int nl = 0;
+    for (int t = 0; t < db.nTris; ++t) {
+        if (!triActive(B, t)) continue;
+        const TriDef& T = db.tris[t];
+        V3 p0 = nodeP(B, T.n[0]), p1 = nodeP(B, T.n[1]), p2 = nodeP(B, T.n[2]);
+        V3 tl = v3(fminf(p0.x, fminf(p1.x, p2.x)), fminf(p0.y, fminf(p1.y, p2.y)), fminf(p0.z, fminf(p1.z, p2.z))) - m3;
+        V3 th = v3(fmaxf(p0.x, fmaxf(p1.x, p2.x)), fmaxf(p0.y, fmaxf(p1.y, p2.y)), fmaxf(p0.z, fmaxf(p1.z, p2.z))) + m3;
+        if (th.x < lo.x || tl.x > hi.x || th.y < lo.y || tl.y > hi.y || th.z < lo.z || tl.z > hi.z) continue;
+        br.tlo[t] = tl;
+        br.thi[t] = th;
+        int x0 = cellOf(tl.x, 0), x1 = cellOf(th.x, 0), y0 = cellOf(tl.y, 1), y1 = cellOf(th.y, 1), z0 = cellOf(tl.z, 2), z1 = cellOf(th.z, 2);
+        for (int z = z0; z <= z1; ++z)
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    if (!growTo(&br.item, &br.capItem, nl + 1)) return;
+                    int cell = x + dim[0] * (y + dim[1] * z);
+                    br.item[nl] = Broad::Item{t, br.head[cell]};
+                    br.head[cell] = nl++;
+                }
+    }
+    if (!nl) return;
+    const Def& da = *A.d;
+    for (int p = 0; p < A.n; ++p) {
+        if (!(da.nodes[p].flags & 1)) continue;
+        V3 P = nodeP(A, p);
+        if (P.x < lo.x || P.x > hi.x || P.y < lo.y || P.y > hi.y || P.z < lo.z || P.z > hi.z) continue;
+        int cell = cellOf(P.x, 0) + dim[0] * (cellOf(P.y, 1) + dim[1] * cellOf(P.z, 2));
+        for (int it = br.head[cell]; it >= 0; it = br.item[it].next) {
+            int t = br.item[it].tri;
+            V3 tl = br.tlo[t], th = br.thi[t];
+            if (P.x < tl.x || P.x > th.x || P.y < tl.y || P.y > th.y || P.z < tl.z || P.z > th.z) continue;
+            const TriDef& T = db.tris[t];
+            V3 a = nodeP(B, T.n[0]), b = nodeP(B, T.n[1]), c = nodeP(B, T.n[2]);
+            V3 nrm = unit(cross(b - a, c - a));
+            float dd = dot(P - a, nrm);
+            int8_t side = dd >= 0 ? 1 : -1;
+            // already touching it: keep the node on B's outside (away from B's middle)
+            if (fabsf(dd) < kTriThick) side = dot(nrm, (a + b + c) * (1.0f / 3.0f) - B.origin) >= 0 ? 1 : -1;
+            if (A.nCc >= 65535 || !growTo(&A.cc, &A.capCc, A.nCc + 1)) return;
+            A.cc[A.nCc++] = Contact{(uint16_t)p, (uint16_t)t, (uint8_t)bi, side};
+        }
+    }
+}
+
+// Every car's candidate contacts with the others, for the next `interval` seconds of substeps.
+inline void buildContacts(Car* const* cars, int n, float interval) {
+    V3 lo[8], hi[8];
+    for (int i = 0; i < n && i < 8; ++i) {
+        cars[i]->nCc = 0;
+        if (!cars[i]->dead) bounds(*cars[i], &lo[i], &hi[i]);
+    }
+    for (int a = 0; a < n && a < 8; ++a)
+        for (int b = 0; b < n && b < 8; ++b) {
+            if (a == b || cars[a]->dead || cars[b]->dead || !cars[b]->d->nTris) continue;
+            float vrel = len(cars[a]->vel - cars[b]->vel) + 5.0f;
+            contactsFor(*cars[a], lo[a], hi[a], *cars[b], b, lo[b], hi[b], fminf(kTriThick + 0.05f + vrel * interval, 0.5f));
+        }
+}
+
+inline void addV(Car& c, int i, V3 dv) { c.vx[i] += dv.x; c.vy[i] += dv.y; c.vz[i] += dv.z; }
+
+// After a substep: each node closer than kTriThick to a triangle it is over, on its side, and
+// closing, is stopped against it (an impulse shared by the node and the triangle's three nodes by
+// their masses and where it touches), with friction along it and a slow push apart.
+inline void solveContacts(Car* const* cars, int n) {
+    for (int ai = 0; ai < n; ++ai) {
+        Car& A = *cars[ai];
+        if (A.dead) continue;
+        for (int k = 0; k < A.nCc; ++k) {
+            const Contact& ct = A.cc[k];
+            Car& B = *cars[ct.other];
+            if (B.dead || !triActive(B, ct.tri)) continue;
+            const TriDef& T = B.d->tris[ct.tri];
+            int p = ct.node, i0 = T.n[0], i1 = T.n[1], i2 = T.n[2];
+            V3 a = nodeP(B, i0), e1 = nodeP(B, i1) - a, e2 = nodeP(B, i2) - a, q = nodeP(A, p) - a;
+            V3 nrm = cross(e1, e2);
+            float ln = len(nrm);
+            if (ln < 1e-8f) continue;
+            nrm = nrm * ((float)ct.side / ln);
+            float dist = dot(q, nrm);
+            if (dist > kTriThick || dist < -0.12f) continue;  // apart, or through it (left alone)
+            float d00 = dot(e1, e1), d01 = dot(e1, e2), d11 = dot(e2, e2), d20 = dot(q, e1), d21 = dot(q, e2);
+            float den = d00 * d11 - d01 * d01;
+            if (den < 1e-12f) continue;
+            float v = (d11 * d20 - d01 * d21) / den, w = (d00 * d21 - d01 * d20) / den, u = 1.0f - v - w;
+            if (u < -0.02f || v < -0.02f || w < -0.02f) continue;
+            u = fmaxf(u, 0.0f); v = fmaxf(v, 0.0f); w = fmaxf(w, 0.0f);
+            float s = 1.0f / (u + v + w);
+            u *= s; v *= s; w *= s;
+            float imp = A.im[p], im0 = B.im[i0], im1 = B.im[i1], im2 = B.im[i2];
+            float k2 = imp + u * u * im0 + v * v * im1 + w * w * im2;
+            if (k2 < 1e-9f) continue;
+            V3 vr = nodeV(A, p) - (nodeV(B, i0) * u + nodeV(B, i1) * v + nodeV(B, i2) * w);
+            float vn = dot(vr, nrm);
+            float bias = fminf((kTriThick - dist) * 20.0f, 0.8f);
+            if (vn >= bias) continue;
+            float J = (bias - vn) / k2;
+            V3 vt = vr - nrm * vn;
+            float lt = len(vt);
+            V3 jv = nrm * J;
+            if (lt > 1e-6f) jv = jv - vt * (fminf(lt / k2, 0.4f * J) / lt);
+            addV(A, p, jv * imp);
+            addV(B, i0, jv * (-u * im0));
+            addV(B, i1, jv * (-v * im1));
+            addV(B, i2, jv * (-w * im2));
+            ++A.carHits;
+        }
+    }
+}
+
+// Cars that may touch, run together: the same substeps (the highest rate among them), contacts
+// rebuilt every 8 and solved after each. worlds[i] is car i's grid. At most 8 cars.
+inline void stepTogether(Car* const* cars, const World* const* worlds, int n, float dt) {
+    if (n <= 0 || dt <= 0) return;
+    if (n > 8) n = 8;
+    dt = fminf(dt, 0.1f);
+    bool input[8] = {}, live[8] = {}, run = false;
+    float rate = 0, thr[8] = {};
+    int clock = -1;
+    for (int i = 0; i < n; ++i) {
+        Car& c = *cars[i];
+        if (!c.d || c.dead) continue;
+        live[i] = true;
+        if (clock < 0) clock = i;
+        if (stepBegin(c, dt, &input[i])) run = true;
+        rate = fmaxf(rate, c.d->rate);
+    }
+    if (!run || clock < 0) return;  // all asleep: nothing touches anything
+    float h = 1.0f / rate;
+    int steps = substepsFor(*cars[clock], dt, h);
+    for (int i = 0; i < n; ++i) {
+        if (!live[i]) continue;
+        Car& c = *cars[i];
+        c.asleep = false;  // a parked car another drives into wakes
+        c.acc = cars[clock]->acc;
+        c.timeScale = cars[clock]->timeScale;
+        thr[i] = throttleIn(c);
+    }
+    for (int s = 0; s < steps; ++s) {
+        for (int i = 0; i < n; ++i)
+            if (live[i] && !cars[i]->dead) substep(*cars[i], *worlds[i], h);
+        if (s % 8 == 0) buildContacts(cars, n, 8.0f * h);
+        solveContacts(cars, n);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!live[i]) continue;
+        cars[i]->throttle = thr[i];
+        stepEnd(*cars[i], dt, input[i]);
+    }
+}
+
+// ---- rays against a car (the player's movement) -----------------------------------------------
+// Distance along unit d from o to the car's collision triangles (either side) or its tyres, or -1.
+// A ray that starts inside a tyre does not hit it.
+inline float rayCar(const Car& c, V3 o, V3 d, float maxd) {
+    if (!c.d || c.dead) return -1;
+    const Def& df = *c.d;
+    V3 e = o + d * maxd;
+    V3 slo = v3(fminf(o.x, e.x), fminf(o.y, e.y), fminf(o.z, e.z)), shi = v3(fmaxf(o.x, e.x), fmaxf(o.y, e.y), fmaxf(o.z, e.z));
+    float best = maxd;
+    for (int t = 0; t < df.nTris; ++t) {
+        if (!triActive(c, t)) continue;
+        const TriDef& T = df.tris[t];
+        V3 a = nodeP(c, T.n[0]), b = nodeP(c, T.n[1]), cc = nodeP(c, T.n[2]);
+        if (fmaxf(a.x, fmaxf(b.x, cc.x)) < slo.x || fminf(a.x, fminf(b.x, cc.x)) > shi.x || fmaxf(a.y, fmaxf(b.y, cc.y)) < slo.y ||
+            fminf(a.y, fminf(b.y, cc.y)) > shi.y || fmaxf(a.z, fmaxf(b.z, cc.z)) < slo.z || fminf(a.z, fminf(b.z, cc.z)) > shi.z)
+            continue;
+        V3 e1 = b - a, e2 = cc - a, pv = cross(d, e2);
+        float det = dot(e1, pv);
+        if (fabsf(det) < 1e-12f) continue;
+        float inv = 1.0f / det;
+        V3 tv = o - a;
+        float u = dot(tv, pv) * inv;
+        if (u < 0 || u > 1) continue;
+        V3 qv = cross(tv, e1);
+        float v = dot(d, qv) * inv;
+        if (v < 0 || u + v > 1) continue;
+        float hit = dot(e2, qv) * inv;
+        if (hit > 0 && hit < best) best = hit;
+    }
+    for (int i = 0; i < df.nWheels; ++i) {
+        const WheelDef& wd = df.wheels[i];
+        V3 p1 = nodeP(c, wd.n1), p2 = nodeP(c, wd.n2);
+        V3 ax = unit(p2 - p1), w0 = o - (p1 + p2) * 0.5f;
+        float R = wd.radius, hw = fmaxf(0.5f * wd.width, 0.05f);
+        float oa = dot(w0, ax), da = dot(d, ax);
+        V3 wp = w0 - ax * oa, dp = d - ax * da;
+        float qa = dot(dp, dp), qb = 2.0f * dot(wp, dp), qc = dot(wp, wp) - R * R;
+        if (qc <= 0 && fabsf(oa) <= hw) continue;
+        if (qa > 1e-12f) {
+            float disc = qb * qb - 4.0f * qa * qc;
+            if (disc >= 0) {
+                float t = (-qb - sqrtf(disc)) / (2.0f * qa);
+                if (t > 0 && t < best && fabsf(oa + t * da) <= hw) best = t;
+            }
+        }
+        if (fabsf(da) > 1e-9f)
+            for (int s = -1; s <= 1; s += 2) {
+                float t = ((float)s * hw - oa) / da;
+                if (t > 0 && t < best) {
+                    V3 r = wp + dp * t;
+                    if (dot(r, r) <= R * R) best = t;
+                }
+            }
+    }
+    return best < maxd ? best : -1;
 }
 
 // A blast at `at` of the engine's size (App::explode): nodes within reach are kicked away. The kick
