@@ -1,10 +1,15 @@
 """A BeamNG soft-body car (native/softbody.h, softbody_glue.h) in the real x86_64 engine through the
 shim (render_run RH_MOD_SCRIPT, the "sb ..." harness commands): it is listed, refused where the level
 would be inside it, spawned in front of the player and on a clear street, settles undamaged, drives,
-brakes, steers, and is dented (not blown apart) by a blast; then a short run on the mesh renderer.
+brakes, steers (at full lock 0.27 s after the button), and is dented (not blown apart) by a blast;
+then the collisions (v74): the player walks into a parked car and stops, a car driven into the
+standing player shoves them, one car into another at about 30 km/h, and one into a wall on full
+throttle stays on the ground and backs away; then a short run on the mesh renderer.
   rh_softbody.py <render_run> <shim.so> <assets> <assets at Graphics VeryLow> <out-dir> [car.sbc]
 <car.sbc>: tools/beam_convert.py output (BeamNG's data is not in git; no car: skipped). The test
-level's street at x 19.8-22.2, z -23..7 is clear ground; x 20, z -18 has clutter under a car."""
+level's street at x 19.8-22.2, z -27..11 is clear ground (x 20, z -18 has clutter under a car); the
+open ground west of x 28.5 at z -37 faces a wall (z -41.5..-31.5) with a 35 cm kerb at its foot."""
+import math
 import os
 import re
 import shutil
@@ -55,6 +60,7 @@ script = lines([
     (127, 'sb drive 0 0 1'),
     (157, 'sb stat 0'),
     (158, 'sb drive 0.5 1 0'),  # full lock from a standstill, 1.5 s
+    (166, 'sb stat 0'),         # 0.27 s on: the steering is at full lock (v73 took 0.8 s)
     (203, 'sb stat 0'),
     (204, 'sb drive 0 0 1'),
     (210, 'sb stat 1'),
@@ -107,8 +113,18 @@ def stat(log, frame, i):
     if not m:
         return None
     x, y, z, hd, v, bent, broken, plastic, drawn, tris = m.groups()
-    return dict(x=float(x), y=float(y), z=float(z), heading=float(hd), speed=float(v), bent=int(bent), broken=int(broken), plastic=float(plastic),
-                drawn=int(drawn), tris=int(tris))
+    r = dict(x=float(x), y=float(y), z=float(z), heading=float(hd), speed=float(v), bent=int(bent), broken=int(broken), plastic=float(plastic),
+             drawn=int(drawn), tris=int(tris))
+    # v74: the steering command, car-to-car contacts so far, the node box
+    m = re.search(r'steer ([-\d.]+) carhits (\d+) box ' + ' '.join(['([-\\d.]+)'] * 6), s)
+    if m:
+        r.update(steer=float(m.group(1)), carhits=int(m.group(2)), lo=[float(v) for v in m.groups()[2:5]], hi=[float(v) for v in m.groups()[5:8]])
+    return r
+
+
+def player(log, frame):
+    m = re.search(r'feet ([-\d.]+) ([-\d.]+) ([-\d.]+)', mod(log, frame, 'player'))
+    return [float(v) for v in m.groups()] if m else None
 
 
 rc, log = run('voxel', assets, script)
@@ -135,11 +151,88 @@ b1 = stat(log, 157, 0)
 check(b1 is not None and abs(b1['speed']) < 1.0, 'brakes to a stop in 1 s: %s' % (b1 and '%.1f km/h' % b1['speed']))
 t1 = stat(log, 203, 0)
 check(t1 is not None and abs(t1['heading'] - b1['heading']) > 15, 'steers: %s' % (t1 and 'heading %.1f -> %.1f' % (b1['heading'], t1['heading'])))
+q1 = stat(log, 166, 0)
+check(q1 is not None and q1.get('steer', 0) > 0.85, 'at full lock 0.27 s after the button: %s' % (q1 and 'steering %.2f' % q1.get('steer', 0)))
 e0, e1 = stat(log, 210, 1), stat(log, 250, 1)
 check(e1 is not None, 'a blast beside car 1 does not blow it apart numerically')
 check(e0 is not None and e1 is not None and (e1['plastic'] > e0['plastic'] or abs(e1['x'] - e0['x']) + abs(e1['z'] - e0['z']) > 0.3),
       'the blast dents or moves it: %s' % (e1 and e0 and 'plastic %.2f -> %.2f m, moved %.2f m' % (e0['plastic'], e1['plastic'], abs(e1['x'] - e0['x']) + abs(e1['z'] - e0['z']))))
 shots_saved(log, 'voxel renderer', 5)
+
+# v74 collisions. Car 1 parked 18 m ahead of car 0 in the street; car 2 on the open ground west of the
+# wall at x 28.5 (z -41.5..-31.5, a 35 cm kerb in front of it), facing it 8 m away. The player walks
+# into car 1 and stops at it; car 0 drives into the standing player and shoves them along, then into
+# car 1 at about 30 km/h; car 2 hits the wall on full throttle, is held there 3 s, then backs away.
+collide = lines([
+    (20, 'tp 19 1.6 -26'),
+    (25, 'sb spawn %s 21 1.6 -20 3.14159' % name),     # car 0, facing +z
+    (26, 'sb spawn %s 21 1.6 -2 3.14159' % name),      # car 1
+    (27, 'sb spawn %s 18 1.6 -36.5 -1.5708' % name),   # car 2, facing +x
+    (60, 'sb stat 0'), (60, 'sb stat 1'), (60, 'sb stat 2'),
+    # 2 s at a walk (9 m) from 6 m behind car 1: without collisions the player ends up inside it
+    (61, 'tp 21 1.6 -10'), (62, 'sb face 21 0'), (63, 'player'), (64, 'touch 0 1 0 0'),
+    (124, 'player'), (124, 'touch 0 0 0 0'), (124, 'sb stat 1'),
+    (125, 'tp 21 1.6 -14.5'), (125, 'sb face 21 -20'), (126, 'player'), (127, 'sb drive 0.5 0 0'),
+] + [(f, c) for f in range(170, 206, 5) for c in ('player', 'sb stat 0')] + [
+    (206, 'tp 18.5 1.6 -9'), (206, 'sb face 21 -4'), (207, 'sb drive 1 0 0'),
+] + [(f, 'sb stat %d' % i) for f in range(212, 272, 2) for i in (0, 1)] + [
+    (272, 'sb drive 0 0 1'),
+    (300, 'sb stat 0'), (300, 'sb stat 1'),
+    (301, 'tp 15 1.6 -30'), (301, 'sb face 27 -36.5'), (302, 'sb drive 1 0 0 2'),
+] + [(f, 'sb stat 2') for f in range(310, 460, 10)] + [
+    (460, 'sb drive 0 0 1 2'), (490, 'sb stat 2'), (491, 'sb drive -1 0 0 2'), (550, 'sb stat 2'),
+], [124, 200, 250, 360, 550], 551)
+rc, log = run('collide', assets, collide)
+for line in log.splitlines():
+    if (line.startswith('mod ') and ' sb stat ' not in line) or 'soft-body' in line:
+        print('  ' + line[:200])
+check(rc == 0, 'collisions: the engine ran (exit %d)' % rc)
+check(all('slot %d' % i in mod(log, 25 + i, 'sb spawn') for i in range(3)), 'three cars spawned: %s' % ' / '.join(mod(log, 25 + i, 'sb spawn')[:40] for i in range(3)))
+c0, c1, c2 = stat(log, 60, 0), stat(log, 60, 1), stat(log, 60, 2)
+check(all(s is not None and abs(s['speed']) < 0.5 and s['bent'] == 0 for s in (c0, c1, c2)), 'all three settle undamaged')
+# the player against a parked car
+p0, p1, s1 = player(log, 63), player(log, 124), stat(log, 124, 1)
+check(p0 is not None and p1 is not None and s1 is not None and p1[2] > p0[2] + 3 and p1[2] < s1['lo'][2] - 0.05,
+      'the player walks up to the parked car and stops at its back: %s' % (p1 and s1 and p0 and 'feet z %.2f -> %.2f, the car\'s back %.2f' % (p0[2], p1[2], s1['lo'][2])))
+q0 = player(log, 126)
+push = [(player(log, f), stat(log, f, 0)) for f in range(170, 206, 5)]
+push = [(p, s) for p, s in push if p and s and 'lo' in s]
+
+
+def inside(p, s):  # the feet within the car's node box, 15 cm in from its sides
+    return s['lo'][0] + 0.15 < p[0] < s['hi'][0] - 0.15 and s['lo'][2] + 0.15 < p[2] < s['hi'][2] - 0.15
+
+
+q1 = push[-1][0] if push else None
+moved = math.hypot(q1[0] - q0[0], q1[2] - q0[2]) if q0 and q1 else 0
+check(len(push) == 8 and moved > 0.5 and not any(inside(p, s) for p, s in push) and max(abs(p[1] - q0[1]) for p, _ in push) < 0.2,
+      'a car driven into the standing player shoves them, on the ground and never inside it: %s' %
+      (q1 and q0 and 'feet %.2f %.2f %.2f -> %.2f %.2f %.2f (%.2f m), %d of 8 samples, %d inside' %
+       (q0[0], q0[1], q0[2], q1[0], q1[1], q1[2], moved, len(push), sum(inside(p, s) for p, s in push))))
+# car 0 into car 1
+pairs = [(stat(log, f, 0), stat(log, f, 1)) for f in range(212, 272, 2)]
+pairs = [(a, b) for a, b in pairs if a and b and 'lo' in a and 'lo' in b]
+e0, e1 = stat(log, 300, 0), stat(log, 300, 1)
+length = c0['hi'][2] - c0['lo'][2] if c0 and 'hi' in c0 else 4.0
+closest = min((b['z'] - a['z'] for a, b in pairs), default=0)
+overlap = max((a['hi'][2] - b['lo'][2] for a, b in pairs), default=9)
+fastest = max((a['speed'] for a, _ in pairs), default=0)
+hits = max((a['carhits'] + b['carhits'] for a, b in pairs), default=0)
+check(len(pairs) == 30 and e0 is not None and e1 is not None, 'both cars there through the crash and after (%d of 30 samples)' % len(pairs))
+check(fastest > 20 and hits > 0, 'car 0 hits car 1: %.1f km/h, %d contacts' % (fastest, hits))
+check(closest > 0.6 * length and overlap < 0.5, 'neither passes through the other: centres %.2f m apart at closest (car %.2f m long), deepest overlap %.2f m' % (closest, length, overlap))
+check(e1 is not None and c1 is not None and e1['z'] - c1['z'] > 0.5, 'the parked car is shoved on: %s' % (e1 and c1 and '%.2f m' % (e1['z'] - c1['z'])))
+# car 2 into the wall
+w = [stat(log, f, 2) for f in range(310, 460, 10)]
+w = [s for s in w if s and 'lo' in s]
+r0, r1 = stat(log, 490, 2), stat(log, 550, 2)
+low = min((s['lo'][1] for s in w), default=-9)
+front = max((s['hi'][0] for s in w), default=99)
+check(len(w) == 15 and max(s['speed'] for s in w) > 15, 'car 2 drives at the wall: %s' % ('%.1f km/h at most' % max(s['speed'] for s in w) if w else 'no stats'))
+check(w and w[-1]['plastic'] > 0.5 and front < 29.0, 'it crashes into the wall and stops at it: %s' % (w and 'plastic %.2f m, front at x %.2f (face 28.5)' % (w[-1]['plastic'], front)))
+check(low > 1.45 and r0 is not None, 'held on full throttle against it 3 s, it stays on the ground: lowest node %.2f (ground 1.60)' % low)
+check(r0 is not None and r1 is not None and r0['x'] - r1['x'] > 1.0, 'then it backs away: %s' % (r0 and r1 and '%.2f m' % (r0['x'] - r1['x'])))
+shots_saved(log, 'collisions', 5)
 
 # the mesh renderer (Graphics VeryLow): spawned and dented pieces rebuilt by Es2Scene::buildShape; a second
 # car on top of the first is refused

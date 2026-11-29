@@ -1,72 +1,98 @@
-# v74 work in progress (2026-11-28; stopped early, the user's usage ran out)
-
-Branch `hoplite/thespiai-689af0dd--collisions-wip` (from v73 `4cccb9d`), not in PR #1, nothing
-packaged. Converted cars are not kept: run `beam_convert.py` again (it now writes `TRI1`).
-
-## The user's phone test of v73
-"Worked really well" (BeamNG's models, crashes). Problems: cars get stuck in walls and objects after
-a crash and sometimes clip and fall into the void; soft-body cars do not collide with each other; the
-player walks through them. Video frames in the skill ZIP (`logs/first-person/v74-wip/`): the Pessima
-hits a garage hedge at 57 km/h, ENGINE DEAD, then sinks through the ground in about a second.
-
-## Causes found
-- Every node impact over 9 m/s carved what it hit, the ground too (up to 0.55 m, 8 a frame), judged
-  by the node's own speed: crushed nodes ringing at the 60 m/s cap on a parked wreck dug it into the
-  floor and walls.
-- A node already inside a solid cell was ignored, so it passed through floors.
-- Tyre contact was 5 rays within 40 degrees of down: a kerb or wall ahead was invisible until the
-  tyre had sunk 40-45% of its radius into it; wheels went into walls up to the hub.
-- Nothing collided cars with each other or with the player.
-
-## Done (compiles; desktop tests)
-- `beam_jbeam.py` / `beam_convert.py`: BeamNG's `triangles` (the collision skin; NONCOLLIDABLE ones
-  skipped) in an optional `TRI1` section after `MSH1` (Covet 413, Pessima 452, D-Series 448);
-  `softbody.h` reads it (older files load without it).
-- `softbody.h`: `Impact.carIn` with `carveRadius` / `pushSpeed` (never carve an upward face; the
-  carve speed is capped by the car's own speed into the face); nodes inside solids led out
-  (`World::exitDir`, at most 3 m/s); tyre contact = the nearest solid cell in the tyre's disc (the
-  deepest is the rolling contact with drive and friction, the deepest facing elsewhere a plain push);
-  `step` split into `stepBegin`, `substepsFor`, `throttleIn`, `stepEnd`; `stepTogether` runs touching
-  cars on common substeps with node-vs-triangle contacts both ways (`buildContacts` / `contactsFor`
-  broadphase every 8 substeps, `solveContacts` impulses, `kTriThick` 5 cm); `rayCar` (triangles and
-  tyre cylinders) for the player's rays.
-- `test_softbody.cpp`: `testCollisions` (the carve rule; a wreck held on the throttle against a wall
-  with carving; a car started 15 cm inside the ground; a kerb, `SB_KERB` / `SB_KERB_T`; a 30 km/h
-  rear-end; rays) and a shared `carveFrame` (the replay's `SB_CARVE` uses the new rule).
-- Results (logs in the skill ZIP): all three cars: the wall is carved, the floor stays intact, the
-  wreck stays on it and backs away; 78-103 sunk nodes all led out; the rear-ended car is shoved to
-  16-17 km/h and the centres never come closer than 93% of a car length; rays right. Only failure:
-  the Pessima does not climb a 15 cm kerb at half throttle from a stop (a rigid wheel at a step half
-  its radius high needs about 6 kN of drive; it has about 2.5 kN).
-
-## Next steps
-1. Kerb check: settle on 10 cm (one voxel) at half throttle (`SB_KERB=0.1`). Wreck test: the car
-   rebounds about 6 m and sits in neutral while rolling back; hold it (handbrake) through the
-   rebound so it is really pinned before the throttle phases.
-2. Glue (`native/softbody_glue.h`), not started: grid buffers and shape tags per car (arrays beside
-   `gCars`: `s = Slot()` resets a slot); group cars whose boxes (+0.3 m + speed x dt) overlap and run
-   them with `sb::stepTogether`; `impacts()` through `sb::carveRadius` / `sb::pushSpeed`, at most 3
-   carves a car a frame; remove a car whose origin falls below y -120; `stat` shows `carHits`.
-3. Player (`fp_shim.cpp`): `rayMove` (the movement rays) also takes `sb::rayCar` of each car (skip
-   cars whose box the ray misses); `mv::pushOut` every frame near a car, so a car driving into a
-   standing player pushes them; the chase camera's and exit's rays stay off cars.
-4. `rh_softbody.py`: the player walks into a parked car and stops; car 0 driven into car 1; a crash
-   into a wall on the throttle stays above the ground.
-5. Reconvert the cars, `make test`, label v74, docs (`SOFTBODY.md`: collisions), package, skill ZIP,
-   draft release, PR. Later: rockets and bullets do not hit soft-body cars (the engine's raycast).
-
-# BeamTD soft-body cars: handoff (2026-11-28, v73)
+# BeamTD soft-body cars: handoff (2026-11-29, v74)
 
 ## Where things are
-- Repo `vrtxqz-pixel/BeamTD` (private). Branch `hoplite/thespiai-689af0dd` holds the first soft-body
-  session (`hoplite/himera-aa51cff1`, commits `aa6657a`..`2986d93`), v72 (`079e541`) and v73; draft
-  PR #1 to `main`. Keep PRs and new releases drafts; never merge or publish; leave `kvn.lua` unchanged.
+- Repo `vrtxqz-pixel/BeamTD` (private). v74 is on branch `hoplite/samos-51de298e`: v73 (`4cccb9d`),
+  the v74 WIP commit (`8c746d8`, branch `hoplite/thespiai-689af0dd--collisions-wip`) and this
+  session's commits; draft PR to `main`, which also carries draft PR #1's v73 commits (review from
+  `4cccb9d` on). Keep PRs and releases drafts; never merge or publish; leave `kvn.lua` unchanged.
 - Release `BeamTD` (made by the user): the v71 APK, BeamNG's data (`gamedata.7z.001`-`.005`, a 2021
   build: `gamedata/content/vehicles/*.zip`) and the v71 skill ZIP (holds the signing key).
-- Draft releases `FIRSTPERSON_BETA72` (v72, voxel cars) and `FIRSTPERSON_BETA73` (v73, BeamNG's own
-  car models): each an APK plus that version's skill ZIP (holds the signing key: keep them drafts).
+- Draft releases `FIRSTPERSON_BETA72` (v72, voxel cars), `FIRSTPERSON_BETA73` (v73, BeamNG's own car
+  models; also the v74 WIP skill ZIP) and `FIRSTPERSON_BETA74` (v74, collisions): each an APK plus
+  that version's skill ZIP (holds the signing key: keep them drafts).
 
-## v73: BeamNG's own car models (not run on a phone)
+## v74: collisions and steering, after the user's phone test of v73
+The user: v73 "worked really well" (BeamNG's models, the crashes), but crashed cars got stuck in walls
+and objects and sometimes clipped and fell into the void, soft-body cars did not collide with each
+other, and the player walked through them; then "the steering speed too slow". Phone video frames:
+`logs/first-person/v74-wip/` (the Pessima hits a garage hedge at 57 km/h and sinks in about a second).
+- Causes (found in the WIP session): every node impact over 9 m/s carved what it hit, the ground too
+  (up to 0.55 m, 8 a frame), judged by the node's own speed, so crushed nodes ringing at the 60 m/s cap
+  on a parked wreck dug it into the floor and walls; a node already inside a solid cell was ignored
+  (it fell through floors); tyre contact was 5 rays within 40 degrees of down (a kerb or wall ahead
+  was seen only once the tyre had sunk 40-45% of its radius into it); nothing collided cars with each
+  other or with the player.
+- Physics (`native/softbody.h`): BeamNG's collision triangles (`triangles`, NONCOLLIDABLE skipped) in
+  an optional `TRI1` section (Covet 413, Pessima 452, D-Series 448); a hit carves only when the car
+  itself moved into a face that does not face up (`carveRadius`, `pushSpeed`); nodes inside solids led
+  out (`World::exitDir`, at most 3 m/s); tyre contact = the solid cells in the tyre's disc, rolling on
+  the deepest one facing up (within 66 degrees of the car's up: the ground, or a kerb edge up to about
+  half the radius), the deepest facing elsewhere a plain push. The "facing up" rule is this session's:
+  rolling on a wall a front wheel was pressed into gave the weight on that wheel no grip and its drive
+  went up the wall; with the open differential the other wheel spun and a Pessima wreck could not
+  back off the wall (friction of its nose in the hole it broke; with the wall removed it reversed).
+  `stepTogether` runs touching cars on common substeps with node-on-triangle contacts both ways
+  (`buildContacts` every 8 substeps, `solveContacts`, `kTriThick` 5 cm); `rayCar` for the player.
+- Steering: BeamNG's hydro `inRate`/`outRate` move the hydro's length ratio every physics step
+  (`gamedata/lua/vehicle/hydros.lua`), not the input. v73 applied the Covet's 1.25/s to the input:
+  0.8 s to full lock, 1.6 s lock to lock. Now `stepBegin` sets `steerRate` = rate / extent (Covet
+  1.25 / 0.135 = 9.3/s, full lock in 0.11 s) and every substep moves the command by it: moving it
+  once a frame was a 4% length step in one substep, the steering hydros broke and the car stopped
+  steering (desktop: heading change 0 deg). The glue eases the touch buttons (`steerFilter`: 4/s
+  out, 8/s back, so full lock in 0.25 s; BeamNG's keyboard filter is 1.3-1.8/s for these cars).
+  Hydros fed by something else steered too: the D-Series' tailgate struts (`inputSource`
+  "tailgate", up to 2.15 times their length). The converter now writes each hydro's input byte
+  (0 steering, 1 other) and the physics holds the others at rest length.
+- Glue (`native/softbody_glue.h`): a grid and shape tags per car (`gGrids`, beside `gCars`); cars
+  whose boxes (+0.3 m + speed x dt) meet run with `sb::stepTogether`, the rest alone; impacts through
+  `carveRadius` / `pushSpeed`, at most 3 carves a car a frame; a car whose middle falls below y -120
+  is removed ("fell out of the world"); harness: `stat` adds `steer`, `carhits` (since spawn) and the
+  node `box`, `drive t s [b] [car]`, `face x z`.
+- Player (`native/fp_shim.cpp`): `rayMove` = the level's ray, then `sbg::rayCars` (each car's box
+  culled first); a ray down meets a car only below the feet (movement.h's ground search starts above
+  step height, so a bumper sliding under the feet lifted the player onto the bonnet and the roof);
+  `sbg::pushFromCars` every frame near a car with rays from 0.15 m up (movement.h's `pushOut` starts
+  at 0.5 m). The chase camera and the exit use `ray` (the level only).
+
+## Tests (v74)
+- Desktop `test_softbody`, all three cars (logs `logs/first-person/v74/`): settle, park, 0-80 km/h,
+  steer (27.7 / 28.3 / 25.7 deg in 1.5 s from about 80 km/h), the 50 km/h crash; collisions: the
+  carving rule; the wreck, now held on the brakes through its rebound, then 3 s of full throttle and
+  2 s of full lock against the wall it broke: wall carved, floor intact, lowest node 0.07 / 0.06 /
+  0.16 m, then it backs 35.7 / 25.5 / 23.1 m in 4 s; started 15 cm into the ground (78 / 103 / 81
+  nodes): all led out; the 10 cm kerb at half throttle climbed (tyres 17 / 19 / 18% into its face);
+  a 30 km/h rear-end: centres 3.63 / 4.28 / 4.66 m apart at closest (cars 3.92 / 4.53 / 4.96 m),
+  the parked car shoved to 16-17 km/h; the player's rays meet side, roof and tyre, miss beside it.
+- Engine `rh_softbody.py`, all three cars, 37 checks each, all pass: as v73 (spawn, settle, drive,
+  brake, blast, mesh renderer); steering at full lock 0.27 s after the button (v73 would be at a
+  third of it), heading change in the 1.5 s full-lock test 41.2 / 37.7 / 18.1 deg (v73: 36 / 33 /
+  17); collisions: the player walks into a parked car and stops 0.2-0.4 m from its back, on the
+  ground; car 0 driven into the standing player at half throttle shoves them 0.8-1.8 m (mostly
+  aside: they stood on its centre line), never inside it, never lifted; car 0 into car 1 at 35.5 /
+  33.4 / 31.2 km/h: centres never closer than 3.60 / 4.32 / 4.67 m, deepest overlap 0.22 / 0.17 /
+  0.25 m, car 1 shoved 6.6 / 6.7 / 3.5 m; car 2 into the wall at x 28.5 (facing west, a 35 cm kerb
+  at its foot) at 26.8 / 24.9 / 25.6 km/h, then 3 s more on full throttle: lowest node 1.72 / 1.55 /
+  1.77 (ground 1.60), backs away 6.9 / 7.3 / 5.4 m. Frames: `logs/first-person/v74/evidence/`.
+- `make -i test APK_DIR=<hard-linked copy> SB_CAR=hatch.sbc` (`logs/first-person/v74/make-test.txt`):
+  every desktop suite passes; the shim links with 58 hooks on all four ABIs; render tests startup,
+  autodetect, lights, lines, the Spawn panel by touch and the Covet's soft-body run (37 checks) pass;
+  rh_upscale (GSR) and rh_shadows ("Off" and "smooth") fail from this sandbox's Mesa as in v72/v73.
+- APK `Breakdown-zylxdev-FirstPerson-v74.apk`: 101,757,074 bytes, sha256 a95dae4f...c92d81eb,
+  `apksigner verify` (v1 + v2) and `zipalign -c -p 4` pass, cert 7e519bac...92dccb (installs over
+  v71-v73). Against v73: 8 entries changed (the three cars, four shims, `hud.lua` label v74), the
+  other 459 identical. Only the x86_64 build runs here.
+
+## Next steps
+1. Phone test of v74 (Spawn > Soft-body car): spawn two cars and drive one into the other; drive
+   into a wall and hold GAS, then reverse out; walk into a parked car; the steering (< >) at low and
+   high speed; an FPS-overlay screenshot while two cars touch (they then run together at the higher
+   substep rate, so a crash costs both cars' physics in one group).
+2. Open: rockets and bullets go through soft-body cars (they use the engine's raycast; the shim
+   would have to test `sb::rayCar` where it handles their hits); the player is pushed once a frame,
+   so a car faster than about 18 m/s can pass through them; a car rammed into a hole it broke can
+   still wedge there; cars converted before v74 load without collision triangles (convert again).
+
+# v73 (2026-11-28): BeamNG's own car models
 - The user asked for BeamNG's car models instead of v72's voxel cars, crashing as in BeamNG, drawn
   by Breakdown's renderer. A car is now BeamNG's flexbody meshes and textures: every vertex is bound
   to three physics nodes (as a BeamNG flexbody vertex is) and bent on the GPU each frame from the
@@ -108,20 +134,7 @@ hits a garage hedge at 57 km/h, ENGINE DEAD, then sinks through the ground in ab
 - Only the x86_64 build runs here; the other three ABIs are built from the same code (the render
   hooks are found by symbol on every ABI) but not run.
 
-## Next steps
-1. Phone test of v73: pause > Spawn > Soft-body car > each car; look at it (paint, windows, lights,
-   wheels), walk up, DRIVE; GAS, BRAKE (reverses once stopped), STOP, < > steer, EXIT; a crash into a
-   wall (dents should follow the panels); a bomb beside a parked car. Ask for an FPS-overlay
-   screenshot (Options > Extra > FPS overlay) while driving: a car costs about 4 ms of a desktop
-   core per frame for the physics, plus drawing 54k-80k triangles; nobody has measured a phone.
-2. If it is slow, measure before changing anything (FPS overlay); candidates: a lower texture cap
-   in the converter, fewer triangles (BeamNG's lower LODs), a lower substep rate (`rate_hz`), fewer
-   cars at once (at most 3 now).
-3. Open: holding GAS with full steering into a wall after a crash makes a few crushed nodes jitter at
-   the 60 m/s node-speed cap (bounded; braking stops it). The car casts only a contact shadow, not
-   one in the voxel shadow volume; glass is opaque. Single player only. Version 1's voxel-piece code
-   (`PieceDef`, `visuals`' re-voxelizing, test_softbody's synthetic voxel car) and its empty fields
-   in the format remain; a version 2 car has none, so it does nothing.
+# Environment and debugging (all versions)
 
 ## Environment recipe (fresh sandbox, about 15 min)
 - apt: lua5.1 liblua5.1-0-dev libegl1 libgles2 libegl-dev libgles-dev libgl1-mesa-dri mosquitto gdb
@@ -149,8 +162,12 @@ hits a garage hedge at 57 km/h, ENGINE DEAD, then sinks through the ground in ab
   Harness runs share the engine's `files/softbody`: run them one at a time.
 
 ## Debug
-- Harness `fp_debug_mod("sb ...")`: spawn, stat [i] (`drawn` cars, `tris` of the last frame), drive t
-  s [b], enter, boom, boomat, shadow 0|1, grid, dumpgrid; desktop replay `SB_GRID=<dump> SB_AT="x
-  ground z yaw" SB_INPUTS="50:1,0,0" [SB_CARVE=1]`; `test_softbody car.sbc out.ppm` draws the
-  crashed mesh from the side.
-- Test level street: clear lane x 19.8-22.2, z -23..7 (ground 1.6); clutter at x 20, z -18.
+- Harness `fp_debug_mod("sb ...")`: spawn, stat [i] (`drawn` cars, `tris` of the last frame, `steer`,
+  `carhits`, the node `box`), drive t s [b] [car], enter, face x z, boom, boomat, shadow 0|1, grid,
+  dumpgrid; desktop replay `SB_GRID=<dump> SB_AT="x ground z yaw" SB_INPUTS="50:1,0,0" [SB_CARVE=1]`;
+  `test_softbody car.sbc out.ppm` draws the crashed mesh from the side; `SB_TRACE=1 test_softbody`
+  also prints the wheels and the nodes in the wall when the wreck does not back away.
+- Test level street: clear lane x 19.8-22.2, z -27..11 (ground 1.6); clutter at x 20, z -18; a
+  wall facing west at x 28.5, z -41.5..-31.5, with a 35 cm kerb at its foot and open ground west of
+  it (rh_softbody's wall crash starts at x 18, z -36.5). `sb dumpgrid` a box, then map it offline to
+  find such places.

@@ -476,17 +476,20 @@ static void testCollisions(const sb::Def& d) {
         for (int i = 0; i < d.nWheels; ++i) k.wOmega[i] = k.wSign[i] * 13.9f / d.wheels[i].radius;
         k.handbrake = false;
         int wall = 0, floor = 0;
-        float low = 1e30f;
+        float low = 1e30f, gapHeld = 0;
         for (int fr = 0; fr < 210 && !k.dead; ++fr) {
-            if (fr == 60) k.throttle = 1;  // pinned against the wall: 3 s straight, then 2 s full lock
+            // it hits about frame 22 and rebounds: held on the brakes from frame 30 so it stays at the
+            // wall (v74 WIP rolled back 6 m in neutral), then 3 s straight and 2 s full lock against it
+            if (fr == 30) { k.brake = 1; k.handbrake = true; }
+            if (fr == 60) { k.brake = 0; k.handbrake = false; k.throttle = 1; gapHeld = minZ(k) + 25.0f; }
             if (fr == 150) k.steer = 1;
             sb::step(k, tw.w, 1.0f / 30);
             sb::visuals(k);
             wall += carveFrame(k, tw.w, tw.cells.data(), &floor);
             low = fminf(low, minY(k));
         }
-        printf("wreck on the throttle: wall cells carved %d, floor cells %d, lowest node %.3f, origin y %.2f, dead %d\n", wall, floor, low,
-               k.origin.y, k.dead);
+        printf("wreck on the throttle: %.2f m from the wall when the throttle went on, wall cells carved %d, floor cells %d, lowest node %.3f, origin y %.2f, dead %d\n",
+               gapHeld, wall, floor, low, k.origin.y, k.dead);
         // the floor the car stands on, short of the wall's foot (a carve low on the wall dents that)
         int holes = 0;
         for (int zc = 0; zc < tw.w.dims[2]; ++zc)
@@ -511,6 +514,17 @@ static void testCollisions(const sb::Def& d) {
             carveFrame(k, tw.w, tw.cells.data(), nullptr);
         }
         printf("wreck at x %.2f z %.2f against the wall (face -25), then in reverse: backed %.2f m in 4 s\n", x0, z0, k.origin.z - z0);
+        if (getenv("SB_TRACE")) {  // what holds a wreck that does not back away
+            printf("  gear %d rpm %.0f speed %.2f broken %d |", k.gear, k.rpm, k.speed, k.beamsBroken);
+            for (int i = 0; i < d.nWheels; ++i) printf(" w%d contact %d omega %.1f load %.0f powered %d |", i, k.wContact[i], k.wOmega[i], k.wLoad[i], d.wheels[i].powered);
+            int past = 0, inside = 0;
+            for (int i = 0; i < k.n; ++i) {
+                int ci[3];
+                past += k.z[i] < -25.0f;
+                inside += tw.w.atP(sb::nodeP(k, i), ci) != 0;
+            }
+            printf(" nodes past the face %d, inside cells %d, front z %.2f\n", past, inside, minZ(k));
+        }
         CHECK(z0 > -25.0f, "the wreck is still in front of the wall: z %.2f", z0);
         CHECK(k.origin.z - z0 > 1.0f, "the wreck backs away from the wall: %.2f m", k.origin.z - z0);
         sb::carFree(k);

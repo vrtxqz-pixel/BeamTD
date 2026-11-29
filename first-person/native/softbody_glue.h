@@ -43,14 +43,23 @@ bool gStop;
 double gInputAt = -1;
 bool gAuto;
 float gAutoT, gAutoS, gAutoB;
-// the world grid
-uint16_t* gGrid;
-size_t gGridCap;
-sb::World gWorld;
-int gGridShape[4096];
-int gNGridShape;
-double gStepMs, gGridMs, gPoseMs;
-int gGridSeen, gGridRead, gGridSolid;  // the last grid: shapes in its box, of them read, solid cells
+int gAutoCar;
+// Per car, beside gCars (freeSlot's `s = Slot()` must not drop a buffer): its collision grid and the
+// shapes its cells are tagged with (cars running together each need their own), its steering after
+// the input filter, the car-to-car contacts it has had, and its box for the player's rays.
+struct Grid {
+    uint16_t* cells;
+    size_t cap;
+    sb::World w;
+    int shape[4096];
+    int nShape, seen, read, solid;  // shapes tagged; in its box, of them read, solid cells
+};
+Grid gGrids[kMaxCars];
+float gSteerF[kMaxCars];
+int gCarHits[kMaxCars];
+sb::V3 gBoxLo[kMaxCars], gBoxHi[kMaxCars];
+const float kFallOut = -120.0f;  // a car whose middle falls below this left the world (the player's limit too)
+double gStepMs, gGridMs, gPoseMs;  // the last frame, all cars
 float gFitGround;  // the last fit check: the ground it found, the level cells inside the car (-1: none checked)
 int gFitInside;
 
@@ -157,7 +166,12 @@ inline void* physics() { return drv::gPhys ? drv::gPhys : gPhysLast; }
 
 inline void freeSlot(Slot& s, bool) {
     if (s.driven && gSbDrive >= 0) gSbDrive = -1;
-    if (&s >= gCars && &s < gCars + kMaxCars) sbgl::release((int)(&s - gCars));
+    if (&s >= gCars && &s < gCars + kMaxCars) {
+        int i = (int)(&s - gCars);
+        sbgl::release(i);
+        gSteerF[i] = 0;
+        gCarHits[i] = 0;
+    }
     sb::carFree(s.car);
     s = Slot();
 }
@@ -181,14 +195,18 @@ inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     sb::visuals(s.car);
     s.used = true;
     s.cat = ci;
+    gSteerF[slot] = 0;
+    gCarHits[slot] = 0;
+    sb::bounds(s.car, &gBoxLo[slot], &gBoxHi[slot]);
     LOG("soft-body car %s spawned: %d triangles, %d nodes, %d beams", d.name, d.nIdx / 3, d.nNodes, d.nBeams);
     return slot;
 }
 
 // ---- the world around a car ---------------------------------------------------------------------------
 // The level's shapes (not the cars', hidden or non-colliding ones) sampled into grid, zeroed by the
-// caller: a cell is solid when its centre is in a solid voxel, tagged with the shape (gGridShape).
-inline void sampleLevel(void* sc, const float* org, const int* dims, float cell, uint16_t* grid) {
+// caller: a cell is solid when its centre is in a solid voxel, tagged with the shape (g.shape).
+inline void sampleLevel(void* sc, const float* org, const int* dims, float cell, uint16_t* grid, Grid& g) {
+    g.nShape = g.seen = g.read = g.solid = 0;
     float glo[3] = {org[0], org[1], org[2]}, ghi[3] = {org[0] + dims[0] * cell, org[1] + dims[1] * cell, org[2] + dims[2] * cell};
     car::Span shapes = car::span(sc, car::kSdShapes);
     size_t ns = shapes.n(car::kShapeSz);
@@ -198,7 +216,7 @@ inline void sampleLevel(void* sc, const float* org, const int* dims, float cell,
         char* sh = shapes.b + si * car::kShapeSz;
         const float* box = (const float*)(sh + car::kShAabb);
         if (box[3] < glo[0] || box[0] > ghi[0] || box[4] < glo[1] || box[1] > ghi[1] || box[5] < glo[2] || box[2] > ghi[2]) continue;
-        ++gGridSeen;
+        ++g.seen;
         const int* sd = (const int*)(sh + car::kShDims);
         float scale;
         memcpy(&scale, sh + modrt::kShScale, 4);
@@ -208,9 +226,9 @@ inline void sampleLevel(void* sc, const float* org, const int* dims, float cell,
         car::Span vox = car::span(sh, car::kShVox);
         size_t nv = (size_t)sd[0] * sd[1] * sd[2];
         if (vox.n(1) == nv) {
-            ++gGridRead;
-            uint16_t tag = gNGridShape < 4096 ? (uint16_t)(++gNGridShape) : 0xFFFF;
-            if (tag != 0xFFFF) gGridShape[tag - 1] = (int)si;
+            ++g.read;
+            uint16_t tag = g.nShape < 4096 ? (uint16_t)(++g.nShape) : 0xFFFF;
+            if (tag != 0xFFFF) g.shape[tag - 1] = (int)si;
             sb::V3 sp;
             sb::Q sq;
             memcpy(&sp, sh, 12);
@@ -232,18 +250,17 @@ inline void sampleLevel(void* sc, const float* org, const int* dims, float cell,
                         sb::V3 l = sb::qrot(qi, p - sp) * inv;
                         int lx = (int)floorf(l.x), ly = (int)floorf(l.y), lz = (int)floorf(l.z);
                         if ((unsigned)lx >= (unsigned)sd[0] || (unsigned)ly >= (unsigned)sd[1] || (unsigned)lz >= (unsigned)sd[2]) continue;
-                        if (vb[(size_t)lx + (size_t)sd[0] * ((size_t)ly + (size_t)sd[1] * lz)]) { grid[gi] = tag; ++gGridSolid; }
+                        if (vb[(size_t)lx + (size_t)sd[0] * ((size_t)ly + (size_t)sd[1] * lz)]) { grid[gi] = tag; ++g.solid; }
                     }
         }
         if (a.voxScopeEnd) a.voxScopeEnd(scope);
     }
 }
 
-inline void buildGrid(const sb::Car& c, float dt) {
+inline void buildGrid(Grid& g, const sb::Car& c, float dt) {
     void* sc = gPhysScene;
-    gWorld.cells = nullptr;
-    gNGridShape = 0;
-    gGridSeen = gGridRead = gGridSolid = 0;
+    g.w.cells = nullptr;
+    g.nShape = g.seen = g.read = g.solid = 0;
     if (!sc) return;
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
@@ -253,20 +270,20 @@ inline void buildGrid(const sb::Car& c, float dt) {
     int dims[3] = {(int)ceilf((hi.x + m - org[0]) / cell), (int)ceilf((hi.y + m - org[1]) / cell), (int)ceilf((hi.z + m - org[2]) / cell)};
     for (int k = 0; k < 3; ++k) dims[k] = dims[k] < 1 ? 1 : (dims[k] > 160 ? 160 : dims[k]);
     size_t cells = (size_t)dims[0] * dims[1] * dims[2];
-    if (cells > gGridCap) {
-        free(gGrid);
-        gGrid = (uint16_t*)malloc(cells * sizeof(uint16_t));
-        gGridCap = gGrid ? cells : 0;
-        if (!gGrid) return;
+    if (cells > g.cap) {
+        free(g.cells);
+        g.cells = (uint16_t*)malloc(cells * sizeof(uint16_t));
+        g.cap = g.cells ? cells : 0;
+        if (!g.cells) return;
     }
-    memset(gGrid, 0, cells * sizeof(uint16_t));
-    sampleLevel(sc, org, dims, cell, gGrid);
-    memcpy(gWorld.org, org, sizeof org);
-    memcpy(gWorld.dims, dims, sizeof dims);
-    gWorld.cell = cell;
-    gWorld.cells = gGrid;
-    gWorld.friction = 1.0f;
-    gWorld.gravity = 9.81f;
+    memset(g.cells, 0, cells * sizeof(uint16_t));
+    sampleLevel(sc, org, dims, cell, g.cells, g);
+    memcpy(g.w.org, org, sizeof org);
+    memcpy(g.w.dims, dims, sizeof dims);
+    g.w.cell = cell;
+    g.w.cells = g.cells;
+    g.w.friction = 1.0f;
+    g.w.gravity = 9.81f;
 }
 
 // The harness: the level sampled over a box as buildGrid samples it, to a file the desktop test
@@ -287,41 +304,60 @@ inline bool dumpGrid(const float* lo, const float* hi, const char* path) {
     FILE* f = g ? fopen(path, "wb") : nullptr;
     bool ok = f != nullptr;
     if (ok) {
-        sampleLevel(sc, org, dims, cell, g);
+        static Grid tags;  // the dump's own tags: the cars' grids are left alone
+        sampleLevel(sc, org, dims, cell, g, tags);
         ok = fwrite("SBGRID1", 1, 8, f) == 8 && fwrite(org, 4, 3, f) == 3 && fwrite(&cell, 4, 1, f) == 1 && fwrite(dims, 4, 3, f) == 3 &&
              fwrite(g, sizeof(uint16_t), cells, f) == cells;
     }
     if (f) fclose(f);
     free(g);
-    gNGridShape = 0;  // the tags were for this box
     return ok;
 }
 
-inline void impacts(Slot& s, void* sc, void* phys) {
+// A car's hits since the last frame: a loose body it hit is pushed, and a hard hit breaks what it hit
+// (at most 3 holes a car a frame). Both as fast as sb::carveRadius / sb::pushSpeed allow: no faster
+// than the car itself came at the face, so a crushed node ringing on a parked wreck digs nothing.
+inline void impacts(Slot& s, const Grid& g, void* sc, void* phys) {
     sb::Impact im[sb::kMaxImpacts];
-    int n = sb::takeImpacts(s.car, im, sb::kMaxImpacts);
+    int n = sb::takeImpacts(s.car, im, sb::kMaxImpacts), carves = 0;
     for (int i = 0; i < n; ++i) {
         const sb::Impact& ip = im[i];
-        int si = ip.who >= 1 && ip.who <= gNGridShape ? gGridShape[ip.who - 1] : -1;
+        int si = ip.who >= 1 && ip.who <= g.nShape ? g.shape[ip.who - 1] : -1;
         char* sh = si >= 0 ? car::shape(sc, si) : nullptr;
         int body = sh ? *(const int*)(sh + car::kShBody) : -1;
         char* b = body >= 0 ? car::body(sc, body) : nullptr;
-        // a loose body takes the push
-        if (b && b[modrt::kBodyDyn] && drv::gApi.impulse) {
+        float push = sb::pushSpeed(ip);
+        if (b && b[modrt::kBodyDyn] && drv::gApi.impulse && push > 0) {
             car::V3 at = car::v3(ip.at.x, ip.at.y, ip.at.z);
-            car::V3 j = car::v3(-ip.normal.x * ip.mass * ip.speed, -ip.normal.y * ip.mass * ip.speed, -ip.normal.z * ip.mass * ip.speed);
+            car::V3 j = car::v3(-ip.normal.x * ip.mass * push, -ip.normal.y * ip.mass * push, -ip.normal.z * ip.mass * push);
             drv::gApi.impulse(phys, sc, body, &at, &j, 20.0f);
             if (drv::gApi.wake) drv::gApi.wake(phys, body);
         }
-        // hard hits break what they hit (queued: carved once a frame outside the step)
-        if (ip.speed > 9.0f && drv::gNHits < 8) {
-            float r = fminf(0.2f + 0.025f * (ip.speed - 9.0f), 0.55f);
+        // queued: carved once a frame outside the step
+        float r = sb::carveRadius(ip);
+        if (r > 0 && carves < 3 && drv::gNHits < 8) {
             car::V3 at = car::v3(ip.at.x - ip.normal.x * 0.12f, ip.at.y - ip.normal.y * 0.12f, ip.at.z - ip.normal.z * 0.12f);
             bool close = false;
             for (int k = 0; k < drv::gNHits && !close; ++k) close = car::length(car::sub(drv::gHits[k].at, at)) < r;
-            if (!close) drv::gHits[drv::gNHits++] = {at, r};
+            if (!close) { drv::gHits[drv::gNHits++] = {at, r}; ++carves; }
         }
     }
+}
+
+// The touch buttons' steering (< >) eased the way BeamNG's keyboard filter (input.lua) eases its keys,
+// faster: full lock in 0.25 s, back to the middle in 0.12 s. The hydros follow at their own rate.
+const float kSteerOut = 4.0f, kSteerBack = 8.0f;  // input units a second
+inline float steerFilter(int i, float want, float dt) {
+    float& s = gSteerF[i];
+    bool out = want * s >= 0 && fabsf(want) > fabsf(s);
+    float mx = (out ? kSteerOut : kSteerBack) * dt;
+    s += sb::clampf(want - s, -mx, mx);
+    if (fabsf(s) < 1e-4f) s = 0;
+    return s;
+}
+
+inline bool boxesMeet(sb::V3 alo, sb::V3 ahi, sb::V3 blo, sb::V3 bhi) {
+    return alo.x <= bhi.x && blo.x <= ahi.x && alo.y <= bhi.y && blo.y <= ahi.y && alo.z <= bhi.z && blo.z <= ahi.z;
 }
 
 inline void frame(void* phys, void* sc, float dt) {
@@ -331,35 +367,147 @@ inline void frame(void* phys, void* sc, float dt) {
         gScene = nullptr;
     }
     double now = nowSec();
+    float fdt = fminf(fmaxf(dt, 0.0f), 0.1f);
+    gGridMs = gStepMs = gPoseMs = 0;
+    // the controls, and each car's box grown by 0.3 m and how far it goes this frame
+    sb::V3 lo[kMaxCars], hi[kMaxCars];
+    int group[kMaxCars];
     for (int i = 0; i < kMaxCars; ++i) {
+        group[i] = i;
         Slot& s = gCars[i];
         if (!s.used) continue;
         sb::Car& c = s.car;
         s.driven = gSbDrive == i;
-        if (gAuto && i == 0) {
-            c.throttle = gAutoT; c.steer = gAutoS; c.brake = gAutoB; c.handbrake = false;
+        if (gAuto && i == gAutoCar) {
+            c.throttle = gAutoT; c.steer = steerFilter(i, gAutoS, fdt); c.brake = gAutoB; c.handbrake = false;
         } else if (s.driven && now - gInputAt < 0.3) {
-            c.throttle = carHealth(c) > 0 ? gThrottle : 0.0f; c.steer = gSteer; c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
+            c.throttle = carHealth(c) > 0 ? gThrottle : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
         } else {
-            c.throttle = 0; c.steer = 0; c.brake = s.driven ? 1.0f : 0.0f; c.handbrake = true;
+            c.throttle = 0; c.steer = steerFilter(i, 0, fdt); c.brake = s.driven ? 1.0f : 0.0f; c.handbrake = true;
         }
+        sb::bounds(c, &lo[i], &hi[i]);
+        float m = 0.3f + sb::len(c.vel) * fdt;
+        lo[i] = lo[i] - sb::v3(m, m, m);
+        hi[i] = hi[i] + sb::v3(m, m, m);
+    }
+    // cars whose boxes meet run together (sb::stepTogether: common substeps, node-on-triangle contacts)
+    for (int a = 0; a < kMaxCars; ++a)
+        for (int b = a + 1; b < kMaxCars; ++b)
+            if (gCars[a].used && gCars[b].used && group[a] != group[b] && boxesMeet(lo[a], hi[a], lo[b], hi[b])) {
+                int from = group[b];
+                for (int k = 0; k < kMaxCars; ++k) if (group[k] == from) group[k] = group[a];
+            }
+    for (int g = 0; g < kMaxCars; ++g) {
+        sb::Car* cars[kMaxCars];
+        const sb::World* worlds[kMaxCars];
+        int idx[kMaxCars], n = 0;
+        bool run = false;  // as stepBegin decides: a group that all sleeps is not stepped and needs no grid
+        for (int i = 0; i < kMaxCars; ++i) {
+            if (!gCars[i].used || group[i] != g) continue;
+            sb::Car& c = gCars[i].car;
+            run = run || !c.asleep || c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake;
+            idx[n] = i;
+            cars[n] = &c;
+            worlds[n++] = &gGrids[i].w;
+        }
+        if (!n) continue;
         double t0 = nowSec();
-        if (!c.asleep || c.throttle != 0 || !c.handbrake) buildGrid(c, dt);
+        if (run)
+            for (int k = 0; k < n; ++k) buildGrid(gGrids[idx[k]], *cars[k], dt);
         double t1 = nowSec();
-        sb::step(c, gWorld, dt);
+        if (n == 1) sb::step(*cars[0], *worlds[0], dt);
+        else sb::stepTogether(cars, worlds, n, dt);
         double t2 = nowSec();
-        if (c.dead) {
-            say("The soft-body car fell apart");
-            LOG("soft-body car %d blew up numerically: removed", i);
-            freeSlot(s, true);
+        for (int k = 0; k < n; ++k) {
+            int i = idx[k];
+            Slot& s = gCars[i];
+            sb::Car& c = s.car;
+            if (c.dead || c.origin.y < kFallOut) {
+                say(c.dead ? "The soft-body car fell apart" : "The soft-body car fell out of the world");
+                LOG("soft-body car %d %s: removed", i, c.dead ? "blew up numerically" : "fell out of the world");
+                freeSlot(s, true);
+                continue;
+            }
+            gCarHits[i] += c.carHits;
+            c.carHits = 0;
+            sb::visuals(c);
+            impacts(s, gGrids[i], sc, phys);
+            // for the player's rays until the next step
+            sb::bounds(c, &gBoxLo[i], &gBoxHi[i]);
+            float m = 0.3f + sb::len(c.vel) * 0.1f;
+            gBoxLo[i] = gBoxLo[i] - sb::v3(m, m, m);
+            gBoxHi[i] = gBoxHi[i] + sb::v3(m, m, m);
+        }
+        double t3 = nowSec();
+        gGridMs += (t1 - t0) * 1000;
+        gStepMs += (t2 - t1) * 1000;
+        gPoseMs += (t3 - t2) * 1000;
+    }
+}
+
+// ---- the player against the cars (fp_shim.cpp: rayMove, walk) ----------------------------------------
+// The cars are not engine bodies, so the engine's raycast misses them: the movement rays also meet
+// their collision triangles and tyres (sb::rayCar). The chase camera's and the exit's rays do not.
+inline bool rayHitsBox(Vec3 o, Vec3 d, float maxd, sb::V3 lo, sb::V3 hi) {
+    const float ok[3] = {o.x, o.y, o.z}, dk[3] = {d.x, d.y, d.z}, lk[3] = {lo.x, lo.y, lo.z}, hk[3] = {hi.x, hi.y, hi.z};
+    float t0 = 0, t1 = maxd;
+    for (int k = 0; k < 3; ++k) {
+        if (fabsf(dk[k]) < 1e-9f) {
+            if (ok[k] < lk[k] || ok[k] > hk[k]) return false;
             continue;
         }
-        sb::visuals(c);
-        impacts(s, sc, phys);
-        double t3 = nowSec();
-        gGridMs = (t1 - t0) * 1000;
-        gStepMs = (t2 - t1) * 1000;
-        gPoseMs = (t3 - t2) * 1000;
+        float a = (lk[k] - ok[k]) / dk[k], b = (hk[k] - ok[k]) / dk[k];
+        if (a > b) { float t = a; a = b; b = t; }
+        t0 = fmaxf(t0, a);
+        t1 = fminf(t1, b);
+        if (t0 > t1) return false;
+    }
+    return true;
+}
+
+// Distance along unit d to the nearest car, or maxDist.
+inline float rayCars(Vec3 o, Vec3 d, float maxDist) {
+    float best = maxDist;
+    for (int i = 0; i < kMaxCars; ++i) {
+        if (!gCars[i].used || !rayHitsBox(o, d, best, gBoxLo[i], gBoxHi[i])) continue;
+        float t = sb::rayCar(gCars[i].car, sb::v3(o.x, o.y, o.z), sb::v3(d.x, d.y, d.z), best);
+        if (t >= 0 && t < best) best = t;
+    }
+    return best;
+}
+
+// Whether the body (eye at p, eye above the feet) is close to a car: walk then pushes it out of
+// the car every frame, so a car driven into a standing player shoves them aside.
+inline bool nearCar(Vec3 p, float eye) {
+    sb::V3 lo = sb::v3(p.x - 0.6f, p.y - eye, p.z - 0.6f), hi = sb::v3(p.x + 0.6f, p.y + 0.2f, p.z + 0.6f);
+    for (int i = 0; i < kMaxCars; ++i)
+        if (gCars[i].used && boxesMeet(lo, hi, gBoxLo[i], gBoxHi[i])) return true;
+    return false;
+}
+
+// The body pushed out to its radius from the cars at every height from the shins up. movement.h's
+// pushOut starts above step height (kerbs must not shove the player): a bumper then slid under the
+// player's feet, which stepped up onto it, the bonnet and the roof.
+inline void pushFromCars(Vec3& p, float eye) {
+    const float r = mv::kRadius, s = 0.70710678f;
+    const float dirs[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {s, s}, {s, -s}, {-s, s}, {-s, -s}};
+    for (int iter = 0; iter < 3; ++iter) {
+        float px = 0, pz = 0;
+        for (float h = 0.15f;; h += 0.3f) {
+            if (h > eye) h = eye;
+            for (const auto& d : dirs) {
+                float hit = rayCars(Vec3{p.x, p.y - eye + h, p.z}, Vec3{d[0], 0, d[1]}, r);
+                if (hit < r) {
+                    float push = r - hit;
+                    if (d[0] * px < push * fabsf(d[0])) px = -d[0] * push;  // strongest push per axis
+                    if (d[1] * pz < push * fabsf(d[1])) pz = -d[1] * push;
+                }
+            }
+            if (h >= eye) break;
+        }
+        if (px == 0 && pz == 0) break;
+        p.x += px;
+        p.z += pz;
     }
 }
 
@@ -422,8 +570,8 @@ inline bool fits(int ci, float x, float z, float yaw, float searchTop, sb::V3* a
     size_t cells = (size_t)dims[0] * dims[1] * dims[2];
     uint16_t* g = (uint16_t*)calloc(cells, sizeof(uint16_t));
     if (!g) return false;
-    sampleLevel(sc, org, dims, cell, g);
-    gNGridShape = 0;
+    static Grid tags;  // the check's own tags: the cars' grids are left alone
+    sampleLevel(sc, org, dims, cell, g, tags);
     sb::Q qi = sb::qconj(q);
     int inside = 0;
     for (int zc = 0; zc < dims[2] && !inside; ++zc)
@@ -684,9 +832,11 @@ inline const char* debugCommand(const char* cmd) {
             bool ok = requestSpawn(ci);
             snprintf(out, sizeof out, "spawn %s in front: %s %s", name, ok ? "queued" : "refused", ok ? "" : gMsg);
         }
-    } else if (!strncmp(cmd, "drive ", 6)) {
-        gAuto = sscanf(cmd + 6, "%f %f %f", &gAutoT, &gAutoS, &gAutoB) >= 2;
-        snprintf(out, sizeof out, "autopilot %d: throttle %.2f steer %.2f brake %.2f", gAuto, gAutoT, gAutoS, gAutoB);
+    } else if (!strncmp(cmd, "drive ", 6)) {  // "drive t s [b] [car]": the autopilot on car 0, or that car
+        gAutoCar = 0;
+        gAuto = sscanf(cmd + 6, "%f %f %f %d", &gAutoT, &gAutoS, &gAutoB, &gAutoCar) >= 2;
+        if (gAutoCar < 0 || gAutoCar >= kMaxCars) gAutoCar = 0;
+        snprintf(out, sizeof out, "autopilot %d: car %d throttle %.2f steer %.2f brake %.2f", gAuto, gAutoCar, gAutoT, gAutoS, gAutoB);
     } else if (!strncmp(cmd, "shadow ", 7)) {
         sbgl::gShadowOn = atoi(cmd + 7) != 0;
         snprintf(out, sizeof out, "contact shadow %s", sbgl::gShadowOn ? "on" : "off");
@@ -729,32 +879,49 @@ inline const char* debugCommand(const char* cmd) {
             snprintf(out, sizeof out, "dumpgrid %s: %s", path, dumpGrid(lo, hi, path) ? "written" : "failed");
     } else if (!strncmp(cmd, "stat", 4) && (cmd[4] == 0 || cmd[4] == ' ')) {
         int ci = cmd[4] ? atoi(cmd + 5) : 0;
-        const Slot& s = gCars[ci >= 0 && ci < kMaxCars ? ci : 0];
+        ci = ci >= 0 && ci < kMaxCars ? ci : 0;
+        const Slot& s = gCars[ci];
+        const sb::World& w = gGrids[ci].w;
         if (s.used) {
             const sb::Car& c = s.car;
-            // the fastest node, and how many nodes sit inside the level (last grid)
+            // the fastest node, and how many nodes sit inside the level (its last grid)
             int fast = 0, inside = 0;
             float v2max = 0;
             for (int k = 0; k < c.n; ++k) {
                 float v2 = c.vx[k] * c.vx[k] + c.vy[k] * c.vy[k] + c.vz[k] * c.vz[k];
                 if (v2 > v2max) { v2max = v2; fast = k; }
                 int cc[3];
-                if (gWorld.cells && gWorld.atP(sb::nodeP(c, k), cc)) ++inside;
+                if (w.cells && w.atP(sb::nodeP(c, k), cc)) ++inside;
             }
+            sb::V3 blo, bhi;
+            sb::bounds(c, &blo, &bhi);
             int n = snprintf(out, sizeof out, "car%d at %.2f %.2f %.2f heading %.1f speed %.1f km/h gear %d rpm %.0f bent %d broken %d plastic %.2f m asleep %d grid %.2f step %.2f pose %.2f ms drawn %d tris %d driven %d",
                              ci, c.origin.x, c.origin.y, c.origin.z, atan2f(c.fwd.x, c.fwd.z) * 57.29578f, c.speed * 3.6f, c.gear - 1, c.rpm, c.beamsDeformed,
                              c.beamsBroken, c.deformation, c.asleep, gGridMs, gStepMs, gPoseMs, sbgl::gDrawn, sbgl::gTris, gSbDrive == ci);
             if (n > 0 && n < (int)sizeof out)
-                snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d", sqrtf(v2max), fast, c.x[fast], c.y[fast], c.z[fast], inside);
+                snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d steer %.2f carhits %d box %.2f %.2f %.2f %.2f %.2f %.2f",
+                         sqrtf(v2max), fast, c.x[fast], c.y[fast], c.z[fast], inside, c.steerState, gCarHits[ci], blo.x, blo.y, blo.z, bhi.x, bhi.y, bhi.z);
         } else {
-            snprintf(out, sizeof out, "no car (catalog %d)", gNCat);
+            snprintf(out, sizeof out, "no car %d (catalog %d)", ci, gNCat);
+        }
+    } else if (!strncmp(cmd, "face ", 5)) {  // "face x z": the player turns to look at (x, z), level
+        float x, z;
+        if (sscanf(cmd + 5, "%f %f", &x, &z) == 2 && gCam && e_basis) {
+            learnCamSigns(gCam);
+            Vec3 f = bodyFeet(), cf = camFwd(gCam);
+            if (drv::gCamYawSign != 0) *camYawP(gCam) += drv::wrapPi(atan2f(x - f.x, z - f.z) - atan2f(cf.x, cf.z)) * drv::gCamYawSign;
+            if (drv::gCamPitchSign != 0) *camPitchP(gCam) += -camElevation(gCam) * drv::gCamPitchSign;
+            cf = camFwd(gCam);
+            snprintf(out, sizeof out, "face %.2f %.2f: forward %.2f %.2f %.2f", x, z, cf.x, cf.y, cf.z);
         }
     } else if (!strcmp(cmd, "grid")) {
-        // the last collision grid: shapes in its box and read, solid cells, and the solid runs in
-        // the column under car 0's middle
+        // car 0's last collision grid: shapes in its box and read, solid cells, and the solid runs in
+        // the column under its middle
         const Slot& s = gCars[0];
-        int n = snprintf(out, sizeof out, "grid shapes %d read %d solid %d dims %d %d %d org %.2f %.2f %.2f", gGridSeen, gGridRead,
-                         gGridSolid, gWorld.dims[0], gWorld.dims[1], gWorld.dims[2], gWorld.org[0], gWorld.org[1], gWorld.org[2]);
+        const Grid& gr = gGrids[0];
+        const sb::World& gWorld = gr.w;
+        int n = snprintf(out, sizeof out, "grid shapes %d read %d solid %d dims %d %d %d org %.2f %.2f %.2f", gr.seen, gr.read,
+                         gr.solid, gWorld.dims[0], gWorld.dims[1], gWorld.dims[2], gWorld.org[0], gWorld.org[1], gWorld.org[2]);
         if (s.used && gWorld.cells && n > 0 && n < (int)sizeof out) {
             sb::V3 o = s.car.origin;
             int cx = (int)floorf((o.x - gWorld.org[0]) / gWorld.cell), cz = (int)floorf((o.z - gWorld.org[2]) / gWorld.cell);
@@ -796,7 +963,7 @@ inline const char* debugCommand(const char* cmd) {
             }
         }
     } else {
-        snprintf(out, sizeof out, "sb commands: spawn <file> [x y z yaw], drive <t> <s> [b], auto off, enter, boom x y z size, stat");
+        snprintf(out, sizeof out, "sb commands: spawn <file> [x y z yaw], drive <t> <s> [b], auto off, enter, face x z, boom x y z size, boomat i dx dy dz size, stat [i], grid, dumpgrid");
     }
     LOG("sb %s -> %s", cmd, out);
     return out;

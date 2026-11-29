@@ -309,9 +309,16 @@ float gGrabClock;
 bool gGrabHover;
 bool gFireBlock;  // a throw was FIRE: no shot until that finger lifts
 
+// native/softbody_glue.h (included further down): the soft-body cars against the player
+namespace sbg {
+inline float rayCars(Vec3 o, Vec3 d, float maxDist);
+inline bool nearCar(Vec3 p, float eye);
+inline void pushFromCars(Vec3& p, float eye);
+}  // namespace sbg
+
 // The body's own rays (movement.h) pass through what it holds: on PC the player does not
 // collide with a grabbed object (0.9.0), so it can be neither stood on nor walked into.
-float rayMove(Vec3 o, Vec3 dir, float maxDist) {
+float rayMoveLevel(Vec3 o, Vec3 dir, float maxDist) {
     if (gGrab.body < 0 || !gScene || !e_raycast) return ray(o, dir, maxDist);
     float went = 0;
     for (int k = 0; k < 4 && went < maxDist; ++k) {
@@ -328,6 +335,15 @@ float rayMove(Vec3 o, Vec3 dir, float maxDist) {
         went += fmaxf(d + 0.03f, 0.05f);
     }
     return maxDist;
+}
+// ...and meet the soft-body cars, which are not engine bodies (the chase camera's rays do not). A ray
+// down (the ground search, which starts above step height) meets a car only below the feet: the
+// player stands on a car they landed on, but never steps up onto one (a bumper sliding under the
+// feet lifted them onto the bonnet and the roof).
+float rayMove(Vec3 o, Vec3 dir, float maxDist) {
+    float level = rayMoveLevel(o, dir, maxDist), car = sbg::rayCars(o, dir, level);
+    if (car < level && dir.y < -0.7f && o.y + dir.y * car > gBody.y - gEye + 0.06f) return level;
+    return car;
 }
 
 void walk(void* cam, float mx, float my, bool up, bool down, bool fast, float lx, float ly, double dt) {
@@ -382,6 +398,7 @@ void walk(void* cam, float mx, float my, bool up, bool down, bool fast, float lx
     gSpeed = hl / fdt;
 
     if (hl > 1e-5f && !mv::slide(p, gEye, h)) gSpeed *= 0.5f;  // sliding along a wall
+    if (sbg::nearCar(p, gEye)) sbg::pushFromCars(p, gEye);  // walked into, or a car driven into the player shoves them
 
     if (!firstThisFrame) { commit(); return; }  // gamepad and touch may both call in one frame
 

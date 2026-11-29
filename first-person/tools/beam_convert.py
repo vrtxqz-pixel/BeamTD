@@ -368,7 +368,9 @@ def main():
                            f(b.get('beamDampRebound', b['beamDamp'])), f(b.get('beamLimitDampRebound', b.get('beamLimitDamp', 1.0))),
                            f(dl), f(b.get('deformLimitExpansion', dl)))
     for h in v.hydros:
-        out += struct.pack('<HHHBB11f', h['n'][0], h['n'][1], gid(h['breakGroup']), 0, 0, f(h['factor']), f(h['inLimit']),
+        # input byte: 0 steering; 1 anything else (the D-Series' tailgate struts), which the game holds at rest
+        steering = 0 if h['input'] in ('steering', 'steering_input') else 1
+        out += struct.pack('<HHHBB11f', h['n'][0], h['n'][1], gid(h['breakGroup']), steering, 0, f(h['factor']), f(h['inLimit']),
                            f(h['outLimit']), f(h['inRate']), f(h['outRate']), f(h['autoCenterRate']), f(h['beamSpring']),
                            f(h['beamDamp']), f(h['beamDeform']), f(h['beamStrength']), f(h['beamPrecompression']))
     for t in v.torsionbars:

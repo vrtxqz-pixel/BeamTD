@@ -92,7 +92,8 @@ for everyone.
   gearbox) and are drawn as BeamNG's own meshes and textures, skinned to the
   physics nodes on the GPU so they bend as they dent, in the engine's G-buffer
   (forward-lit on Graphics VeryLow). They are in the Spawn panel under Soft-body
-  car and drive with the vehicle controls; hard hits carve the level and blasts
+  car and drive with the vehicle controls; they collide with each other (BeamNG's
+  collision triangles) and with the player, hard hits carve the level and blasts
   throw them. Single player.
 - Mods (`.tdmod`, `docs/TDMOD-FORMAT.md`; replaces the old `.bin` map
   importer): **Play > Mods > Install .tdmod** picks a file with the Android

@@ -89,7 +89,7 @@ struct BeamDef {
     float k, c, deform, strength, precomp, longB, shortB, limK, limC, cReb, limCReb, defLim, defLimExp;
 };
 struct HydroDef {
-    uint16_t a, b, group; uint8_t input, pad;
+    uint16_t a, b, group; uint8_t input, pad;  // input 0: steering; else (a tailgate's struts) held at rest length
     float factor, inLim, outLim, inRate, outRate, centerRate, k, c, deform, strength, precomp;
 };
 struct TorsDef { uint16_t n[4]; uint16_t group, pad; float k, c, deform, strength; };
@@ -467,6 +467,7 @@ struct Car {
     float throttle = 0, brake = 0, steer = 0;
     bool handbrake = true;
     float steerState = 0;    // hydro command after its rate limit
+    float steerRate = 8;     // that limit, input units a second (stepBegin), applied every substep
     // time
     float acc = 0;           // substep accumulator
     float timeScale = 1;     // < 1 when the frame budget made it run slow
@@ -757,11 +758,14 @@ inline void substep(Car& c, const World& w, float dt) {
         c.fx[a] += fxv; c.fy[a] += fyv; c.fz[a] += fzv;
         c.fx[e] -= fxv; c.fy[e] -= fyv; c.fz[e] -= fzv;
     }
-    // steering hydros: length ratio 1 -/+ |factor| with the steering input
+    // steering hydros: length ratio 1 -/+ |factor| with the steering input, moved at their rate every
+    // substep as hydros.lua does (a frame's change at once is a length step that tears the rack off)
+    float smx = c.steerRate * dt;
+    c.steerState += clampf(c.steer - c.steerState, -smx, smx);
     for (int i = 0; i < d.nHydros; ++i) {
         if (c.hBroken[i]) continue;
         const HydroDef& h = d.hydros[i];
-        float cmd = c.steerState * h.factor;
+        float cmd = h.input ? 0.0f : c.steerState * h.factor;
         float ratio = cmd >= 0 ? 1.0f + cmd * (h.outLim - 1.0f) : 1.0f + cmd * (1.0f - h.inLim);
         float L0 = c.hL0[i] * ratio;
         int a = h.a, e = h.b;
@@ -877,10 +881,12 @@ inline void substep(Car& c, const World& w, float dt) {
         V3 vc = (nodeV(c, a) + nodeV(c, e)) * 0.5f;
         float I = fmaxf(0.5f * wd.mass * wd.radius * wd.radius, 0.05f);
         // The tyre against the world: every solid cell within its radius, in a slab as wide as the
-        // tyre, at its point nearest the hub. The deepest is what it rolls on (the ground, or a kerb's
-        // edge it climbs); the deepest facing another way (a wall beside the ground, the kerb's face)
-        // pushes the hub back. A fan of rays round "down" missed edges between its rays and anything
-        // ahead: tyres sank into kerbs and walls up to the hub.
+        // tyre, at its point nearest the hub. The deepest facing up (within 66 degrees of the car's
+        // up: the ground, or the edge of a kerb up to about half the tyre's radius) is what it rolls
+        // on; the deepest facing another way (a wall beside or ahead of it, the kerb's face) pushes
+        // the hub back. A fan of rays round "down" missed edges between its rays and anything ahead:
+        // tyres sank into kerbs and walls up to the hub. Rolling on a wall it was pressed into (v74
+        // WIP) left the weight on that wheel without grip and a wreck wedged at a wall.
         float best = 0, rim = 0;
         V3 nrm = v3(0, 1, 0), rimN = v3(0, 0, 0);
         if (w.cells) {
@@ -895,6 +901,8 @@ inline void substep(Car& c, const World& w, float dt) {
             float pen[48];
             V3 dirs[48];
             int nh = 0;
+            float upBest = 0;
+            V3 upN = v3(0, 1, 0);
             for (int z = c0[2]; z <= c1[2]; ++z)
                 for (int y = c0[1]; y <= c1[1]; ++y)
                     for (int x = c0[0]; x <= c1[0]; ++x) {
@@ -908,8 +916,10 @@ inline void substep(Car& c, const World& w, float dt) {
                         if (dist >= R || dist < 1e-4f) continue;
                         V3 n = rad * (-1.0f / dist);  // from the contact to the hub
                         if (R - dist > best) { best = R - dist; nrm = n; }
+                        if (R - dist > upBest && dot(n, c.up) > 0.4f) { upBest = R - dist; upN = n; }
                         if (nh < 48) { pen[nh] = R - dist; dirs[nh++] = n; }
                     }
+            if (upBest > 0) { best = upBest; nrm = upN; }
             for (int k = 0; k < nh; ++k)
                 if (dot(dirs[k], nrm) < 0.85f && pen[k] > rim) { rim = pen[k]; rimN = dirs[k]; }
         }
@@ -1072,10 +1082,19 @@ inline void substep(Car& c, const World& w, float dt) {
 // through the frame; *input: someone is driving it.
 inline bool stepBegin(Car& c, float dt, bool* input) {
     const Def& d = *c.d;
-    // steering command with the hydros' rate (input units per second)
-    float rate = d.nHydros ? (fabsf(c.steer) > fabsf(c.steerState) ? d.hydros[0].outRate : d.hydros[0].centerRate) : 2.0f;
-    float ds = c.steer - c.steerState, mx = rate * dt;
-    c.steerState += clampf(ds, -mx, mx);
+    // the steering hydro's rate (substep moves the command by it). BeamNG's inRate / outRate move the
+    // hydro's length ratio (hydros.lua), not the input: a Covet's 1.25/s over its 0.135 extent is full
+    // lock in 0.11 s. Applied to the input (v73) it took 0.8 s; how fast the driver turns is the
+    // caller's input filter.
+    c.steerRate = 8.0f;
+    for (int i = 0; i < d.nHydros; ++i) {
+        const HydroDef& h = d.hydros[i];
+        if (h.input || h.factor == 0) continue;
+        float ext = fmaxf(fmaxf(h.outLim - 1.0f, 1.0f - h.inLim), 0.02f);
+        float r = c.steer == 0 ? h.centerRate : ((c.steer - c.steerState) * h.factor > 0 ? h.outRate : h.inRate);
+        c.steerRate = r / ext;
+        break;
+    }
     // automatic gearbox: reverse when asked, up and down by road speed (wheel spin is not speed)
     c.shiftT -= dt;
     int top = d.nGears - 1;

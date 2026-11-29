@@ -4,7 +4,7 @@
 #include "spawn.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v73"
+FP_BUILD = "v74"
 
 function init()
 	villageColorSync()
