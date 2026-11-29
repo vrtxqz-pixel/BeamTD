@@ -72,6 +72,9 @@ sp()
 local sk = assert(loadstring(io.open((path:gsub("hud%.lua$", "sky.lua"))):read("*a"), "sky.lua"))
 setfenv(sk, env)
 sk()
+local bv = assert(loadstring(io.open((path:gsub("hud%.lua$", "bmapview.lua"))):read("*a"), "bmapview.lua"))
+setfenv(bv, env)
+bv()
 calls.commands = {}
 calls.buttons = {}
 local press = nil  -- UiTextButton returns true for this label once
@@ -616,5 +619,58 @@ env.draw()
 assert(not calls.buttons["Sky"], "no shim: no Sky button")
 reg["game.paused"] = false
 env.pauseMenuAlpha = 0
-env.optButton, env.UiBlur, env.UiText = prevOptButton, nil, prevUiText
 print("hud sky panel checks passed")
+
+-- v78: the Map panel (bmapview.lua), a BeamNG map's draw distance and detail. No Map button
+-- without the shim or without a BeamNG map; the pills set the shim's view (it keeps the setting);
+-- Back, unpausing or the map going away close the panel.
+local mapView, mapSet = nil, {}
+reg["game.paused"] = true
+env.pauseMenuAlpha = 1
+calls.buttons = {}
+env.draw()
+assert(not calls.buttons["Map"], "no shim: no Map button")
+env.FpMapView = function() if mapView then return mapView[1], mapView[2] end return nil end
+env.FpSetMapView = function(d, k) mapSet[#mapSet + 1] = {d, k} mapView = {d, k} end
+calls.buttons = {}
+env.draw()
+assert(not calls.buttons["Map"], "no BeamNG map: no Map button")
+mapView = {1000, 1}
+calls.buttons = {}
+env.draw()
+assert(calls.buttons["Map"], "a BeamNG map: Map in the pause menu")
+press = "Map"
+env.draw()
+assert(env.gMapView.open, "Map opens the panel")
+calls.texts, calls.buttons, blurs = {}, {}, 0
+env.draw()
+assert(calls.texts["MAP"] and calls.texts["DRAW DISTANCE"] and calls.texts["DETAIL"], "the panel's rows")
+assert(calls.texts["250 m"] and calls.texts["1 km"] and calls.texts["2 km"] and calls.texts["Low"] and calls.texts["Normal"]
+	and calls.texts["High"], "the choices")
+assert(blurs == 0 and not calls.buttons["Continue"] and #mapSet == 0, "no blur, no pause box, nothing set by looking")
+optPress = "mapview.dist.1"
+env.draw()
+assert(#mapSet == 1 and mapSet[1][1] == 250 and mapSet[1][2] == 1, "250 m keeps the detail")
+optPress = "mapview.detail.3"
+env.draw()
+assert(#mapSet == 2 and mapSet[2][1] == 250 and mapSet[2][2] == 2, "High keeps the distance")
+env.draw()
+assert(#mapSet == 2, "nothing set again while nothing is pressed")
+optPress = "mapview.back"
+env.draw()
+assert(not env.gMapView.open, "Back closes the panel")
+calls.buttons = {}
+env.draw()
+assert(calls.buttons["Continue"] and calls.buttons["Map"], "the pause menu is back")
+env.gMapView.open = true
+mapView = nil
+env.draw()
+assert(not env.gMapView.open, "the map gone (level left): the panel closes")
+env.gMapView.open = true
+reg["game.paused"] = false
+env.draw()
+assert(not env.gMapView.open, "unpausing closes it")
+env.FpMapView, env.FpSetMapView = nil, nil
+env.pauseMenuAlpha = 0
+env.optButton, env.UiBlur, env.UiText = prevOptButton, nil, prevUiText
+print("hud map panel checks passed")

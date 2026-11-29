@@ -17,18 +17,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+
+#include "bmap.h"
 #undef far  // zconf.h defines it empty; the shim uses it as a name
 #undef near
 
 namespace tdmod {
 
-const int kGameBuild = 39;  // what mod.json's requires.game is compared with (39: fog, solid, vehicles)
+const int kGameBuild = 40;  // what mod.json's requires.game is compared with (39: fog, solid, vehicles; 40: map.mesh)
 const int kFormat = 1;
 // Sized for maps built at the mod's own 0.1 m voxels (the largest test map: 18 MiB
 // compressed, 88 MiB expanded); the picker copies up to 512 MiB.
 const size_t kMaxArchive = 300u << 20;
 const size_t kMaxFile = 256u << 20, kMaxTotal = 300u << 20;
 const size_t kMaxScene = 256u << 20, kMaxSceneExpanded = 512u << 20;
+const size_t kMaxMesh = 256u << 20;  // map/level.bmap (a BeamNG map, native/bmap.h; Grid Map: 31 MB)
 const int kMaxEntries = 64, kMaxFiles = 32, kMaxName = 96;
 const int kSlotFirst = 1000, kSlotLast = 1999;
 const int kMaxMods = 64;
@@ -56,6 +59,8 @@ struct Manifest {
     int format = 0, requiresGame = 0, ntags = 0;
     char id[33] = "", name[41] = "", version[16] = "", author[33] = "", type[12] = "";
     char desc[301] = "", tags[5][17] = {}, preview[16] = "", scene[32] = "", category[12] = "other";
+    // map.mesh (game 40): map/level.bmap, a BeamNG map drawn and collided as meshes (bmap_glue.h)
+    char mesh[32] = "";
     float snow = 0;
     bool snowOnGround = false;
     // map.weather.fog (game 39): written into the scene's own fog at install, drawn
@@ -101,6 +106,7 @@ inline size_t allowedSize(const char* n) {
     if (!strcmp(n, "preview.png") || !strcmp(n, "preview.jpg")) return 1u << 20;
     if (!strcmp(n, "README.txt") || !strcmp(n, "LICENSE.txt")) return 64u << 10;
     if (!strcmp(n, "map/scene.bin")) return kMaxScene;
+    if (!strcmp(n, "map/level.bmap")) return kMaxMesh;
     return 0;
 }
 
@@ -583,6 +589,7 @@ inline bool parseManifest(const char* js, size_t n, Manifest& m, Err& e) {
             haveMap = true;
             return j.object([&](const char* mk) -> int {
                 if (!strcmp(mk, "scene")) return S(m.scene, sizeof m.scene, false, "mod.json: map.scene must be map/scene.bin");
+                if (!strcmp(mk, "mesh")) return S(m.mesh, sizeof m.mesh, false, "mod.json: map.mesh must be map/level.bmap");
                 if (!strcmp(mk, "category")) return S(m.category, sizeof m.category, false, "mod.json: unknown map.category");
                 if (!strcmp(mk, "solid")) return j.boolean(&m.solid) ? 1 : 0;
                 if (!strcmp(mk, "vehicles")) {
@@ -662,6 +669,8 @@ inline bool parseManifest(const char* js, size_t n, Manifest& m, Err& e) {
         return fail(e, "%s mods need a newer game", m.type);
     if (strcmp(m.type, "map")) return fail(e, "mod.json: unknown type '%s'", m.type);
     if (!haveMap || strcmp(m.scene, "map/scene.bin")) return fail(e, "mod.json: map.scene must be map/scene.bin");
+    if (m.mesh[0] && strcmp(m.mesh, "map/level.bmap")) return fail(e, "mod.json: map.mesh must be map/level.bmap");
+    if (m.mesh[0] && m.requiresGame < 40) return fail(e, "mod.json: map.mesh needs \"requires\": {\"game\": 40}");
     const char* cats[] = {"village", "city", "test", "lab", "other"};
     bool cat = false;
     for (const char* c : cats) cat = cat || !strcmp(m.category, c);
@@ -689,6 +698,7 @@ inline bool check(const uint8_t* d, size_t n, Archive& a, Manifest& m, Err& e) {
     if (!ok) return false;
     if (m.preview[0] && !find(a, m.preview)) return fail(e, "mod.json names %s, which is not in the archive", m.preview);
     if (!find(a, m.scene)) return fail(e, "%s is missing", m.scene);
+    if (m.mesh[0] && !find(a, m.mesh)) return fail(e, "mod.json names %s, which is not in the archive", m.mesh);
     return true;
 }
 
@@ -857,6 +867,12 @@ inline bool install(const char* path, const char* files, Manifest& m, Err& e) {
         ok = unpack(d, en, buf, e);
         bool isScene = !strcmp(en.name, m.scene);
         if (ok && isScene) ok = checkScene(buf, en.usize, e);
+        if (ok && m.mesh[0] && !strcmp(en.name, m.mesh)) {  // read back whole, as the game will read it
+            bmap::Map bm;
+            char why[160] = "";
+            if (!bmap::read(buf, en.usize, bm, why, sizeof why)) ok = fail(e, "%s is damaged: %s", m.mesh, why);
+            bmap::release(bm);
+        }
         if (ok && isScene && m.fog) {
             // Straight into the slot's file, never the whole expanded scene in memory.
             const float params[4] = {m.fogStart, m.fogEnd, m.fogDensity, m.fogExponent};
@@ -871,6 +887,11 @@ inline bool install(const char* path, const char* files, Manifest& m, Err& e) {
             // Only the fixed names of allowedSize() get here; map/ is the one subfolder.
             if (isScene) pathf(p, sizeof p, "%s", sceneTmp);
             else pathf(p, sizeof p, "%s/%s", tmp, en.name);
+            if (!isScene && !strncmp(en.name, "map/", 4)) {  // map/level.bmap: its folder, with or without a directory entry
+                char sub[620];
+                pathf(sub, sizeof sub, "%s/map", tmp);
+                mkdir(sub, 0700);
+            }
             if (!writeFile(p, buf, en.usize)) ok = fail(e, "cannot write to the game's storage (full?)");
         }
         free(buf);

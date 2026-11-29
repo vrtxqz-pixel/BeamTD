@@ -24,6 +24,7 @@
 #include <android/native_activity.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
 #include <jni.h>
 #include <math.h>
@@ -256,7 +257,15 @@ struct Fuse { Vec3 pos; float t; float size; bool used; int kind; float yaw; boo
 Fuse gFuses[8];
 
 // Distance to the first hit along dir, or maxDist when nothing is hit.
-float ray(Vec3 o, Vec3 dir, float maxDist) {
+// native/bmap_glue.h (included further down): a BeamNG map, not in the engine's scene
+namespace bmapg {
+inline float ray(Vec3 o, Vec3 d, float maxDist);
+inline float fallLimit(float def);
+inline void levelLoaded(bool mine);
+}  // namespace bmapg
+
+// The level along unit dir: the engine's scene, and a BeamNG map's meshes and terrain.
+float rayEngine(Vec3 o, Vec3 dir, float maxDist) {
     if (!gScene || !e_raycast) return maxDist;
     alignas(16) unsigned char hit[256];
     memset(hit, 0, sizeof hit);
@@ -267,6 +276,7 @@ float ray(Vec3 o, Vec3 dir, float maxDist) {
     if (!(d >= 0.0f) || d > maxDist) return maxDist;
     return d;
 }
+float ray(Vec3 o, Vec3 dir, float maxDist) { return bmapg::ray(o, dir, rayEngine(o, dir, maxDist)); }
 
 Vec3& camPos(void* cam) { return *(Vec3*)cam; }
 float camYaw(void* cam) { return *(float*)((char*)cam + 0xC); }
@@ -416,7 +426,7 @@ void walk(void* cam, float mx, float my, bool up, bool down, bool fast, float lx
     if (gViewOff > 0.5f) gViewOff = 0.5f;
     if (gViewOff < -0.5f) gViewOff = -0.5f;
 
-    if (p.y < -120.0f && gHaveSpawn) {  // fell out of the world
+    if (p.y < bmapg::fallLimit(-120.0f) && gHaveSpawn) {  // fell out of the world
         p = gSpawn;
         gVelY = 0.0f;
         gViewOff = 0;
@@ -884,6 +894,7 @@ void applyLevel(void* scene) {
     gDrive = gNear = -1;
     gW.nMod = 0;
     gSolidActive = use && gNextMod.solid;
+    bmapg::levelLoaded(use);  // a map mod's BeamNG mesh (map.mesh), or none
     if (!use) return;
     for (int i = 0; i < gNextMod.nVeh; ++i) {
         bool ok = true;
@@ -1222,6 +1233,10 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
 inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
 inline void drawForward(const void* vp, const void* light);
 }  // namespace sbg
+namespace bmapg {
+inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
+inline void drawForward(const void* vp, const void* light);
+}  // namespace bmapg
 // native/daylight_glue.h: the time of day, every frame at the swap
 namespace sky {
 inline void frame();
@@ -2317,7 +2332,10 @@ long h_particleRender(void* r, void* ps, const void* cam, int w, int h, float fo
             gFillDrawn = pp::budget((uint8_t*)ps, gFillCover, ends, gFillBudget);
         }
     }
-    if (outer && light) sbg::drawForward(m0, light);  // the mesh renderer: soft-body cars before the particles
+    if (outer && light) {  // the mesh renderer: a BeamNG map and the soft-body cars before the particles
+        bmapg::drawForward(m0, light);
+        sbg::drawForward(m0, light);
+    }
     ++gParticleDrawDepth;
     long ret = o_particleRender(r, ps, cam, w, h, fov, a, b, c, m0, m1, light);
     if (--gParticleDrawDepth == 0) gPerf.addMs(Perf::PARTICLE_DRAW, t0);
@@ -2487,6 +2505,7 @@ long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
     long ret = o_voxelRender(r, cam, w, h, fov, a, b, c, d, m0, m1, cull);
+    bmapg::drawDeferred(cam, w, h, fov, m0, m1);  // a BeamNG map into the G-buffer, lit with the world
     sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
     gPerf.addMs(Perf::WORLD_DRAW, t0);
     return ret;
@@ -3362,11 +3381,21 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
     }
     return o_readAsset(name, out);
 }
+#include "bmap_glue.h"
 #include "softbody_glue.h"
 #include "daylight_glue.h"
-// The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, anything else for the mods.
+void modWeather(float snow, const char* id);  // FpModWeather, further down
+// The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, "bmap ..." for a BeamNG map,
+// "modplay [id]" for the map the menu is about to start (as FpModWeather), anything else for the mods.
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
     if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
+    if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
+    if (!strncmp(cmd, "modplay", 7) && (!cmd[7] || cmd[7] == ' ')) {
+        static char out[700];
+        modWeather(0, cmd[7] ? cmd + 8 : "");
+        snprintf(out, sizeof out, "next map mesh %s", bmapg::g.next[0] ? bmapg::g.next : "none");
+        return out;
+    }
     return !strncmp(cmd, "sb ", 3) ? sbg::debugCommand(cmd + 3) : modrt::debugCommand(cmd);
 }
 // The engine's line pass (shot tracers), every frame inside the 3D render with the scene's depth
@@ -3617,7 +3646,7 @@ bool modStart(void* (*fn)(void*), char* arg, int state, int libN) {
 // normal installer the first time the game sees each build of them. A marker
 // (files/mods/.bundled-<id>-<size>) keeps a mod the player deleted deleted.
 AAssetManager* gAssetMgr;
-const char* const kBundledMods[] = {"russian-town-winter"};
+const char* const kBundledMods[] = {"russian-town-winter", "beamng-gridmap"};
 
 void bundledMarker(const char* files, const char* id, long size, char* out, size_t n) {
     snprintf(out, n, "%s/mods/.bundled-%s-%ld", files, id, size);
@@ -3646,25 +3675,35 @@ void* modBundledThread(void* arg) {
     return nullptr;
 }
 
-// Once per run, from FpMods: start installing the first bundled mod not seen yet.
+// From FpMods: start installing the next bundled mod not seen yet, one at a time. Each is tried
+// once a run (a failed one waits for the next start); the next starts once the Mods screen has
+// shown the last one's result (the job idle again).
 void maybeInstallBundled() {
     static bool done = false;
+    static unsigned tried = 0;
     if (done || !gAssetMgr) return;
     char files[400], asset[96], marker[600];
     if (!modFilesDir(files, sizeof files)) return;
-    done = true;
-    for (const char* id : kBundledMods) {
+    {
+        ModLock l;
+        if (gModJob.state != 0) return;
+    }
+    for (unsigned i = 0; i < sizeof kBundledMods / sizeof *kBundledMods; ++i) {
+        if (tried & (1u << i)) continue;
+        const char* id = kBundledMods[i];
         snprintf(asset, sizeof asset, "mods/%s.tdmod", id);
         AAsset* a = AAssetManager_open(gAssetMgr, asset, AASSET_MODE_STREAMING);
-        if (!a) continue;
+        if (!a) { tried |= 1u << i; continue; }
         long size = (long)AAsset_getLength(a);
         AAsset_close(a);
         bundledMarker(files, id, size, marker, sizeof marker);
         struct stat st;
-        if (stat(marker, &st) == 0) continue;
+        if (stat(marker, &st) == 0) { tried |= 1u << i; continue; }
         char* arg = strdup(id);
-        if (arg && modStart(modBundledThread, arg, 2, 0)) return;  // one at a time
+        if (arg && modStart(modBundledThread, arg, 2, 0)) tried |= 1u << i;
+        return;
     }
+    done = true;
 }
 
 // FpModInstall("picker") -> true when started: installs the file the Android
@@ -3879,16 +3918,15 @@ int lua_FpModDelete(lua_State* L) {
     return 1;
 }
 // FpModWeather(snow[, id]): the map about to start (the menu passes a map mod's
-// snow and id, or 0 for every other map). The mod's mod.json gives its vehicles
-// and solid base, applied when the level loads (drv::applyLevel).
-int lua_FpModWeather(lua_State* L) {
-    float a = (float)l_tonumber(L, 1);
+// snow and id, or 0 for every other map). The mod's mod.json gives its vehicles,
+// solid base and BeamNG mesh, applied when the level loads (drv::applyLevel).
+void modWeather(float a, const char* id) {
     gSnowAmount = a > 0 && a <= 1 ? a : 0;
     gSnowCarry = 0;
     drv::gNextMod = drv::ModLevel();
     drv::gNextFresh = true;
     drv::gModBodies = 0;
-    const char* id = argStr(L, 2);
+    bmapg::setNext("");
     char files[400], path[700];
     if (tdmod::idOk(id) && modFilesDir(files, sizeof files)) {
         snprintf(path, sizeof path, "%s/mods/%s/mod.json", files, id);
@@ -3899,6 +3937,11 @@ int lua_FpModWeather(lua_State* L) {
         size_t len = tdmod::readFile(path, js, sizeof js);
         if (len && tdmod::parseManifest(js, len, m, e)) {
             drv::gNextMod.solid = m.solid;
+            if (m.mesh[0]) {  // map.mesh (game 40): a BeamNG map drawn and collided as meshes
+                char mesh[700];
+                snprintf(mesh, sizeof mesh, "%s/mods/%s/%s", files, id, m.mesh);
+                bmapg::setNext(mesh);
+            }
             for (int i = 0; i < m.nVehicles && i < car::kMaxCars; ++i) {
                 memcpy(drv::gNextMod.veh[i], m.vehicle[i], sizeof drv::gNextMod.veh[i]);
                 drv::gNextMod.wheels[i] = m.vehicleWheels[i];
@@ -3908,6 +3951,9 @@ int lua_FpModWeather(lua_State* L) {
             LOG("map mod %s: mod.json not read (%s)", id, e.msg);
         }
     }
+}
+int lua_FpModWeather(lua_State* L) {
+    modWeather((float)l_tonumber(L, 1), argStr(L, 2));
     return 0;
 }
 
@@ -3962,6 +4008,8 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetMovingShadows", lua_FpSetMovingShadows);
     reg(L, "FpSetSky", lua_FpSetSky);
     reg(L, "FpSky", lua_FpSky);
+    reg(L, "FpMapView", bmapg::luaGet);
+    reg(L, "FpSetMapView", bmapg::luaSet);
     reg(L, "FpSkyLevel", lua_FpSkyLevel);
     reg(L, "FpGetPerf", lua_FpGetPerf);
     reg(L, "FpGetHealth", lua_FpGetHealth);

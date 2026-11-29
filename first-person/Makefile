@@ -10,6 +10,11 @@ SPAWN_MOD ?=
 # SB_CAR: a BeamNG car converted by tools/beam_convert.py (.sbc, from the player's BeamNG data, never in
 # git) for the soft-body checks on a real car, on the desktop and in the engine; empty: the synthetic car only.
 SB_CAR ?=
+# BMAP_MOD: a BeamNG level converted by tools/beam_level.py --mod (a map mod folder holding mod.json,
+# map/scene.bin and map/level.bmap; from the player's BeamNG data, never in git) for the map checks on a
+# real level, on the desktop and in the engine; empty: the synthetic map and level only.
+BMAP_MOD ?=
+BMAP := $(if $(BMAP_MOD),$(BMAP_MOD)/map/level.bmap)
 PACKAGE ?= com.breakdown.zylxdev
 TC := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
 CXXFLAGS := -std=c++17 -O2 -fPIC -shared -fno-exceptions -fno-rtti -nostdlib++ \
@@ -51,9 +56,10 @@ clean:
 # and the shim's link against the engine on every ABI.
 test: all
 	mkdir -p $(OUT)/test
-	# soft-body cars (native/softbody.h): a synthetic car, and SB_CAR settling, driving, steering, crashing
+	# soft-body cars (native/softbody.h): a synthetic car, and SB_CAR settling, driving, steering, crashing;
+	# on a synthetic BeamNG map and, with BMAP_MOD, from the real level's spawn
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody tools/test_softbody.cpp
-	$(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
+	$(if $(BMAP),BMAP_FILE="$(BMAP)") $(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
 	# the soft-body cars' sounds (native/sb_audio.h): engine bands pitched and crossfaded, load, one-shots, pan,
 	# the limiter, the fade when frames stop, the decoder thread; under the address and undefined-behaviour sanitizers
 	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_sb_audio tools/test_sb_audio.cpp -lpthread
@@ -62,6 +68,14 @@ test: all
 	$(OUT)/test/test_snow
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_mods tools/test_mods.cpp -lz
 	$(OUT)/test/test_mods
+	# BeamNG maps: the game's reader and queries (native/bmap.h) on a synthetic map, truncated and damaged,
+	# under ASan/UBSan; the converter (tools/beam_level.py) on a small synthetic BeamNG level and its map
+	# mod (map.mesh, game 40); the renderer (native/bmap_gl.h) on headless Mesa. BMAP_MOD: the real level too.
+	c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -o $(OUT)/test/test_bmap tools/test_bmap.cpp
+	$(OUT)/test/test_bmap $(if $(BMAP),"$(BMAP)")
+	python3 tools/test_beam_level.py $(if $(BMAP),"$(BMAP)")
+	c++ -std=c++17 -O1 -Wall -Wextra -Werror -o $(OUT)/test/test_bmap_gl tools/test_bmap_gl.cpp -lEGL -lGLESv2
+	EGL_PLATFORM=surfaceless $(OUT)/test/test_bmap_gl $(if $(BMAP),"$(BMAP)" $(OUT)/test/bmap)
 	# Workshop ZIPs on the phone: the builder's input layer against Python (zipfile,
 	# ElementTree, Pillow) and the import flow (build, cache, cancel, budget, report),
 	# all under ASan/UBSan. The full byte comparison on real maps is make obey-test.
@@ -164,6 +178,10 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# dented by a blast; again on the mesh renderer (Graphics VeryLow). No SB_CAR: skipped.
 	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q0 0 1 100 assets
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_softbody.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/softbody "$(SB_CAR)"
+	# BMAP_MOD in the engine: its scene as the level, the map loaded, drawn into the G-buffer (detail levels,
+	# draw distance) and on the mesh renderer, stood on, SB_CAR settling and driving on it, Pause > Map
+	# played with a finger, the map loading with its level as the menu starts it. No BMAP_MOD: skipped.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/beammap "$(BMAP_MOD)" "$(SB_CAR)"
 
 .PHONY: all clean test engine-test entity-trace maps-test apk-assets render-test
 # APK assets: assets/ plus the map mods that ship inside the game (installed on

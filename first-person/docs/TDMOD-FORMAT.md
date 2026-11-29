@@ -84,9 +84,11 @@ with a later format version.
 | `map.weather.fog` | game 39: `{"color": [r, g, b], "start": m, "end": m, "density": 0-1, "exponent": 0.1-16}` (each optional; defaults 0.70/0.74/0.80, 15, 220, 0.9, 2). Written into the scene's own fog when the mod is installed, so the engine draws it exactly like a built-in map's fog |
 | `map.solid` | game 39: `true` keeps the map's fixed world (scene body 0) whole: hits carve holes but no part of it breaks off and falls. Loose objects and cars are not affected |
 | `map.vehicles` | game 39: drivable cars, at most 255: `[[chassis, wheel, wheel, wheel, ...], ...]` with 3 to 6 wheels (format 1; obey-built maps list no cars, the engine's wheel records drive cars of up to 32 wheels), as the engine's body numbers (bodies in file order, the base is 0). The chassis must be a loose (dynamic) body, each wheel a static body with its shapes; the game drives them with its own car code (ray-cast suspension, steering by the front wheels, forward is the chassis's -Z) |
+| `map.mesh` | game 40: `"map/level.bmap"` (at most 256 MiB): a BeamNG level converted by `tools/beam_level.py --mod` from the player's own BeamNG data: BeamNG's models, terrain, roads and water, drawn by the game as meshes with BeamNG's detail levels and a draw distance (Pause > Map), solid for the player and the soft-body cars, and indestructible. The scene then holds only the spawn, the sky and the fog (`docs/BEAMNG-MAP.md`) |
 
-A mod that uses the game 39 keys must say `"requires": {"game": 39}`; an older
-game refuses it with "needs a newer game" rather than showing it without them.
+A mod that uses the game 39 keys must say `"requires": {"game": 39}`, and one with
+`map.mesh` `"requires": {"game": 40}`; an older game refuses it with "needs a newer
+game" rather than showing it without them.
 
 Text is ASCII because the game's font and network messages are ASCII. Keys the
 game does not know are ignored, so later versions can add keys without breaking
@@ -95,7 +97,8 @@ older games; anything that changes how a mod must be read raises `format`.
 ## What the game does with it
 
 1. Reads the central directory, checks every rule above before writing a byte.
-2. Unpacks `mod.json`, the preview and text files into `files/mods/.tmp-<id>/`,
+2. Unpacks `mod.json`, the preview, text files and a `map/level.bmap` (read back
+   whole and checked as the game will read it) into `files/mods/.tmp-<id>/`,
    checking sizes and CRCs, then renames it to `files/mods/<id>/` (an old version
    is removed only after this succeeds). `state.txt` there holds the slot and the
    on/off switch.
@@ -104,10 +107,13 @@ older games; anything that changes how a mod must be read raises `format`.
    slot), and starts it with `game.startmission user_maps/map_1NNN`.
 4. Mods can be switched off (they stay installed but leave the Play list) or deleted.
 5. Map mods in `assets/mods/<id>.tdmod` inside the APK (game 39: Russian Town
-   Winter) are installed the same way the first time the game sees each build of
+   Winter; game 40: a BeamNG Grid Map when the APK is built with one) are installed
+   the same way, one after the other, the first time the game sees each build of
    them; a marker `files/mods/.bundled-<id>-<size>` keeps a deleted one deleted.
-6. Starting a map mod (`FpModWeather(snow, id)`) reads its `map.vehicles` and
-   `map.solid`; they apply to the level that loads next (and to restarts of it).
+6. Starting a map mod (`FpModWeather(snow, id)`) reads its `map.vehicles`,
+   `map.solid` and `map.mesh`; they apply to the level that loads next (and to
+   restarts of it). A `map.mesh` stays in `files/mods/<id>/map/level.bmap`, read
+   in place when its level loads.
 
 No mod content is ever executed: scenes are data for the engine's own reader,
 and format 1 has no scripts. Mods get no access to the account, friends,
@@ -124,4 +130,5 @@ in v66. A public library on another service is planned for later. Share `.tdmod`
 python3 tools/tdmod_pack.py validate my-mod.tdmod          # check an archive
 python3 tools/tdmod_pack.py pack <folder> -o my-mod.tdmod   # folder with mod.json -> archive
 python3 tools/tdmod_pack.py convert-map <workshop folder> -o <folder>  # main.xml + .vox -> map/scene.bin + mod.json
+python3 tools/beam_level.py --root <unzipped BeamNG level> --level GridMap -o level.bmap --mod <folder>  # BeamNG level -> map mod folder (game 40)
 ```

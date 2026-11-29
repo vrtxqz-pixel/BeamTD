@@ -106,6 +106,12 @@ for everyone.
   engine draws, fogs and reflects) and the sun's light, the sky light, the fog,
   the exposure and the shadows follow it; the moon lights the night. Off puts the
   level's own sky and light back; the setting holds in every level until then.
+- BeamNG maps (v78, `docs/BEAMNG-MAP.md`): a BeamNG level (Grid Map), converted
+  on a computer from the player's own BeamNG data (`tools/beam_level.py`), plays
+  as a map mod (game 40, `map.mesh`) drawn as BeamNG's own models, not voxels:
+  BeamNG's detail levels, frustum culling and a draw distance, its terrain and
+  materials, lit with the world. The player and the soft-body cars collide with
+  it; nothing can damage it. **Pause > Map** sets the draw distance and detail.
 - Mods (`.tdmod`, `docs/TDMOD-FORMAT.md`; replaces the old `.bin` map
   importer): **Play > Mods > Install .tdmod** picks a file with the Android
   picker; `native/mods.h` checks the whole archive (names, sizes, CRCs, the
@@ -180,7 +186,10 @@ python3 tools/package_apk.py <v4.2.apk> build assets build/Breakdown-FirstPerson
 Soft-body cars are never in git (they come from BeamNG's data): `make test
 SB_CAR=hatch.sbc` adds the real-car checks, and `make apk-assets
 SOFTBODY_CARS="hatch.sbc ..."` bundles cars for `package_apk.py <v4.2.apk>
-build build/apk_assets <out.apk>`. See `docs/SOFTBODY.md`.
+build build/apk_assets <out.apk>`. See `docs/SOFTBODY.md`. BeamNG levels are
+not in git either: `make test BMAP_MOD=<beam_level.py --mod folder>` adds the
+real-level checks (desktop and engine), and `BUNDLED_MODS` ships its `.tdmod`
+(`docs/BEAMNG-MAP.md`).
 
 With only a Breakdown release at hand (no v4.2 APK), `tools/v42_from_build.py
 <breakdown.apk> <APK_DIR>` rebuilds `APK_DIR` and `tools/base_from_build.py
@@ -204,4 +213,6 @@ physics differs per phone. Placed bombs and other players are hidden by a
 line-of-sight ray, not a depth test. Blowtorch, extinguisher, spray can, plank
 and ammo are not implemented. Soft-body cars have only run in the desktop
 engine harness, not on a phone; their CPU cost there is untested. Time of day
-has also run only in the desktop harness so far.
+has also run only in the desktop harness so far, as have BeamNG maps (their GPU
+memory and frame time on a phone are unmeasured); the engine's own bodies
+(debris, props, bombs) do not collide with a BeamNG map.

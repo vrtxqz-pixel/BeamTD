@@ -25,8 +25,10 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tdmod_scene as S  # noqa: E402
 import tdmod_obey  # noqa: E402
+import bmap_read  # noqa: E402
 
-GAME_VERSION = 39  # 39: map.weather.fog, map.solid, map.vehicles
+GAME_VERSION = 40  # 39: map.weather.fog, map.solid, map.vehicles; 40: map.mesh (a BeamNG map, map/level.bmap)
+CONVERT_GAME = 39  # convert-map's mods: its newest keys are game 39's (map.mesh comes from tools/beam_level.py)
 MIB = 1024 ** 2
 MAX_ENTRIES = 32
 MAX_FILE = 256 * MIB
@@ -44,6 +46,8 @@ PROP_ATTR = re.compile(r"prop[0-9]+")  # Teardown's group properties: prop0="key
 TAG_RE = re.compile(r"^[A-Za-z0-9 ]{1,16}$")
 CATEGORIES = ("village", "city", "test", "lab", "other")
 SCENE_PATH = "map/scene.bin"
+MESH_PATH = "map/level.bmap"  # tools/beam_level.py --mod; read in the game by native/bmap.h
+MAX_MESH = 256 * MIB
 FIXED_FILES = {"mod.json": 16 * 1024, "preview.png": MIB, "preview.jpg": MIB,
                "README.txt": 64 * 1024, "LICENSE.txt": 64 * 1024}
 BAD_EXT = {
@@ -189,6 +193,15 @@ def validate_manifest(raw, names, p):
                 p.error(where, "\"map.scene\" must be exactly \"%s\", got %r" % (SCENE_PATH, mp.get("scene")))
             elif SCENE_PATH not in names:
                 p.error(where, "\"map.scene\" names %s but that file is not in the archive; run convert-map or add the scene" % SCENE_PATH)
+            mesh = mp.get("mesh")
+            if mesh is not None:
+                if mesh != MESH_PATH:
+                    p.error(where, "\"map.mesh\" must be exactly \"%s\", got %r" % (MESH_PATH, mesh))
+                elif MESH_PATH not in names:
+                    p.error(where, "\"map.mesh\" names %s but that file is not in the archive; convert the level with tools/beam_level.py --mod" % MESH_PATH)
+                req = m.get("requires")
+                if isinstance(req, dict) and isinstance(req.get("game"), int) and req["game"] < 40:
+                    p.error(where, "map.mesh needs \"requires\": {\"game\": 40}")
             cat = mp.get("category", "other")
             if cat not in CATEGORIES:
                 p.error(where, "\"map.category\" must be one of %s, got %r" % (", ".join(CATEGORIES), cat))
@@ -309,11 +322,12 @@ def validate_archive(data, check_scene=True):
         mp = SCENE_PATH
         allowed = dict(FIXED_FILES)
         allowed[mp] = S.MAX_COMPRESSED
+        allowed[MESH_PATH] = MAX_MESH
         if name not in allowed:
             if ext in BAD_EXT:
                 p.error(shown, "%s files (%s) are never allowed in a .tdmod; remove it" % (ext, BAD_EXT[ext]))
             else:
-                p.error(shown, "file is not part of format 1; allowed files are mod.json, preview.png/jpg, README.txt, LICENSE.txt and %s" % SCENE_PATH)
+                p.error(shown, "file is not part of format 1; allowed files are mod.json, preview.png/jpg, README.txt, LICENSE.txt, %s and %s" % (SCENE_PATH, MESH_PATH))
             continue
         limit = min(allowed[name], MAX_FILE)
         if zi.file_size > limit:
@@ -358,6 +372,13 @@ def validate_archive(data, check_scene=True):
             info["scene"] = S.validate(contents[SCENE_PATH])
         except S.SceneError as e:
             p.error(SCENE_PATH, "%s" % e)
+    if MESH_PATH in contents:
+        if not (manifest and manifest.get("type") == "map" and isinstance(manifest.get("map"), dict) and manifest["map"].get("mesh") == MESH_PATH):
+            p.error(MESH_PATH, "the archive holds %s but mod.json's map.mesh does not name it" % MESH_PATH)
+        try:
+            info["mesh"] = bmap_read.summary(bmap_read.read(contents[MESH_PATH]))
+        except bmap_read.BmapError as e:
+            p.error(MESH_PATH, "%s" % e)
     info["files"] = {n: len(c) for n, c in contents.items()}
     return p, info
 
@@ -481,6 +502,8 @@ def cmd_validate(path):
     if sc:
         extra = " scene: %d shapes, %d lights, %d palettes, %d voxel cells, %d bytes compressed" % (
             sc["shapes"], sc["lights"], sc["palettes"], sc["voxel_cells"], sc["compressed_bytes"])
+    if info.get("mesh"):
+        extra += " BeamNG map: %s" % info["mesh"]
     print("OK %s v%s (%s) by %s; %d files, %d bytes.%s" % (m["id"], m["version"], m["type"], m["author"], len(info["files"]), len(data), extra))
     return 0
 
@@ -3341,7 +3364,7 @@ def convert_map(src_path, out_dir, voxel=0.4, xml="main.xml", mod_id=None, name=
     manifest = {
         "format": 1, "id": mid, "name": mname, "version": ver,
         "author": ascii_text(info.get("author"), 32, "Unknown"), "type": "map", "description": desc, "tags": tags,
-        "requires": {"game": GAME_VERSION},
+        "requires": {"game": CONVERT_GAME},
         "map": {"scene": SCENE_PATH, "category": category or guess_category(mname + " " + " ".join(tags))},
     }
     if snow_amt is not None:
