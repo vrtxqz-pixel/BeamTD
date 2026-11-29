@@ -41,8 +41,7 @@ sb::MapStore gStore[kCars];
 bmap::Tri* gScratch = nullptr;
 bool gViewRead = false;
 
-// ---- the player's view settings (Pause > Map) ----------------------------------------------------
-const float kDists[] = {250, 500, 1000, 2000}, kDetails[] = {0.5f, 1.0f, 2.0f};
+// ---- the player's view settings (Pause > Map: assets/ui/bmapview.lua) ----------------------------
 inline bool viewPath(char* out, size_t n) {
     char files[400];
     if (!modFilesDir(files, sizeof files)) return false;
@@ -240,7 +239,7 @@ inline const char* debugCommand(const char* cmd) {
 }
 
 // ---- Pause > Map (assets/ui/bmapview.lua) ----------------------------------------------------
-// FpMapView() -> nil without a map, else draw distance (m), detail (0.5 .. 2), the choices' counts
+// FpMapView() -> nil without a map, else draw distance (m), detail (0.25 .. 4; the panel offers 0.5, 1, 2)
 inline int luaGet(lua_State* L) {
     if (!g.active) { l_pushnil(L); return 1; }
     viewRead();
