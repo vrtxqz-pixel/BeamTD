@@ -118,6 +118,12 @@ test: all
 	# soft-body cars' renderer (native/softbody_gl.h): G-buffer outputs, forward light, bending, GL state
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody_gl tools/test_softbody_gl.cpp -lEGL -lGLESv2
 	EGL_PLATFORM=surfaceless $(OUT)/test/test_softbody_gl
+	# time of day (native/daylight.h, daylight_gl.h): the sun, light and sky by the hour; the shader
+	# against the model through GL's cube lookup, the CPU path, GL state
+	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_daylight tools/test_daylight.cpp
+	$(OUT)/test/test_daylight
+	c++ -std=c++17 -O1 -Wall -Wextra -Werror -o $(OUT)/test/test_daylight_gl tools/test_daylight_gl.cpp -lEGL -lGLESv2
+	EGL_PLATFORM=surfaceless $(OUT)/test/test_daylight_gl
 	lua5.1 tools/test_hud.lua assets/ui/hud.lua
 	lua5.1 tools/test_menu_mp.lua assets/ui/menu.lua
 	python3 tools/check_shim.py $(OUT) $(TC)/llvm-readelf
@@ -146,6 +152,10 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_lines.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/lines
 	# the Spawn panel tapped with a finger as phones report it (pause, Spawn, category, item, Spawn)
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_spawnui.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/spawnui
+	# Pause > Sky (native/daylight_glue.h): the sky and light set, the sun's disc where the light comes
+	# from, sunset and night, off restores every float, a level loaded with it on, the CPU path, the
+	# panel played with a finger
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_sky.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/sky
 	# SB_CAR in the engine: refused where the level is inside it, spawned, settles, drives, brakes, steers,
 	# dented by a blast; again on the mesh renderer (Graphics VeryLow). No SB_CAR: skipped.
 	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q0 0 1 100 assets

@@ -2,12 +2,14 @@
 #include "keyboard.lua"
 #include "textfit.lua"
 #include "spawn.lua"
+#include "sky.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v74"
+FP_BUILD = "v75"
 
 function init()
 	villageColorSync()
+	skySync()
 	sFrame = 0
 	--game.respawn
 	--game.deploy
@@ -44,7 +46,7 @@ function pauseMenu()
 		UiSound("hud/pause-off.ogg")
 	end
 	local visible = pauseMenuAlpha
-	if not paused then gSpawn.open = false end
+	if not paused then gSpawn.open = false gSky.open = false end
 	if visible == 0 then return end
 
 	UiModalBegin()
@@ -55,6 +57,14 @@ function pauseMenu()
 		UiPop()
 		UiModalEnd()
 		if r == "spawned" then Command("game.unpause") end
+		return
+	end
+	-- Ours: the Sky panel (sky.lua), with no blur: the level shows each change behind it.
+	if gSky.open then
+		UiPush()
+			skyPanel()
+		UiPop()
+		UiModalEnd()
 		return
 	end
 
@@ -114,6 +124,15 @@ function pauseMenu()
 				if UiTextButton("Spawn", 200, bh) then
 					UiSound("common/click.ogg")
 					spawnOpen()
+				end
+				UiTranslate(0, bh+space)
+			end
+
+			-- Ours: the Sky panel (sky.lua): the time of day and the sun, the sky to match.
+			if FpSetSky ~= nil then
+				if UiTextButton("Sky", 200, bh) then
+					UiSound("common/click.ogg")
+					skyOpen()
 				end
 				UiTranslate(0, bh+space)
 			end
@@ -307,6 +326,7 @@ end
 
 function draw()
 	UiButtonHoverColor(0.8,0.8,0.8,1)
+	skySync()
 	firstPersonHud()
 
 	-- Ours ("Extra" tab): the readout is a developer overlay, so it is optional

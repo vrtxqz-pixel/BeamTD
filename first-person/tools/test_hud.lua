@@ -69,6 +69,9 @@ tf()
 local sp = assert(loadstring(io.open((path:gsub("hud%.lua$", "spawn.lua"))):read("*a"), "spawn.lua"))
 setfenv(sp, env)
 sp()
+local sk = assert(loadstring(io.open((path:gsub("hud%.lua$", "sky.lua"))):read("*a"), "sky.lua"))
+setfenv(sk, env)
+sk()
 calls.commands = {}
 calls.buttons = {}
 local press = nil  -- UiTextButton returns true for this label once
@@ -528,3 +531,90 @@ assert(not overlayText():find("Moving shadows", 1, true), "an older shim: no suc
 reg["options.extra.fpsoverlay"] = 0
 print("hud overlay checks passed")
 print("hud keyboard and clipboard checks passed")
+
+-- v75: the Sky panel (sky.lua). Every frame the HUD hands the saved setting to the shim; the
+-- pause menu's Sky opens the panel (no blur: the level shows the change); a slider moved with the
+-- sky off switches it on; presets and Level's sun set it; Back returns to the pause menu.
+local skySet
+env.SetInt = function(k, v) reg[k] = v end
+env.FpSetSky = function(on, m, hd, ht, b) skySet = {on, m, hd, ht, b} end
+env.FpSkyLevel = function(ht) assert(ht == 55, "Level's sun asks at the set height") return 690.4, 344.4, 56 end
+local optPress, prevOptButton = nil, env.optButton
+env.optButton = function(id) if id == optPress then optPress = nil return true end return false end
+local blurs = 0
+local skyTextX, prevUiText = {}, env.UiText
+env.UiText = function(t) calls.texts[t] = cur.y skyTextX[t] = cur.x end
+env.UiBlur = function() blurs = blurs + 1 end
+reg["game.paused"] = false
+env.pauseMenuAlpha = 0
+env.draw()
+assert(skySet and skySet[1] == false and skySet[2] == 600 and skySet[3] == 0 and skySet[4] == 55 and skySet[5] == 100,
+	"first run: the sky off, 10:00, heading 0, height 55, 100%")
+reg["game.paused"] = true
+env.pauseMenuAlpha = 1
+calls.buttons = {}
+env.draw()
+assert(calls.buttons["Sky"], "Sky in the pause menu")
+press = "Sky"
+env.draw()
+assert(env.gSky.open, "Sky opens the panel")
+calls.texts, calls.buttons, blurs = {}, {}, 0
+env.draw()
+assert(calls.texts["SKY"] and calls.texts["Custom sky"] and calls.texts["Time of day"] and calls.texts["Sun direction"]
+	and calls.texts["Sun height"] and calls.texts["Brightness"], "the panel's rows")
+assert(calls.texts["10:00"] and calls.texts["55°"] and calls.texts["100%"] and calls.texts["Off"], "the values")
+assert(blurs == 0 and not calls.buttons["Continue"], "no blur, no pause box behind it")
+-- drag the time slider half its track (280 units: half the day) with the sky off
+local rowX, rowY = skyTextX["Time of day"] - 18, calls.texts["Time of day"] - 25
+mouse.x, mouse.y, mouse.down, mouse.pressed = rowX + 316 + 20, rowY + 25, true, true
+env.draw()
+mouse.pressed = false
+mouse.x = mouse.x + 140
+env.draw()
+mouse.down = false
+env.draw()
+assert(reg["options.fp.sky.time"] == 1320, "half the track is half the day: " .. tostring(reg["options.fp.sky.time"]))
+assert(reg["options.fp.sky.on"] == 1 and skySet[1] == true and skySet[2] == 1320, "moving it switched the sky on, and the shim has it")
+mouse.x, mouse.y = 0, 0
+calls.texts = {}
+env.draw()
+assert(calls.texts["22:00"] and calls.texts["On"], "the panel shows 22:00, On")
+-- Sunset, then the level's own sun
+optPress = "sky.preset.3"
+env.draw()
+assert(reg["options.fp.sky.time"] == 1060 and skySet[2] == 1060, "Sunset: 17:40")
+optPress = "sky.level"
+env.draw()
+assert(reg["options.fp.sky.time"] == 690 and reg["options.fp.sky.heading"] == 344 and reg["options.fp.sky.height"] == 56
+	and skySet[1] == true and skySet[2] == 690 and skySet[3] == 344 and skySet[4] == 56, "Level's sun: 11:30, 344°, 56°")
+-- the switch: off puts the level's sky back (the shim told so), the values stay
+optPress = "options.fp.sky.on"
+env.draw()
+assert(reg["options.fp.sky.on"] == 0 and skySet[1] == false and skySet[2] == 690, "Custom sky off")
+-- Back: the pause menu again; unpausing closes the panel too
+optPress = "sky.back"
+env.draw()
+assert(not env.gSky.open, "Back closes the panel")
+calls.buttons = {}
+env.draw()
+assert(calls.buttons["Continue"] and calls.buttons["Sky"], "the pause menu is back")
+env.gSky.open = true
+reg["game.paused"] = false
+env.draw()
+assert(not env.gSky.open, "unpausing closes it")
+env.pauseMenuAlpha = 0
+-- the saved setting holds: a new level's HUD (init) hands it over at once
+skySet = nil
+env.init()
+assert(skySet and skySet[1] == false and skySet[2] == 690 and skySet[3] == 344, "init applies the saved setting")
+-- without the shim: no Sky button, nothing called
+env.FpSetSky, env.FpSkyLevel = nil, nil
+reg["game.paused"] = true
+env.pauseMenuAlpha = 1
+calls.buttons = {}
+env.draw()
+assert(not calls.buttons["Sky"], "no shim: no Sky button")
+reg["game.paused"] = false
+env.pauseMenuAlpha = 0
+env.optButton, env.UiBlur, env.UiText = prevOptButton, nil, prevUiText
+print("hud sky panel checks passed")

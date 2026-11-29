@@ -475,6 +475,7 @@ static void appCommand(char* app, const char* cmd, const char* arg) {
 extern "C" __attribute__((visibility("default"))) void _ZN3App19updateTouchControlsEb(char* app, bool playing) {
     static void (*orig)(char*, bool) = (void (*)(char*, bool))dlsym(gCoreLib, "_ZN3App19updateTouchControlsEb");
     static void (*setPointer)(void*, float, float, bool) = (void (*)(void*, float, float, bool))dlsym(gCoreLib, "_ZN5Input10setPointerEffb");
+    static void (*releasePointer)(void*) = (void (*)(void*))dlsym(gCoreLib, "_ZN5Input14releasePointerEv");
     for (int i = 0; i < gNTouch; ++i) {
         if (gTouchFrames[i] != gFrame) continue;
         const char* l = gTouchLines[i];
@@ -484,9 +485,16 @@ extern "C" __attribute__((visibility("default"))) void _ZN3App19updateTouchContr
             gFingerX = x;
             gFingerY = y;
         } else if (!strcmp(l, "up")) {
+            // as the phone's App::updateTouchControls does when the finger lifts (the original here
+            // never saw the finger, so it would not): the next finger is a new press
             gFingerDown = false;
+            if (releasePointer) releasePointer(app + 0x6c0);
         } else if (!strcmp(l, "pause")) {
             appCommand(app, "game.pause", "");
+        } else if (!strncmp(l, "cmd ", 4)) {  // "cmd <name> [arg]": App::command, as the Lua UI's Command(name, arg)
+            char name[64] = "", arg[64] = "";
+            sscanf(l + 4, "%63s %63s", name, arg);
+            appCommand(app, name, arg);
         }
         printf("touch %d: %s\n", gFrame, l);
         fflush(stdout);

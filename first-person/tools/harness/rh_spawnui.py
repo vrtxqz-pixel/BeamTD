@@ -19,8 +19,8 @@ subprocess.run(['rm', '-rf', files + '/spawnmods', files + '/softbody'])  # soft
 modzip = os.path.join(out, 'line-test.zip')
 subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'make_line_mod.py'), modzip], check=True)
 
-# 480x270 window = UI 1920x1080 at 0.25 px a unit. Pause menu: Spawn is the third button, centre
-# (960, 563.5). Panel: columns from x 240 / 728 / 1216, 464 wide; row i centred at 277 + 46 (i-1);
+# 480x270 window = UI 1920x1080 at 0.25 px a unit. Pause menu: Spawn is the third button (Sky below it), centre
+# (960, 540). Panel: columns from x 240 / 728 / 1216, 464 wide; row i centred at 277 + 46 (i-1);
 # Spawn button centre (1360, 982). Category rows: Car, Heavy machinery, Test, Truck (the test
 # level's cars and the mod's item); with Test picked the Item column holds only Lines.
 def px(u):
@@ -31,7 +31,7 @@ def tap(frame, ux, uy):
     return ['%d down %.2f %.2f' % (frame, px(ux), px(uy)), '%d up' % (frame + 3)]
 
 
-touch = ['40 pause'] + tap(60, 960, 563.5) + tap(80, 850, 277 + 2 * 46) + tap(95, 1340, 277) + tap(110, 1360, 982)
+touch = ['40 pause'] + tap(60, 960, 540) + tap(80, 850, 277 + 2 * 46) + tap(95, 1340, 277) + tap(110, 1360, 982)
 mods = ['30 install ' + modzip, '70 spawnui', '92 spawnui', '107 spawnui', '125 spawnui', '130 state', '140 spawnui']
 open(os.path.join(out, 'touch.txt'), 'w').write('\n'.join(touch) + '\n')
 open(os.path.join(out, 'mod.txt'), 'w').write('\n'.join(mods) + '\n')

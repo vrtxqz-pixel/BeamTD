@@ -1221,6 +1221,10 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
 inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
 inline void drawForward(const void* vp, const void* light);
 }  // namespace sbg
+// native/daylight_glue.h: the time of day, every frame at the swap
+namespace sky {
+inline void frame();
+}  // namespace sky
 
 // ---- FIRE button and touch routing ----------------------------------------
 int gWinW, gWinH;
@@ -2455,6 +2459,7 @@ unsigned gSwaps;  // frames shown (the soft-body cars' last-frame node positions
 unsigned h_swap(void* display, void* surface) {
     ++gSwaps;
     netTick();
+    sky::frame();  // the time of day for the next frame (Pause > Sky)
     gPerf.endFrame(nowSec());
     return o_swap(display, surface);
 }
@@ -3342,8 +3347,10 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
     return o_readAsset(name, out);
 }
 #include "softbody_glue.h"
-// The harness: "sb ..." for the soft-body cars, anything else for the mods.
+#include "daylight_glue.h"
+// The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, anything else for the mods.
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
+    if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
     return !strncmp(cmd, "sb ", 3) ? sbg::debugCommand(cmd + 3) : modrt::debugCommand(cmd);
 }
 // The engine's line pass (shot tracers), every frame inside the 3D render with the scene's depth
@@ -3937,6 +3944,9 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetDof", lua_FpSetDof);
     reg(L, "FpSetUpscale", lua_FpSetUpscale);
     reg(L, "FpSetMovingShadows", lua_FpSetMovingShadows);
+    reg(L, "FpSetSky", lua_FpSetSky);
+    reg(L, "FpSky", lua_FpSky);
+    reg(L, "FpSkyLevel", lua_FpSkyLevel);
     reg(L, "FpGetPerf", lua_FpGetPerf);
     reg(L, "FpGetHealth", lua_FpGetHealth);
     reg(L, "FpSetUiCapture", lua_FpSetUiCapture);
@@ -4184,6 +4194,8 @@ __attribute__((constructor)) void init() {
         {"_ZN5Audio9playSoundERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEf", (void*)h_playSound, (void**)&o_playSound},
         {"_ZN3App14stepFireSystemEv", (void*)h_stepFire, (void**)&o_stepFire},
         {"_ZN3App7explodeERK4Vec3f", (void*)h_explode, (void**)&o_explode},
+        {"_ZN11SkyRenderer4loadERK9SceneData", (void*)h_skyLoad, (void**)&o_skyLoad},
+        {"_Z15readSceneHeaderR11SceneReaderR10SceneStatsP9SceneData", (void*)h_sceneHeader, (void**)&o_sceneHeader},
         {"_ZN15ParticleSystems9integrateEf", (void*)h_integrate, (void**)&o_integrate},
         {"_Z16drawTouchOverlayR2UiRK13TouchControlsRK10TouchFrameb", (void*)h_drawTouchOverlay, (void**)&o_drawTouchOverlay},
         {"_Z15drawTouchButtonR2UiRK15TouchButtonGeomPKcbf", (void*)h_drawTouchButton, (void**)&o_drawTouchButton},

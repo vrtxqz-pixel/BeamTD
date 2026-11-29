@@ -95,6 +95,12 @@ for everyone.
   car and drive with the vehicle controls; they collide with each other (BeamNG's
   collision triangles) and with the player, hard hits carve the level and blasts
   throw them. Single player.
+- Time of day (v75, `docs/SKY.md`): **Pause > Sky** sets the hour, the sun's
+  compass direction and noon height, and the scene's brightness. The sky is drawn
+  to match (an atmosphere with sun, moon and stars, rendered into the cubemap the
+  engine draws, fogs and reflects) and the sun's light, the sky light, the fog,
+  the exposure and the shadows follow it; the moon lights the night. Off puts the
+  level's own sky and light back; the setting holds in every level until then.
 - Mods (`.tdmod`, `docs/TDMOD-FORMAT.md`; replaces the old `.bin` map
   importer): **Play > Mods > Install .tdmod** picks a file with the Android
   picker; `native/mods.h` checks the whole archive (names, sizes, CRCs, the
@@ -192,4 +198,5 @@ are down, use your own relay. Destruction from before a player joined is not sen
 physics differs per phone. Placed bombs and other players are hidden by a
 line-of-sight ray, not a depth test. Blowtorch, extinguisher, spray can, plank
 and ammo are not implemented. Soft-body cars have only run in the desktop
-engine harness, not on a phone; their CPU cost there is untested.
+engine harness, not on a phone; their CPU cost there is untested. Time of day
+has also run only in the desktop harness so far.
