@@ -33,6 +33,7 @@ struct Slot {
     int crashSize;
     float lastDef;
     int lastBroken;
+    float launchI;  // BeamNG's clutch launch integral (sb::launchStep)
 };
 Slot gCars[kMaxCars];
 const void* gScene;
@@ -185,6 +186,7 @@ inline int pcmOf(const sb::Def& d, int sample) {
 inline void registerSounds(int slot, const sb::Def& d) {
     sba::Engine& e = sba::gEng[slot];
     e.on = 0;
+    e.rpm = d.idleRpm, e.load = 0;  // the smoothing starts from idle, not the last car's state
     __atomic_store_n(&e.nBands, 0, __ATOMIC_RELEASE);
     if (!d.nSnd) return;
     for (int k = 0; k < d.nSet; ++k)  // the one-shots first: a crash can come before the engine runs
@@ -273,10 +275,13 @@ inline void sounds(int i, Slot& s, float fdt, double now) {
     float on = s.engineOn && now - s.startAt > 0.6 ? 1.0f : 0.0f;
     e.on += (on - e.on) * fminf(1.0f, fdt * 5.0f);
     float idle = d.idleRpm > 0 ? d.idleRpm : 800;
-    e.rpm = fminf(fmaxf(c.rpm, idle * 0.8f), d.revLimit * 1.05f);
+    // heard as BeamNG's engine sound is: its rpm and load smoothed (combustionEngine.lua), the rpm the
+    // road speed's rather than a spinning wheel's, pulling away as its clutch holds it (sb::heardRpm)
+    s.launchI = sb::launchStep(c, s.launchI, fdt);
+    e.rpm = fminf(fmaxf(sba::smooth(e.rpm, sb::heardRpm(d, c, s.launchI), 15, 25, fdt), idle * 0.8f), d.revLimit * 1.05f);
     // load: the throttle; at idle the engine holds itself up (BeamNG's idle is its on-load bands)
     float load = c.throttle > 0.02f ? c.throttle : c.rpm < idle * 1.3f ? 0.35f : 0.0f;
-    e.load += (load - e.load) * fminf(1.0f, fdt * 10.0f);
+    e.load = sba::smooth(e.load, load, 20, 20, fdt);
     placeAt(c.origin + c.fwd * 1.2f, 1.0f, 5.0f, &e.gl, &e.gr);
     // crashes
     float bend = fdt > 0 ? (c.deformation - s.lastDef) / fdt : 0.0f;

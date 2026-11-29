@@ -767,6 +767,38 @@ inline float engineTorque(const Def& d, float rpm) {
     return d.torque[d.nTorque - 1][1];
 }
 
+// The clutch's launch rpm at this throttle: the engine is held there while the wheels turn slower.
+inline float launchRpm(const Def& d, float throttle) { return d.idleRpm + fabsf(throttle) * (0.35f * (d.maxRpm - d.idleRpm)); }
+
+// The rpm the car's road speed turns the engine at in its gear, the tyres not slipping.
+inline float roadRpm(const Def& d, const Car& c) {
+    float rsum = 0, ratio = 0;
+    int nd = 0;
+    for (int i = 0; i < d.nWheels; ++i)
+        if (d.wheels[i].powered) { rsum += d.wheels[i].radius; ratio += d.wheels[i].ratio; ++nd; }
+    return nd ? fabsf(c.speed) / (rsum / nd) * (ratio / nd) * fabsf(d.gears[c.gear]) * 9.5492966f : c.rpm;
+}
+
+// The rpm the engine is heard at (native/softbody_glue.h sounds()): the physics' rpm, but at most the
+// road speed's with 20 % wheel spin. From a standstill at full throttle one driven wheel spins (an open
+// differential) at the rev limiter until the car reaches its shift speed (the Covet: 3.5 s, 0-50 km/h);
+// heard as is, the engine sat at the limiter, never rising (v76). Pulling away in first or reverse it
+// is heard as BeamNG's automatic clutch holds it (shiftLogic-manualGearbox.lua: the clutch bites as
+// the revs pass a start rpm, an integral term `launchI` rising 0 -> 1 over 2 s lifting where the engine
+// settles by 1.55-1.6 times for these cars' clutchLaunchStart/TargetRPM): from launchRpm / 1.55 up to
+// launchRpm, the physics' clutch rpm, until the road speed takes over; in higher gears the clutch is in.
+inline float heardRpm(const Def& d, const Car& c, float launchI) {
+    bool launching = (c.gear == 0 || c.gear == 2) && fabsf(c.throttle) > 0.01f;
+    float floor = launching ? launchRpm(d, c.throttle) * (1 + 0.55f * launchI) / 1.55f : d.idleRpm;
+    return fminf(c.rpm, fmaxf(floor, roadRpm(d, c) * 1.2f));
+}
+// BeamNG's launch integral: up by half a second's worth a second on the throttle in first or reverse,
+// back to 0 on the throttle in any other gear (and left alone off the throttle).
+inline float launchStep(const Car& c, float launchI, float dt) {
+    if (fabsf(c.throttle) <= 0.01f) return launchI;
+    return c.gear == 0 || c.gear == 2 ? fminf(launchI + 0.5f * dt, 1.0f) : 0.0f;
+}
+
 // The car's frame from its ref nodes (or its node cloud), and its speed along it.
 inline void updateFrame(Car& c) {
     const Def& d = *c.d;
@@ -956,7 +988,7 @@ inline void substep(Car& c, const World& w, float dt) {
         omegaDriven /= nDriven;
         float engineOmega = omegaDriven * gr;  // gearbox input speed from the wheels
         float rpmWheels = fabsf(engineOmega) * 9.5492966f;
-        float launch = d.idleRpm + c.throttle * (0.35f * (d.maxRpm - d.idleRpm));
+        float launch = launchRpm(d, c.throttle);
         c.rpm = fmaxf(rpmWheels, gr != 0 ? launch : d.idleRpm + c.throttle * (d.maxRpm - d.idleRpm));
         c.rpm = fminf(c.rpm, d.maxRpm * 1.05f);
         if (gr != 0 && c.shiftT <= 0) {
@@ -1195,11 +1227,7 @@ inline bool stepBegin(Car& c, float dt, bool* input) {
     if (c.throttle < -0.01f && c.gear != 0 && c.speed < 1.0f) { c.gear = 0; c.shiftT = 0.3f; }
     if (c.throttle > 0.01f && c.gear < 2 && c.speed > -1.0f) { c.gear = 2; c.shiftT = 0.25f; }
     if (c.gear >= 2 && c.shiftT <= 0) {
-        float rsum = 0, ratio = 0;
-        int nd = 0;
-        for (int i = 0; i < d.nWheels; ++i)
-            if (d.wheels[i].powered) { rsum += d.wheels[i].radius; ratio += d.wheels[i].ratio; ++nd; }
-        float rpmRoad = nd ? fabsf(c.speed) / (rsum / nd) * (ratio / nd) * fabsf(d.gears[c.gear]) * 9.5492966f : c.rpm;
+        float rpmRoad = roadRpm(d, c);
         if (rpmRoad > d.maxRpm * 0.88f && c.gear < top) { ++c.gear; c.shiftT = 0.3f; }
         else if (rpmRoad < d.maxRpm * 0.38f && c.gear > 2) { --c.gear; c.shiftT = 0.3f; }
     }

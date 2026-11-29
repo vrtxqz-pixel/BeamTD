@@ -1,4 +1,19 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76 and v77 below)
+
+## v77: the engine heard rising (draft release FIRSTPERSON_BETA77, draft PR stacked on v76's)
+- The user, after v76: "The glass did work well, dont change anything about the glass. The fps is
+  great, but the engine sound is weird when hit throttle", then "i dont see any rising pitch here".
+- Cause: at full throttle from a standstill the Covet and the Pessima spin a front wheel (open
+  differential, no engine inertia on the wheels) at the rev limiter until their shift speed (the
+  Covet 0.7-3.5 s, 0-50 km/h); v76's sound played that rpm, so the pitch sat at the limiter. The mixer
+  and the converted bands were right (a rendered 800-6500 rpm sweep follows the rpm).
+- Fix (sound only; physics, glass and cars unchanged): `sb::heardRpm` (road speed's rpm with at most
+  20 % wheel spin; pulling away, BeamNG's clutch launch shape from `shiftLogic-manualGearbox.lua`)
+  eased by BeamNG's sound smoothing (`sba::smooth`, `combustionEngine.lua` rates). Details in
+  `docs/SOFTBODY.md`, "The rpm heard". Tests: `test_softbody` (3 checks per car: v76's rule fails
+  "not at the limiter after 1 s" and "rising through first gear", a flat launch plateau fails
+  "climbing while it pulls away"), `test_sb_audio` (smoothing), `rh_softbody.py` (heard rpm while
+  pulling away).
 
 ## v76: glass and BeamNG sounds (draft release FIRSTPERSON_BETA76, draft PR stacked on v75's)
 - The user, after v75: "make the windows on the cars actually glass and can breaks or cracks with
