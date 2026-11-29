@@ -56,6 +56,7 @@ script = lines([
     (76, 'tp 19 1.6 -26'),
     (77, 'sb enter'),
     (78, 'sb drive 1 0 0'),
+    (92, 'sb audio 20'), (124, 'sb audio 20'),       # the engine as heard while it pulls away (v77)
     (126, 'sb stat 0'),
     (127, 'sb drive 0 0 1'),
     (157, 'sb stat 0'),
@@ -147,6 +148,14 @@ d1 = stat(log, 126, 0)
 check(d1 is not None and d1['speed'] > 15 and abs(d1['heading']) < 5 and d1['z'] > s0['z'] + 2,
       'full throttle 1.6 s: %s' % (d1 and '%.1f km/h, heading %.1f, %.1f m on' % (d1['speed'], d1['heading'], d1['z'] - s0['z'])))
 check(d1 is not None and d1['bent'] == 0, 'driving bends nothing: %s' % (d1 and d1['bent']))
+# v77: the engine heard rising as it pulls away, not held at the rev limiter by a spinning front wheel
+h0, h1 = (re.search(r'engine0 on [\d.]+ rpm (\d+)', mod(log, f, 'sb audio')) for f in (92, 124))
+m = re.search(r'rpm (\d+)', mod(log, 126, 'sb stat 0'))
+if h0 and h1 and m:
+    check(int(h0.group(1)) < int(h1.group(1)) < 4500, 'pulling away at full throttle the engine is heard rising: %s -> %s rpm (the physics: %s rpm)' % (
+        h0.group(1), h1.group(1), m.group(1)))
+else:
+    check(False, 'the heard rpm is reported: %s / %s' % (mod(log, 92, 'sb audio')[:80], mod(log, 124, 'sb audio')[:80]))
 b1 = stat(log, 157, 0)
 check(b1 is not None and abs(b1['speed']) < 1.0, 'brakes to a stop in 1 s: %s' % (b1 and '%.1f km/h' % b1['speed']))
 t1 = stat(log, 203, 0)

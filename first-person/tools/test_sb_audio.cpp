@@ -179,6 +179,19 @@ int main() {
     check(sba::ready(sba::gPcm[bad]) == -1, "an undecodable sample is marked failed, never played");
     check(!sba::play(bad, 0, 0), "a silent one-shot is not queued");
 
+    // BeamNG's sound smoothing (filters.lua temporalSmoothingNonLinear, rpm at 15/25): rising at 25/s,
+    // falling at 15/s, no overshoot even at a long frame
+    float up = sba::smooth(800, 2800, 15, 25, 1.0f / 60), down = sba::smooth(2800, 800, 15, 25, 1.0f / 60);
+    snprintf(line, sizeof line, "rpm eased as BeamNG's sound: one frame 800 -> %.0f (2800), 2800 -> %.0f (800)", up, down);
+    check(fabsf(up - (800 + 2000 * (25.0f / 60) / (1 + 25.0f / 60))) < 0.5f && fabsf(down - (2800 - 2000 * (15.0f / 60) / (1 + 15.0f / 60))) < 0.5f,
+          line);
+    float rr = 800;
+    int frames90 = 0;
+    for (; frames90 < 60 && rr < 2600; ++frames90) rr = sba::smooth(rr, 2800, 15, 25, 1.0f / 60);
+    float big = sba::smooth(800, 2800, 15, 25, 1.0f);
+    snprintf(line, sizeof line, "90 %% of a rise in %d frames (60 fps); a 1 s frame lands short of the target, not past it (%.0f)", frames90, big);
+    check(frames90 >= 4 && frames90 <= 8 && big < 2800 && big > 2600, line);
+
     printf(failed ? "sb_audio: %d checks FAILED\n" : "sb_audio: all checks passed\n", failed);
     return failed ? 1 : 0;
 }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../native/softbody.h"
+#include "../native/sb_audio.h"
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -382,20 +383,53 @@ static void testReal(const char* path, const char* ppm) {
     c.handbrake = false;
     c.throttle = 1;
     t0 = now();
+    // the engine as heard (sounds() in softbody_glue.h): sb::heardRpm eased as BeamNG's sound is
+    float heard = c.rpm, heard03 = 0, heard1 = 0, heard12 = 0, heardShift = 0, launchI = 0;
+    int physLimit = 0, heardLimit = 0, gear0 = -1;
+    std::vector<double> hv, rv;
+    FILE* strace = getenv("SB_SOUND_TRACE") ? fopen(getenv("SB_SOUND_TRACE"), "w") : nullptr;  // t, physics rpm, heard rpm
     for (int fr = 0; fr < 180; ++fr) {
         sb::step(c, tw.w, 1.0f / 30);
         sb::visuals(c);
+        float before = heard;
+        launchI = sb::launchStep(c, launchI, 1.0f / 30);
+        heard = sba::smooth(heard, sb::heardRpm(d, c, launchI), 15, 25, 1.0f / 30);
+        if (fr == 8) heard03 = heard;
+        if (fr == 35) heard12 = heard;
+        if (fr == 29) heard1 = heard, gear0 = c.gear;
+        if (fr > 29 && !heardShift && (c.gear != gear0 || fr == 179)) heardShift = c.gear != gear0 ? before : heard;  // the first upshift, or the end
+        if (fr >= 15) {
+            physLimit += c.rpm > 0.97f * d.revLimit;
+            heardLimit += heard > 0.97f * d.revLimit;
+            hv.push_back(heard), rv.push_back(sb::roadRpm(d, c));
+        }
+        if (strace) fprintf(strace, "%.4f %.1f %.1f\n", (fr + 1) / 30.0f, c.rpm, heard);
         if (getenv("SB_TRACE") && fr % 10 == 0) {
-            printf("  t %.2f speed %.2f gear %d rpm %.0f |", fr / 30.0f, c.speed, c.gear, c.rpm);
+            printf("  t %.2f speed %.2f gear %d rpm %.0f heard %.0f |", fr / 30.0f, c.speed, c.gear, c.rpm, heard);
             for (int k = 0; k < d.nWheels; ++k) printf(" wR %.1f slip %.2f load %.0f |", c.wSign[k] * c.wOmega[k] * d.wheels[k].radius, c.wSlip[k], c.wLoad[k]);
             printf("\n");
         }
     }
+    if (strace) fclose(strace);
     t1 = now();
     printf("throttle 6 s: speed %.1f km/h, gear %d, rpm %.0f, %.2f ms per simulated second, travelled %.1f m sideways %.2f m\n",
            c.speed * 3.6f, c.gear - 1, c.rpm, (t1 - t0) * 1000 / 6, -(c.origin.z - o0.z), c.origin.x - o0.x);
     CHECK(c.speed > 12, "accelerates: %.1f m/s", c.speed);
     CHECK(fabsf(c.origin.x - o0.x) < 1.5f, "goes straight: %.2f m sideways", c.origin.x - o0.x);
+    {   // heard: rising with the road speed, not held at the rev limiter by a spinning wheel
+        double mh = 0, mr = 0, shh = 0, srr = 0, shr = 0;
+        for (size_t k = 0; k < hv.size(); ++k) mh += hv[k], mr += rv[k];
+        mh /= hv.size(), mr /= hv.size();
+        for (size_t k = 0; k < hv.size(); ++k) shh += (hv[k] - mh) * (hv[k] - mh), srr += (rv[k] - mr) * (rv[k] - mr), shr += (hv[k] - mh) * (rv[k] - mr);
+        double corr = shr / sqrt(shh * srr + 1e-9);
+        printf("engine heard: physics rpm at the rev limiter %.1f s of 5.5 (a spinning wheel), heard %.1f s; heard at 0.3 s %.0f, 1 s %.0f, "
+               "1.2 s %.0f, before the first shift %.0f rpm; heard against the road speed's rpm: correlation %.2f\n", physLimit / 30.0f,
+               heardLimit / 30.0f, heard03, heard1, heard12, heardShift, corr);
+        CHECK(heard1 < 0.7f * d.revLimit, "full throttle from a standstill: the engine is not heard at the rev limiter after 1 s (%.0f rpm, limit %.0f)",
+              heard1, d.revLimit);
+        CHECK(heard12 > 1.15f * heard03, "pulling away, the engine is heard climbing as BeamNG's clutch lets it: %.0f -> %.0f rpm", heard03, heard12);
+        CHECK(heardShift > 1.4f * heard1, "the engine is heard rising through the first gear: %.0f -> %.0f rpm", heard1, heardShift);
+    }
     // steer left 2 s at speed
     sb::V3 f0 = c.fwd;
     c.throttle = 0.3f;

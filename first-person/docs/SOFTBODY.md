@@ -118,10 +118,21 @@ Converted cars and BeamNG's data are never kept in git.
   is passed unchanged up to half scale and saturates smoothly above (several crash voices at once
   reached full scale alone), and the sum with the game's own sounds is held at full scale.
 - **When they play** (`sounds()` in `native/softbody_glue.h`). The engine runs while the car is
-  driven: the starter first, the engine catching 0.6 s later; rpm from the drivetrain, load from the
-  throttle (at idle the on-load bands). A crash's size is how fast the car bends (metres of plastic
+  driven: the starter first, the engine catching 0.6 s later; load from the throttle (at idle the
+  on-load bands). A crash's size is how fast the car bends (metres of plastic
   change a second over all its beams: 0.15, 0.6, 2, 6 and 16 for the five sizes), the thump with the
   two largest, shrapnel when six or more beams break in a frame.
+- **The rpm heard** (v77, `sb::heardRpm`). From a standstill at full throttle the two-wheel-drive cars
+  spin a front wheel (an open differential) at the rev limiter until they reach their shift speed
+  (the Covet 0.7-3.5 s, 0-50 km/h; the Pessima likewise; the D-Series does not), and v76 played the
+  physics' rpm: the engine screamed at one pitch, never rising. The engine is now heard at the
+  physics' rpm but at most the road speed's rpm in the gear with 20 % wheel spin; pulling away in
+  first or reverse it is heard as BeamNG's automatic clutch holds it (`shiftLogic-manualGearbox.lua`:
+  the clutch bites as the revs pass the car's `clutchLaunchStartRPM`, an integral term rising over
+  2 s lets them climb, 1.55-1.6 times for these three cars): from the physics' launch rpm / 1.55 up
+  to it, until the road speed takes over. Rpm and load are eased as BeamNG eases its engine sound
+  (`combustionEngine.lua`: rpm 25/s rising, 15/s falling; load 20/s; `filters.lua`'s implicit
+  smoother, `sba::smooth`). The physics itself is unchanged.
 
 ## Converting a car
 
@@ -157,7 +168,9 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
 ## Testing
 
 - `make test SB_CAR=hatch.sbc`: `tools/test_softbody.cpp` (a synthetic car, then the real car
-  settling, parking, accelerating, steering and hitting a wall, with its mesh checked whole and
+  settling, parking, accelerating (with the engine as heard: not at the rev limiter after 1 s, climbing
+  while it pulls away and through first gear; `SB_SOUND_TRACE=file` writes the physics' and the heard
+  rpm per frame), steering and hitting a wall, with its mesh checked whole and
   crumpled; then the collisions: the carving rule, a wreck held on full throttle and full lock
   against a wall it broke (the floor holds, it backs away after), a car started 15 cm inside the
   ground, a 10 cm kerb at half throttle (`SB_KERB`, `SB_KERB_T`), a 30 km/h rear-end and the player's
@@ -176,7 +189,8 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   fourth run checks the glass and sounds: every window whole after spawning and silent while parked,
   the starter then the idling engine, the windshield cracked and the door windows shattered with their
   glass sounds (`glass/*.ppm`, `starter.wav`, `engine.wav`, `windshield.wav`, `doorglass.wav`).
-  `tools/test_sb_audio.cpp` checks the mixer on its own under ASan and UBSan.
+  The first run also reads the heard rpm twice while the car pulls away at full throttle (v77).
+  `tools/test_sb_audio.cpp` checks the mixer on its own under ASan and UBSan, and the smoothing.
 - `tools/beam_audio.py` was checked against BeamNG 0.21's banks with two independent readers: all
   6,148 FSB5 sample headers agree with python-fsb5, and every sample the three cars use decodes like
   vgmstream's (284 Vorbis within 2 of 32768; 90 FADPCM samples checked as well, identical).
@@ -213,7 +227,12 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   and a material switches only where the names match. Its windows do.
 - Sounds: the engine is heard from outside the car (no cabin filter, reverb, occlusion or Doppler);
   of BeamNG's engine event parameters only rpm and load are played (no turbo, transmission, wind or
-  tyre sounds); the intake's muffled and open variants are not crossfaded, the car picks one.
+  tyre sounds); the intake's muffled and open variants are not crossfaded, the car picks one. Load is
+  the throttle, not the engine's torque share, and BeamNG's minLoadMix/maxLoadMix and on/off-load
+  gains are not applied.
+- At full throttle from a standstill the Covet and the Pessima spin a front wheel until about 50 km/h
+  (the physics: no engine inertia on the wheels, an open differential); the engine is heard at the
+  road speed instead (above).
 - Holding GAS with full steering into a wall after a crash can make a few crushed nodes jitter
   (bounded, the car stays together).
 - Converted and tested (desktop and engine harness, default configuration each): the Ibishu Covet

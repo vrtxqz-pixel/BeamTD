@@ -5,7 +5,7 @@
 #include "sky.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v76"
+FP_BUILD = "v77"
 
 function init()
 	villageColorSync()

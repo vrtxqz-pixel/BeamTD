@@ -141,6 +141,14 @@ inline float ramp(float a, float b, float x) {
     t = t < 0 ? 0 : t > 1 ? 1 : t;
     return t * t * (3 - 2 * t);
 }
+// BeamNG's temporalSmoothingNonLinear (lua/common/filters.lua): eased toward the target at `away` per
+// second when moving away from zero and `toward` per second when moving towards it, implicitly (no
+// overshoot at any dt). Its engine sound takes rpm at (15, 25) and load at (20, 20).
+inline float smooth(float cur, float target, float toward, float away, float dt) {
+    float dif = target - cur;
+    float r = (dif * cur >= 0 ? away : toward) * dt;
+    return cur + dif * r / (1 + r);
+}
 // A band's gain at rpm and load (0 off .. 1 on): its fades over rpm, its load side (equal power).
 inline float bandGain(const Band& b, float rpm, float load) {
     float g = b.gain;
