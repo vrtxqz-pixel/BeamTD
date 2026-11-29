@@ -12,6 +12,10 @@
 
 #include "../native/softbody.h"
 #include "../native/sb_audio.h"
+#include "../native/bmap_sb.h"
+#include "bmap_writer.h"
+
+static void testMap(const sb::Def& d, float settleTol);
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -520,7 +524,194 @@ static void testReal(const char* path, const char* ppm) {
     if (ppm) writePPM(ppm, k);
     sb::carFree(k);
     testCollisions(d);
+    testMap(d, 0.03f);
     sb::defFree(d);
+}
+
+// ---- a BeamNG mesh map (native/bmap.h, v78) -------------------------------------------------------
+// The car on a .bmap as the game runs it (native/bmap_glue.h): the map's triangles round the car
+// gathered once a frame (bmsb::gather), no voxels. A synthetic map: terrain 256 m square, flat round
+// z = 0 and rising 10 % towards -z from z = -40 (lane x = 0); a wall of two mesh triangles across
+// lane x = 50 at z = -20; a mesh floor 0.5 m above the terrain over lane x = -50 (two 70 m
+// triangles: the large list). BMAP_FILE (a converted level): the car from its default spawn.
+struct MapRun {
+    bmap::Map m;
+    std::vector<uint8_t> bytes;
+    uint8_t* aligned = nullptr;
+    sb::MapStore st;
+    sb::World w;
+    std::vector<bmap::Tri> scratch = std::vector<bmap::Tri>(16384);
+    double gatherS = 0, stepS = 0;
+    int frames = 0, fullFrames = 0;
+    bool load(const std::vector<uint8_t>& b) {
+        bytes = b;
+        aligned = (uint8_t*)aligned_alloc(16, (bytes.size() + 15) & ~(size_t)15);
+        memcpy(aligned, bytes.data(), bytes.size());
+        char err[160] = "";
+        bool ok = bmap::read(aligned, bytes.size(), m, err, sizeof err);
+        if (!ok) printf("map: %s\n", err);
+        return ok;
+    }
+    ~MapRun() { bmap::release(m); sb::release(st); free(aligned); }
+    void frame(sb::Car& c, float dt) {
+        double t0 = now();
+        bool full = false;
+        bmsb::gather(m, c, dt, st, w, scratch.data(), (int)scratch.size(), &full);
+        double t1 = now();
+        sb::step(c, w, dt);
+        sb::visuals(c);
+        gatherS += t1 - t0;
+        stepS += now() - t1;
+        ++frames;
+        fullFrames += full;
+    }
+    void run(sb::Car& c, float secs, float dt = 1.0f / 30) { for (float t = 0; t < secs; t += dt) frame(c, dt); }
+    // the lowest any node is under the map's surface below it (rays down from 1 m above each node)
+    float sunk(const sb::Car& c) const {
+        float worst = 0;
+        const float down[3] = {0, -1, 0};
+        for (int i = 0; i < c.n; ++i) {
+            if (!(c.d->nodes[i].flags & 1)) continue;
+            const float o[3] = {c.x[i], c.y[i] + 1.0f, c.z[i]};
+            float t = bmap::ray(m, o, down, 1.5f);
+            if (t < 1.5f) worst = fmaxf(worst, 1.0f - t);
+        }
+        return worst;
+    }
+};
+
+static std::vector<uint8_t> testMapBytes() {
+    BmapSpec sp;
+    sp.n = 257;
+    sp.sq = 1;
+    sp.org[0] = -128;
+    sp.org[1] = -128;
+    sp.h.resize((size_t)sp.n * sp.n);
+    for (uint32_t j = 0; j < sp.n; ++j)
+        for (uint32_t i = 0; i < sp.n; ++i) {
+            float z = sp.org[1] + j * sp.sq;
+            sp.h[(size_t)j * sp.n + i] = z < -40 ? 0.1f * (-40 - z) : 0.0f;
+        }
+    const float wall[18] = {44, -1, -20, 56, -1, -20, 44, 3, -20, 56, -1, -20, 56, 3, -20, 44, 3, -20};
+    const float floor_[18] = {-60, 0.5f, -60, -60, 0.5f, 10, -40, 0.5f, -60, -40, 0.5f, -60, -60, 0.5f, 10, -40, 0.5f, 10};
+    sp.tris.assign(wall, wall + 18);
+    sp.tris.insert(sp.tris.end(), floor_, floor_ + 18);
+    return writeBmap(sp);
+}
+
+static void testMap(const sb::Def& d, float settleTol) {
+    MapRun r;
+    if (!r.load(testMapBytes())) { CHECK(false, "the synthetic map reads back"); return; }
+    // settled on the terrain as on the voxel ground
+    TestWorld flat;
+    flat.build(0);
+    sb::Car v, c;
+    sb::carInit(v, d, sb::v3(0, 0.05f, 0), 0);
+    run(v, flat.w, 3);
+    CHECK(sb::carInit(c, d, sb::v3(0, 0.05f, 0), 0), "%s: init on the map", d.name);
+    r.run(c, 3);
+    printf("%s on a mesh map: settled at origin y %.3f (voxel ground %.3f), lowest node %.3f, sunk %.3f, max node speed %.3f\n",
+           d.name, c.origin.y, v.origin.y, minY(c), r.sunk(c), maxSpeed(c));
+    CHECK(!c.dead, "%s: settles on the map", d.name);
+    CHECK(fabsf(c.origin.y - v.origin.y) < settleTol, "%s: rests as high as on the voxel ground (%.3f vs %.3f)", d.name, c.origin.y, v.origin.y);
+    CHECK(r.sunk(c) < 0.02f, "%s: nothing under the terrain (%.3f)", d.name, r.sunk(c));
+    CHECK(maxSpeed(c) < 0.15f, "%s: at rest on the map (%.3f)", d.name, maxSpeed(c));
+    int contact = 0;
+    for (int i = 0; i < d.nWheels; ++i) contact += c.wContact[i];
+    CHECK(contact == d.nWheels, "%s: every tyre on the ground (%d of %d)", d.name, contact, d.nWheels);
+    // driving on it
+    c.handbrake = false;
+    c.throttle = 1;
+    float sunkMax = 0;
+    for (int f = 0; f < 120; ++f) { r.frame(c, 1.0f / 30); sunkMax = fmaxf(sunkMax, r.sunk(c)); }
+    printf("%s: 4 s of throttle on the map: %.1f km/h, deepest under the terrain %.3f m\n", d.name, c.speed * 3.6f, sunkMax);
+    CHECK(c.speed > 5, "%s: drives on the map (%.2f m/s)", d.name, c.speed);
+    CHECK(sunkMax < 0.03f, "%s: never sinks into the terrain driving (%.3f)", d.name, sunkMax);
+    // up the 10 % slope: smooth (a voxel slope is a stair of 10 cm steps every metre)
+    sb::Car s;
+    float y0 = 0;
+    bmap::height(r.m, 0, -42, &y0);
+    sb::carInit(s, d, sb::v3(0, y0 + 0.05f, -42), 0);
+    r.run(s, 2);
+    s.handbrake = false;
+    s.throttle = 1;
+    float startY = s.origin.y, vyPrev = 0, yPrev = s.origin.y, jolt = 0;
+    sunkMax = 0;
+    for (int f = 0; f < 150; ++f) {
+        r.frame(s, 1.0f / 30);
+        float vy = (s.origin.y - yPrev) * 30.0f;
+        if (f > 30) jolt = fmaxf(jolt, fabsf(vy - vyPrev) * 30.0f);
+        vyPrev = vy;
+        yPrev = s.origin.y;
+        sunkMax = fmaxf(sunkMax, r.sunk(s));
+    }
+    printf("%s: up the 10%% slope: climbed %.2f m to z %.1f at %.1f km/h, largest vertical acceleration %.2f m/s2, deepest %.3f m\n",
+           d.name, s.origin.y - startY, s.origin.z, s.speed * 3.6f, jolt, sunkMax);
+    CHECK(s.origin.y - startY > 1.0f && !s.dead, "%s: climbs the slope (%.2f m)", d.name, s.origin.y - startY);
+    CHECK(sunkMax < 0.03f, "%s: never into the slope (%.3f)", d.name, sunkMax);
+    CHECK(jolt < 6.0f, "%s: no jolts on the smooth slope (%.2f m/s2)", d.name, jolt);
+    // into the mesh wall at 50 km/h
+    sb::Car k;
+    sb::carInit(k, d, sb::v3(50, 0.05f, -12), 0);
+    r.run(k, 1);
+    for (int i = 0; i < k.n; ++i) k.vz[i] = -14;
+    r.run(k, 2);
+    printf("%s: into the map's wall at 50 km/h: front z %.3f (wall -20), %d beams deformed, %.0f%% of the impacts recorded\n",
+           d.name, minZ(k), k.beamsDeformed, 100.0);
+    CHECK(!k.dead, "%s: survives the wall numerically", d.name);
+    CHECK(minZ(k) > -20.05f, "%s: nothing through the map's wall (%.3f)", d.name, minZ(k));
+    sb::Impact im[sb::kMaxImpacts];
+    int ni = sb::takeImpacts(k, im, sb::kMaxImpacts), mapHits = 0;
+    for (int i = 0; i < ni; ++i) mapHits += im[i].who == sb::kWhoMap;
+    CHECK(ni == 0 || mapHits == ni, "%s: hits on the map are the map's (%d of %d): nothing is carved", d.name, mapHits, ni);
+    // on the mesh floor 0.5 m above the terrain
+    sb::Car fl;
+    sb::carInit(fl, d, sb::v3(-50, 0.55f, 0), 0);
+    r.run(fl, 3);
+    printf("%s: on the mesh floor (y 0.5): lowest node %.3f\n", d.name, minY(fl));
+    CHECK(minY(fl) > 0.47f && !fl.dead, "%s: stands on the mesh floor (%.3f)", d.name, minY(fl));
+    fl.handbrake = false;
+    fl.throttle = 1;
+    r.run(fl, 3);
+    printf("%s: 3 s of throttle on the mesh floor: %.1f km/h, lowest node %.3f\n", d.name, fl.speed * 3.6f, minY(fl));
+    CHECK(fl.speed > 4 && minY(fl) > 0.47f, "%s: drives on the mesh floor (%.2f m/s)", d.name, fl.speed);
+    printf("%s: map cost per frame: gather %.3f ms, step %.3f ms (%d frames, %d with a full box)\n", d.name,
+           r.gatherS * 1e3 / r.frames, r.stepS * 1e3 / r.frames, r.frames, r.fullFrames);
+    sb::carFree(v); sb::carFree(c); sb::carFree(s); sb::carFree(k); sb::carFree(fl);
+
+    const char* file = getenv("BMAP_FILE");
+    if (!file || !*file) return;
+    FILE* f = fopen(file, "rb");
+    if (!f) { CHECK(false, "cannot open BMAP_FILE %s", file); return; }
+    std::vector<uint8_t> data;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.insert(data.end(), buf, buf + n);
+    fclose(f);
+    MapRun g;
+    if (!g.load(data)) { CHECK(false, "BMAP_FILE reads"); return; }
+    const bmap::Spawn& sp = g.m.spawn[g.m.defSpawn];
+    sb::Car gc;
+    CHECK(sb::carInit(gc, d, sb::v3(sp.pos[0], sp.pos[1] + 0.05f, sp.pos[2]), sp.yaw), "%s: init at %s", d.name, sp.name);
+    g.run(gc, 3);
+    float settled = g.sunk(gc);
+    gc.handbrake = false;
+    gc.throttle = 1;
+    float deepest = 0;
+    for (int fr = 0; fr < 180; ++fr) {
+        g.frame(gc, 1.0f / 30);
+        deepest = fmaxf(deepest, g.sunk(gc));
+        if (getenv("SB_MAPTRACE") && fr % 15 == 0)
+            printf("  t %.1f: origin %.2f %.2f %.2f fwd %.2f %.2f %.2f speed %.2f gear %d rpm %.0f contact %d%d%d%d\n", fr / 30.0f, gc.origin.x, gc.origin.y,
+                   gc.origin.z, gc.fwd.x, gc.fwd.y, gc.fwd.z, gc.speed, gc.gear, gc.rpm, gc.wContact[0], gc.wContact[1], gc.wContact[2], gc.wContact[3]);
+    }
+    printf("%s on %s from %s: up %.2f, settled (sunk %.3f), 6 s of throttle: %.1f km/h, %.1f m away, deepest %.3f m; per frame gather %.3f ms, step %.3f ms\n",
+           d.name, file, sp.name, gc.up.y, settled, gc.speed * 3.6f, sqrtf((gc.origin.x - sp.pos[0]) * (gc.origin.x - sp.pos[0]) + (gc.origin.z - sp.pos[2]) * (gc.origin.z - sp.pos[2])),
+           deepest, g.gatherS * 1e3 / g.frames, g.stepS * 1e3 / g.frames);
+    float away = sqrtf((gc.origin.x - sp.pos[0]) * (gc.origin.x - sp.pos[0]) + (gc.origin.z - sp.pos[2]) * (gc.origin.z - sp.pos[2]));
+    CHECK(!gc.dead && fabsf(gc.speed) > 5 && away > 20, "%s: drives on %s (%.2f m/s, %.1f m)", d.name, file, gc.speed, away);
+    CHECK(deepest < 0.05f, "%s: never under %s's surface (%.3f)", d.name, file, deepest);
+    sb::carFree(gc);
 }
 
 // The collisions added after the phone test of v73: a wreck held on the throttle against a wall
@@ -782,6 +973,12 @@ int main(int argc, char** argv) {
     }
     testDihedral();
     testBox();
+    {
+        Blob b;
+        sb::Def d;
+        buildBox(b, d, 1.5e4f);
+        testMap(d, 0.03f);
+    }
     if (argc > 1) testReal(argv[1], argc > 2 ? argv[2] : nullptr);
     if (gFail) { printf("%d check(s) failed\n", gFail); return 1; }
     printf("softbody: all checks passed\n");

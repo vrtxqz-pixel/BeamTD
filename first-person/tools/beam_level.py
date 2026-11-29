@@ -34,7 +34,13 @@ NS = '{http://www.collada.org/2005/11/COLLADASchema}'
 VERSION = 1
 # material flags (native/bmap.h)
 F_GLASS, F_CUTOUT, F_TWO_SIDED, F_DECAL, F_WATER = 1, 2, 8, 16, 32
-GL_ETC2_SRGB, GL_ETC2_SRGB_A = 0x9275, 0x9279  # GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
+NO_MESH = 0xFFFFFFFF  # a detail level that draws nothing (BeamNG's nulldetail)
+GL_ETC2_RGB, GL_ETC2_SRGB, GL_ETC2_SRGB_A = 0x9274, 0x9275, 0x9279  # GL_COMPRESSED_RGB8_ETC2, _SRGB8_ETC2, _SRGB8_ALPHA8_ETC2_EAC
+# terrain textures, one size each so the game holds them as texture arrays (native/bmap_gl.h)
+TER_DIFFUSE, TER_DETAIL = 256, 512
+# Torque's TerrainMaterial defaults (diffuseSize, detailSize, detailStrength, detailDistance)
+TER_DEFAULTS = (500.0, 5.0, 1.0, 50.0)
+COLOR_EFFECT = re.compile(r'^ColorEffectR(\d+)G(\d+)B(\d+)', re.I)  # a Collada exporter's plain colour
 PLAIN, GLOSSY = (0.02, 0.2, 0.0, 0.0), (0.6, 1.0, 0.0, 0.0)  # G-buffer material (reflectivity, shininess, metal, emissive)
 
 
@@ -42,6 +48,29 @@ def e3(p):
     """BeamNG points (..., 3) -> engine."""
     p = np.asarray(p, dtype=np.float64)
     return np.stack([-p[..., 0], p[..., 2], p[..., 1]], axis=-1)
+
+
+def resize_rgba(im, size, method):
+    """An RGBA image resized without weighting its colour by alpha. Pillow's RGBA resize does, so a
+    texel of alpha 0 turned black, and so did every mip level of a texture whose alpha is 0 (BeamNG's
+    alpha is often a mask: Grid Map's buildings and roads were drawn black)."""
+    size = (int(size[0]), int(size[1]))
+    if im.size == size:
+        return im.copy()
+    rgb = im.convert('RGB').resize(size, method)
+    rgb.putalpha(im.getchannel('A').resize(size, method))
+    return rgb
+
+
+def _resize_plain(img, w, h):
+    """beam_render._resize (a material's stages brought to one size) without the alpha weighting."""
+    if img.shape[1] == w and img.shape[0] == h:
+        return img
+    im = Image.fromarray(np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8), 'RGBA')
+    return np.asarray(resize_rgba(im, (w, h), Image.BILINEAR), dtype=np.float32) / 255.0
+
+
+br._resize = _resize_plain  # in this converter only: the cars' (beam_convert.py) stay as they were
 
 
 # ---- files ---------------------------------------------------------------------------------------
@@ -94,7 +123,7 @@ class LevelMaterials(bm.Materials):
             try:
                 im = Image.open(path).convert('RGBA')
                 if max(im.size) > cap:
-                    im = im.resize((min(cap, im.size[0]), min(cap, im.size[1])), Image.BILINEAR)
+                    im = resize_rgba(im, (min(cap, im.size[0]), min(cap, im.size[1])), Image.BILINEAR)
                 img = np.asarray(im, dtype=np.float32) / 255.0
             except Exception:
                 img = None
@@ -161,13 +190,15 @@ def rot3(rm):
     return np.eye(3)
 
 
-def read_ter(path):
+def read_ter(path, scale=1.0 / 32.0):
+    """heights in metres: Torque's fixed point (1/32 m, BeamNG 0.21: Grid Map, Cliff), or maxHeight / 65535
+    when the level gives a maxHeight (later BeamNG)."""
     b = open(path, 'rb').read()
     ver, n = b[0], struct.unpack_from('<I', b, 1)[0]
     if ver not in (7, 8, 9) or not 16 <= n <= 8192:
         raise SystemExit('%s: terrain version %d size %d not understood' % (path, ver, n))
     p = 5
-    h = np.frombuffer(b, '<u2', n * n, p).reshape(n, n).astype(np.float64) / 32.0
+    h = np.frombuffer(b, '<u2', n * n, p).reshape(n, n).astype(np.float64) * scale
     p += 2 * n * n
     layers = np.frombuffer(b, 'u1', n * n, p).reshape(n, n).copy()
     # the material names are last: u32 count, then u8-length strings
@@ -212,10 +243,14 @@ class Shape:
         up = root.find('%sasset/%sup_axis' % (NS, NS))
         yup = up is not None and (up.text or '').strip().upper() == 'Y_UP'
         names = []  # mesh nodes, with whether they hang under "bounds"
+        nulls = []  # nulldetail<size>: below the next size up nothing is drawn
 
         def walk(n, under):
             nm = n.get('name') or n.get('id') or ''
             u = under or nm.lower() == 'bounds'
+            g = re.match(r'^nulldetail(\d+)$', nm, re.I)
+            if g and not u:
+                nulls.append(int(g.group(1)))
             if n.findall(NS + 'instance_geometry'):
                 names.append((nm, u))
             for ch in n.findall(NS + 'node'):
@@ -249,6 +284,12 @@ class Shape:
         if self.ok:
             allp = np.concatenate([m.tris.reshape(-1, 3) for _, m in self.lods])
             self.lo, self.hi = allp.min(0), allp.max(0)
+            # a nulldetail smaller than every drawn level: the last level, drawing nothing
+            smallest = self.lods[-1][0]
+            for size in sorted(set(nulls), reverse=True):
+                if size < smallest:
+                    self.lods.append((size, None))
+                    break
 
 
 def merge(ms):
@@ -281,11 +322,17 @@ class Out:
         self.tex_bytes = 0
         self.missing_tex = set()
 
-    def texture(self, rgba):
+    def texture(self, rgba, size=None, linear=False, opaque=False):
+        """ETC2 with every mip level. size: resized to size x size first (the terrain's arrays);
+        linear: stored as plain RGB, read back as stored (detail maps are offsets, not colours);
+        opaque: alpha dropped."""
         a = rgba[..., 3]
-        opaque = a.min() >= 0.995
+        opaque = opaque or linear or a.min() >= 0.995
         im = Image.fromarray(np.clip(rgba * 255.0 + 0.5, 0, 255).astype(np.uint8), 'RGBA')
+        if size:
+            im = resize_rgba(im, (size, size), Image.LANCZOS)
         w, h = im.size
+        w0, h0 = w, h
         levels = []
         import etcpak
         while True:
@@ -295,8 +342,9 @@ class Out:
             if w == 1 and h == 1:
                 break
             w, h = max(1, w // 2), max(1, h // 2)
-            im = im.resize((w, h), Image.BOX)
-        self.textures.append((rgba.shape[1], rgba.shape[0], GL_ETC2_SRGB if opaque else GL_ETC2_SRGB_A, levels))
+            im = resize_rgba(im, (w, h), Image.BOX)
+        fmt = GL_ETC2_RGB if linear else (GL_ETC2_SRGB if opaque else GL_ETC2_SRGB_A)
+        self.textures.append((w0, h0, fmt, levels))
         self.tex_bytes += sum(len(lv) for lv in levels)
         return len(self.textures) - 1
 
@@ -304,15 +352,22 @@ class Out:
         key = (name, extra)
         if key in self.mat_ids:
             return self.mat_ids[key]
+        ce = COLOR_EFFECT.match(name or '') if self.mats.info(name) is None else None
         if extra & (F_DECAL | F_WATER) and self.mats.info(name) is None and extra & F_WATER:
             rgba, colour, flags = None, (0.10, 0.22, 0.25, 0.75), 0
+        elif ce:
+            rgba, colour, flags = None, tuple(int(v) / 255.0 for v in ce.groups()) + (1.0,), 0
         else:
             rgba, colour, flags = br.bake(self.mats, name, (1, 1, 1, 1), cap or self.tex_cap)
         f = (F_GLASS if flags & br.FLAG_GLASS else 0) | (F_CUTOUT if flags & br.FLAG_CUTOUT else 0) | (F_TWO_SIDED if flags & br.FLAG_TWO_SIDED else 0)
         f |= extra
-        if self.mats.info(name) is None:
+        if f & F_DECAL and rgba is not None and rgba[..., 3].min() < 0.5:
+            f |= F_CUTOUT  # BeamNG blends a decal road by its alpha (markings, edges): the game keeps its opaque part
+        if self.mats.info(name) is None and not ce and not extra & F_WATER:
             self.missing_tex.add(name)
-        ti = self.texture(rgba) if rgba is not None else -1
+        # alpha only means something for glass and cutouts: the rest are stored as plain RGB (a
+        # material's alpha of 0 read back black on some ETC2 decoders, Mesa's among them)
+        ti = self.texture(rgba, opaque=not f & (F_GLASS | F_CUTOUT)) if rgba is not None else -1
         base = GLOSSY if f & (F_GLASS | F_WATER) else PLAIN
         self.materials.append((ti, f, tuple(colour), base))
         self.mat_ids[key] = len(self.materials) - 1
@@ -339,8 +394,8 @@ class Out:
         return len(self.meshes) - 1
 
     def shape(self, lods):
-        """lods: [(size, mesh index)]; returns the shape index."""
-        r = max(self.meshes[mi][4] + float(np.linalg.norm(self.meshes[mi][3])) for _, mi in lods)
+        """lods: [(size, mesh index or NO_MESH)]; returns the shape index."""
+        r = max([self.meshes[mi][4] + float(np.linalg.norm(self.meshes[mi][3])) for _, mi in lods if mi != NO_MESH] or [0.0])
         self.shapes.append((lods, r))
         return len(self.shapes) - 1
 
@@ -548,7 +603,15 @@ def main():
     tb = next((o for o in objs if o.get('class') == 'TerrainBlock'), None)
     if tb:
         tpath = files.find(tb.get('terrainFile', ''))
-        h, layers, names = read_ter(tpath)
+        tj = {}
+        for p in glob.glob(os.path.join(level, '*.terrain.json')):
+            try:
+                got = json.load(open(p, encoding='utf-8', errors='replace'))
+                tj = got[0] if isinstance(got, list) and got and isinstance(got[0], dict) else (got if isinstance(got, dict) else {})
+            except ValueError:
+                pass
+        maxh = tb.get('maxHeight') or tj.get('maxHeight')
+        h, layers, names = read_ter(tpath, float(maxh) / 65535.0 if maxh else 1.0 / 32.0)
         n = h.shape[0]
         sq = float(tb.get('squareSize', 1) or 1)
         bx, by, bz = (float(v) for v in tb.get('position', [0, 0, 0]))
@@ -583,11 +646,20 @@ def main():
             tm = tmats.get(nm.lower(), {})
             diff = mats.texture(tm.get('diffuseMap') or tm.get('baseColorBaseTex'), 512)
             det = mats.texture(tm.get('detailMap'), 512)
-            di = out.texture(np.ascontiguousarray(diff[::-1])) if diff is not None else -1
-            de = out.texture(np.ascontiguousarray(det[::-1])) if det is not None else -1
+            # one size each kind: the game holds them as two texture arrays (bmap_gl.h)
+            di = out.texture(np.ascontiguousarray(diff[::-1]), TER_DIFFUSE) if diff is not None else -1
+            de = out.texture(np.ascontiguousarray(det[::-1]), TER_DETAIL, linear=True) if det is not None else -1
             avg = diff.reshape(-1, 4).mean(0) if diff is not None else np.array([0.5, 0.5, 0.5, 1.0])
-            lt.append((di, de, float(tm.get('diffuseSize', 1) or 1), float(tm.get('detailSize', 2) or 2),
-                       float(tm.get('detailStrength', 1) if tm.get('detailStrength') is not None else 1), float(tm.get('detailDistance', 50) or 50),
+
+            def num(k, d):
+                v = tm.get(k)
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    return d
+                return v if v > 0 else d
+            lt.append((di, de, num('diffuseSize', TER_DEFAULTS[0]), num('detailSize', TER_DEFAULTS[1]),
+                       num('detailStrength', TER_DEFAULTS[2]), num('detailDistance', TER_DEFAULTS[3]),
                        float(avg[0]), float(avg[1]), float(avg[2]), 1.0))
         terrain = (n, sq, org, hmin, hscale, h16, layers[:, ::-1], lt)
         ter_lo = np.array([org[0], hmin, org[2]])
@@ -607,7 +679,7 @@ def main():
                 rep['missing_shapes'][name] += 1
                 shapes[key] = None
             else:
-                lods = [(size, out.mesh(m)) for size, m in s.lods]
+                lods = [(size, out.mesh(m) if m is not None else NO_MESH) for size, m in s.lods]
                 shapes[key] = (out.shape(lods), s)
         return shapes[key]
     col = []
@@ -707,7 +779,7 @@ def main():
     step('collision: %d triangles (%d large, always tested), the rest in %d x %d cells of %.0f m' % (len(tris), len(grid[0]), grid[4][0], grid[4][1], grid[3]))
     write_bmap(a.out, out, (tuple(lo_), tuple(hi_), lowest, spawns, default), terrain, grid)
     size = os.path.getsize(a.out)
-    tri_lod0 = sum(len(out.meshes[out.shapes[i[0]][0][0][1]][1]) // 3 for i in out.instances)
+    tri_lod0 = sum(len(out.meshes[out.shapes[i[0]][0][0][1]][1]) // 3 for i in out.instances if out.shapes[i[0]][0][0][1] != NO_MESH)
     rep.update({'bytes': size, 'textures': len(out.textures), 'texture_bytes': out.tex_bytes, 'materials': len(out.materials),
                 'meshes': len(out.meshes), 'shapes': len(out.shapes), 'instances': len(out.instances), 'triangles_lod0': tri_lod0,
                 'collision_triangles': int(len(tris)), 'spawns': [(s[0], [round(v, 2) for v in s[1]]) for s in spawns],

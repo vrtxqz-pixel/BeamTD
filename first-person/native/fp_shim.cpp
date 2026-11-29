@@ -24,6 +24,7 @@
 #include <android/native_activity.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
 #include <jni.h>
 #include <math.h>
@@ -256,7 +257,15 @@ struct Fuse { Vec3 pos; float t; float size; bool used; int kind; float yaw; boo
 Fuse gFuses[8];
 
 // Distance to the first hit along dir, or maxDist when nothing is hit.
-float ray(Vec3 o, Vec3 dir, float maxDist) {
+// native/bmap_glue.h (included further down): a BeamNG map, not in the engine's scene
+namespace bmapg {
+inline float ray(Vec3 o, Vec3 d, float maxDist);
+inline float fallLimit(float def);
+inline void levelLoaded(bool mine);
+}  // namespace bmapg
+
+// The level along unit dir: the engine's scene, and a BeamNG map's meshes and terrain.
+float rayEngine(Vec3 o, Vec3 dir, float maxDist) {
     if (!gScene || !e_raycast) return maxDist;
     alignas(16) unsigned char hit[256];
     memset(hit, 0, sizeof hit);
@@ -267,6 +276,7 @@ float ray(Vec3 o, Vec3 dir, float maxDist) {
     if (!(d >= 0.0f) || d > maxDist) return maxDist;
     return d;
 }
+float ray(Vec3 o, Vec3 dir, float maxDist) { return bmapg::ray(o, dir, rayEngine(o, dir, maxDist)); }
 
 Vec3& camPos(void* cam) { return *(Vec3*)cam; }
 float camYaw(void* cam) { return *(float*)((char*)cam + 0xC); }
@@ -416,7 +426,7 @@ void walk(void* cam, float mx, float my, bool up, bool down, bool fast, float lx
     if (gViewOff > 0.5f) gViewOff = 0.5f;
     if (gViewOff < -0.5f) gViewOff = -0.5f;
 
-    if (p.y < -120.0f && gHaveSpawn) {  // fell out of the world
+    if (p.y < bmapg::fallLimit(-120.0f) && gHaveSpawn) {  // fell out of the world
         p = gSpawn;
         gVelY = 0.0f;
         gViewOff = 0;
@@ -884,6 +894,7 @@ void applyLevel(void* scene) {
     gDrive = gNear = -1;
     gW.nMod = 0;
     gSolidActive = use && gNextMod.solid;
+    bmapg::levelLoaded(use);  // a map mod's BeamNG mesh (map.mesh), or none
     if (!use) return;
     for (int i = 0; i < gNextMod.nVeh; ++i) {
         bool ok = true;
@@ -1222,6 +1233,10 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
 inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
 inline void drawForward(const void* vp, const void* light);
 }  // namespace sbg
+namespace bmapg {
+inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
+inline void drawForward(const void* vp, const void* light);
+}  // namespace bmapg
 // native/daylight_glue.h: the time of day, every frame at the swap
 namespace sky {
 inline void frame();
@@ -2317,7 +2332,10 @@ long h_particleRender(void* r, void* ps, const void* cam, int w, int h, float fo
             gFillDrawn = pp::budget((uint8_t*)ps, gFillCover, ends, gFillBudget);
         }
     }
-    if (outer && light) sbg::drawForward(m0, light);  // the mesh renderer: soft-body cars before the particles
+    if (outer && light) {  // the mesh renderer: a BeamNG map and the soft-body cars before the particles
+        bmapg::drawForward(m0, light);
+        sbg::drawForward(m0, light);
+    }
     ++gParticleDrawDepth;
     long ret = o_particleRender(r, ps, cam, w, h, fov, a, b, c, m0, m1, light);
     if (--gParticleDrawDepth == 0) gPerf.addMs(Perf::PARTICLE_DRAW, t0);
@@ -2487,6 +2505,7 @@ long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
     long ret = o_voxelRender(r, cam, w, h, fov, a, b, c, d, m0, m1, cull);
+    bmapg::drawDeferred(cam, w, h, fov, m0, m1);  // a BeamNG map into the G-buffer, lit with the world
     sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
     gPerf.addMs(Perf::WORLD_DRAW, t0);
     return ret;
@@ -3362,11 +3381,14 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
     }
     return o_readAsset(name, out);
 }
+#include "bmap_glue.h"
 #include "softbody_glue.h"
 #include "daylight_glue.h"
-// The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, anything else for the mods.
+// The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, "bmap ..." for a BeamNG map,
+// anything else for the mods.
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
     if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
+    if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
     return !strncmp(cmd, "sb ", 3) ? sbg::debugCommand(cmd + 3) : modrt::debugCommand(cmd);
 }
 // The engine's line pass (shot tracers), every frame inside the 3D render with the scene's depth
@@ -3888,6 +3910,7 @@ int lua_FpModWeather(lua_State* L) {
     drv::gNextMod = drv::ModLevel();
     drv::gNextFresh = true;
     drv::gModBodies = 0;
+    bmapg::setNext("");
     const char* id = argStr(L, 2);
     char files[400], path[700];
     if (tdmod::idOk(id) && modFilesDir(files, sizeof files)) {
@@ -3899,6 +3922,11 @@ int lua_FpModWeather(lua_State* L) {
         size_t len = tdmod::readFile(path, js, sizeof js);
         if (len && tdmod::parseManifest(js, len, m, e)) {
             drv::gNextMod.solid = m.solid;
+            if (m.mesh[0]) {  // map.mesh (game 40): a BeamNG map drawn and collided as meshes
+                char mesh[700];
+                snprintf(mesh, sizeof mesh, "%s/mods/%s/%s", files, id, m.mesh);
+                bmapg::setNext(mesh);
+            }
             for (int i = 0; i < m.nVehicles && i < car::kMaxCars; ++i) {
                 memcpy(drv::gNextMod.veh[i], m.vehicle[i], sizeof drv::gNextMod.veh[i]);
                 drv::gNextMod.wheels[i] = m.vehicleWheels[i];
@@ -3962,6 +3990,8 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetMovingShadows", lua_FpSetMovingShadows);
     reg(L, "FpSetSky", lua_FpSetSky);
     reg(L, "FpSky", lua_FpSky);
+    reg(L, "FpMapView", bmapg::luaGet);
+    reg(L, "FpSetMapView", bmapg::luaSet);
     reg(L, "FpSkyLevel", lua_FpSkyLevel);
     reg(L, "FpGetPerf", lua_FpGetPerf);
     reg(L, "FpGetHealth", lua_FpGetHealth);

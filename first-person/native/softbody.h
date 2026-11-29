@@ -418,11 +418,253 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
 // A box of cells (world aligned, `cell` metres, normally the level's voxel size and lattice) that
 // the caller fills once a frame around the car: 0 empty, else 1 + the index of what is there in
 // the caller's list (for impacts on movable bodies). Outside the box is empty.
+// ---- a BeamNG mesh map's surfaces (native/bmap.h, gathered by native/bmap_glue.h) -------------
+// Not voxels: the map's triangles near the car, gathered once a frame and binned in cells over the
+// car's box, and its terrain through a height query (solid below it). A node stops where its move
+// crosses a triangle (either face) or goes under the terrain; a tyre rolls on each triangle's point
+// nearest its hub as on a solid cell's. A contact with the map is who kWhoMap: it carves nothing and
+// pushes no body, so the map can never be damaged.
+const uint16_t kWhoMap = 0xffff;
+struct MapTri {
+    V3 a, e1, e2, n;              // corner, edges to the other two, unit normal
+    float d00, d01, d11, inv;     // for barycentric coordinates
+    float lo[3], hi[3];
+    int c0[3];                    // its first bin (a triangle in several bins is visited once)
+    bool terrain;
+};
+struct MapSurf {
+    const MapTri* tri = nullptr;
+    int nTri = 0;
+    float org[3] = {0, 0, 0}, cell = 0.5f;
+    int dims[3] = {0, 0, 0};
+    const int* start = nullptr;   // dims[0] * dims[1] * dims[2] + 1
+    const int* list = nullptr;
+    float terTop = -1e30f;        // the terrain's highest point in the box: nodes above it skip the query
+    const void* ctx = nullptr;    // the terrain: height and unit normal at x, z, false where there is none
+    bool (*ground)(const void* ctx, float x, float z, float* y, V3* n) = nullptr;
+    inline int bin(V3 p) const {
+        int x = (int)floorf((p.x - org[0]) / cell), y = (int)floorf((p.y - org[1]) / cell), z = (int)floorf((p.z - org[2]) / cell);
+        if ((unsigned)x >= (unsigned)dims[0] || (unsigned)y >= (unsigned)dims[1] || (unsigned)z >= (unsigned)dims[2]) return -1;
+        return x + dims[0] * (y + dims[1] * z);
+    }
+};
+// The storage behind a MapSurf, kept between frames (release() frees it).
+struct MapStore {
+    MapSurf s;
+    MapTri* tri = nullptr;
+    int* start = nullptr;
+    int* list = nullptr;
+    int capTri = 0, capStart = 0, capList = 0;
+};
+inline void release(MapStore& st) {
+    free(st.tri);
+    free(st.start);
+    free(st.list);
+    st = MapStore();
+}
+template <class T> inline bool grow(T*& p, int& cap, int need) {
+    if (need <= cap) return true;
+    int c = need + need / 2 + 16;
+    T* q = (T*)realloc(p, sizeof(T) * (size_t)c);
+    if (!q) return false;
+    p = q;
+    cap = c;
+    return true;
+}
+const float kMapBin = 0.5f, kMapPad = 0.1f;
+// Builds st.s over the box lo..hi from n triangles: get(i, v[9], &terrain). False (st.s empty)
+// when memory runs out.
+template <class F> inline bool buildMapSurf(MapStore& st, V3 lo, V3 hi, int n, F get) {
+    MapSurf& s = st.s;
+    s = MapSurf();
+    if (n <= 0) return true;
+    const float cell = kMapBin;
+    s.cell = cell;
+    s.org[0] = floorf(lo.x / cell) * cell; s.org[1] = floorf(lo.y / cell) * cell; s.org[2] = floorf(lo.z / cell) * cell;
+    s.dims[0] = (int)ceilf((hi.x - s.org[0]) / cell) + 1;
+    s.dims[1] = (int)ceilf((hi.y - s.org[1]) / cell) + 1;
+    s.dims[2] = (int)ceilf((hi.z - s.org[2]) / cell) + 1;
+    for (int k = 0; k < 3; ++k) s.dims[k] = s.dims[k] < 1 ? 1 : (s.dims[k] > 96 ? 96 : s.dims[k]);
+    const int cells = s.dims[0] * s.dims[1] * s.dims[2];
+    if (!grow(st.tri, st.capTri, n) || !grow(st.start, st.capStart, cells + 1)) { s = MapSurf(); return false; }
+    int nt = 0;
+    long entries = 0;
+    for (int i = 0; i < n; ++i) {
+        float v[9];
+        bool ter = false;
+        get(i, v, &ter);
+        MapTri& t = st.tri[nt];
+        t.a = v3(v[0], v[1], v[2]);
+        t.e1 = v3(v[3], v[4], v[5]) - t.a;
+        t.e2 = v3(v[6], v[7], v[8]) - t.a;
+        V3 cr = cross(t.e1, t.e2);
+        float l = len(cr);
+        if (!(l > 1e-9f)) continue;  // degenerate
+        t.n = cr * (1.0f / l);
+        t.d00 = dot(t.e1, t.e1); t.d01 = dot(t.e1, t.e2); t.d11 = dot(t.e2, t.e2);
+        float den = t.d00 * t.d11 - t.d01 * t.d01;
+        if (!(den > 1e-12f)) continue;
+        t.inv = 1.0f / den;
+        t.terrain = ter;
+        int c1[3];
+        bool in = true;
+        for (int k = 0; k < 3; ++k) {
+            t.lo[k] = fminf(fminf(v[k], v[3 + k]), v[6 + k]);
+            t.hi[k] = fmaxf(fmaxf(v[k], v[3 + k]), v[6 + k]);
+            int a = (int)floorf((t.lo[k] - kMapPad - s.org[k]) / cell), b = (int)floorf((t.hi[k] + kMapPad - s.org[k]) / cell);
+            if (b < 0 || a >= s.dims[k]) in = false;
+            t.c0[k] = a < 0 ? 0 : a;
+            c1[k] = b >= s.dims[k] ? s.dims[k] - 1 : b;
+        }
+        if (!in) continue;
+        if (ter) s.terTop = fmaxf(s.terTop, t.hi[1]);
+        entries += (long)(c1[0] - t.c0[0] + 1) * (c1[1] - t.c0[1] + 1) * (c1[2] - t.c0[2] + 1);
+        ++nt;
+    }
+    if (entries > (1L << 22) || !grow(st.list, st.capList, (int)entries + 1)) { s = MapSurf(); return false; }
+    int* start = st.start;
+    memset(start, 0, sizeof(int) * (size_t)(cells + 1));
+    auto range = [&](const MapTri& t, int* c1) {
+        for (int k = 0; k < 3; ++k) {
+            int b = (int)floorf((t.hi[k] + kMapPad - s.org[k]) / cell);
+            c1[k] = b >= s.dims[k] ? s.dims[k] - 1 : b;
+        }
+    };
+    int c1[3];
+    for (int i = 0; i < nt; ++i) {
+        const MapTri& t = st.tri[i];
+        range(t, c1);
+        for (int z = t.c0[2]; z <= c1[2]; ++z)
+            for (int y = t.c0[1]; y <= c1[1]; ++y)
+                for (int x = t.c0[0]; x <= c1[0]; ++x) ++start[x + s.dims[0] * (y + s.dims[1] * z) + 1];
+    }
+    for (int i = 0; i < cells; ++i) start[i + 1] += start[i];
+    // fill from the back of each bin's range (start[] ends up as each bin's first entry again)
+    for (int i = nt - 1; i >= 0; --i) {
+        const MapTri& t = st.tri[i];
+        range(t, c1);
+        for (int z = t.c0[2]; z <= c1[2]; ++z)
+            for (int y = t.c0[1]; y <= c1[1]; ++y)
+                for (int x = t.c0[0]; x <= c1[0]; ++x) st.list[--start[x + s.dims[0] * (y + s.dims[1] * z) + 1]] = i;
+    }
+    // each bin's end was counted down to its first entry: start[b + 1] is now bin b's first
+    for (int i = 0; i < cells; ++i) start[i] = start[i + 1];
+    start[cells] = (int)entries;
+    s.tri = st.tri;
+    s.nTri = nt;
+    s.start = start;
+    s.list = st.list;
+    return true;
+}
+
+inline bool inMapTri(const MapTri& t, V3 q) {
+    V3 v2 = q - t.a;
+    float d20 = dot(v2, t.e1), d21 = dot(v2, t.e2);
+    float v = (t.d11 * d20 - t.d01 * d21) * t.inv, w = (t.d00 * d21 - t.d01 * d20) * t.inv;
+    return v >= -1e-4f && w >= -1e-4f && v + w <= 1.0001f;
+}
+
+// The point of triangle t nearest p (Ericson, Real-Time Collision Detection 5.1.5).
+inline V3 nearestOnMapTri(const MapTri& t, V3 p) {
+    V3 a = t.a, ab = t.e1, ac = t.e2, ap = p - a;
+    float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) return a;
+    V3 b = a + ab, bp = p - b;
+    float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) return b;
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) return a + ab * (d1 / (d1 - d3));
+    V3 c = a + ac, cp = p - c;
+    float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) return c;
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) return a + ac * (d2 / (d2 - d6));
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    float den = 1.0f / (va + vb + vc);
+    return a + ab * (vb * den) + ac * (vc * den);
+}
+
+// A node's move o -> *p against the map: 0 nothing; 1 it hit a face and *p is back on it (n: the
+// face's normal on the side it came from); 2 it is under the terrain at both ends (n: up the
+// slope, *depth below it): led out by the caller at a bounded speed.
+inline int mapNode(const MapSurf& m, V3 o, V3* p, V3* n, float* depth) {
+    if (m.ground && p->y < m.terTop + 0.05f) {
+        float h;
+        V3 tn;
+        if (m.ground(m.ctx, p->x, p->z, &h, &tn) && p->y < h) {
+            float ho;
+            V3 to;
+            bool above = !m.ground(m.ctx, o.x, o.z, &ho, &to) || o.y >= ho - 0.25f;
+            *n = tn;
+            *depth = (h - p->y) * tn.y;
+            if (!above) return 2;
+            *p = *p + tn * (*depth + 1e-4f);
+            return 1;
+        }
+    }
+    int b = m.bin(*p);
+    if (b < 0 || m.start[b] == m.start[b + 1]) return 0;
+    int got = 0;
+    const MapTri* last = nullptr;
+    for (int pass = 0; pass < 2; ++pass) {  // the push off one face can land behind another (a corner)
+        float bestT = 2.0f, side = 1.0f;
+        const MapTri* hit = nullptr;
+        for (int k = m.start[b]; k < m.start[b + 1]; ++k) {
+            const MapTri& t = m.tri[m.list[k]];
+            if (t.terrain || &t == last) continue;
+            float so = dot(o - t.a, t.n), sp = dot(*p - t.a, t.n);
+            if ((so >= 0) == (sp >= 0)) continue;
+            float tt = so / (so - sp);
+            if (tt >= bestT || !inMapTri(t, o + (*p - o) * tt)) continue;
+            bestT = tt;
+            hit = &t;
+            side = so >= 0 ? 1.0f : -1.0f;
+        }
+        if (!hit) break;
+        V3 ns = hit->n * side;
+        *p = *p + ns * (1e-4f - dot(*p - hit->a, ns));
+        *n = got ? unit(*n + ns) : ns;
+        last = hit;
+        got = 1;
+    }
+    return got;
+}
+
+// Each map triangle near a tyre (its box: ctr +- ext), once: f(the vector from ctr to its nearest point).
+template <class F> inline void mapNear(const MapSurf& m, V3 ctr, const float* ext, F f) {
+    const float cv[3] = {ctr.x, ctr.y, ctr.z};
+    int b0[3], b1[3];
+    for (int k = 0; k < 3; ++k) {
+        b0[k] = (int)floorf((cv[k] - ext[k] - m.org[k]) / m.cell);
+        b1[k] = (int)floorf((cv[k] + ext[k] - m.org[k]) / m.cell);
+        if (b0[k] < 0) b0[k] = 0;
+        if (b1[k] >= m.dims[k]) b1[k] = m.dims[k] - 1;
+        if (b0[k] > b1[k]) return;
+    }
+    for (int z = b0[2]; z <= b1[2]; ++z)
+        for (int y = b0[1]; y <= b1[1]; ++y)
+            for (int x = b0[0]; x <= b1[0]; ++x) {
+                int b = x + m.dims[0] * (y + m.dims[1] * z);
+                for (int k = m.start[b]; k < m.start[b + 1]; ++k) {
+                    const MapTri& t = m.tri[m.list[k]];
+                    if (x != (t.c0[0] > b0[0] ? t.c0[0] : b0[0]) || y != (t.c0[1] > b0[1] ? t.c0[1] : b0[1]) ||
+                        z != (t.c0[2] > b0[2] ? t.c0[2] : b0[2]))
+                        continue;
+                    if (t.hi[0] < cv[0] - ext[0] || t.lo[0] > cv[0] + ext[0] || t.hi[1] < cv[1] - ext[1] || t.lo[1] > cv[1] + ext[1] ||
+                        t.hi[2] < cv[2] - ext[2] || t.lo[2] > cv[2] + ext[2])
+                        continue;
+                    f(nearestOnMapTri(t, ctr) - ctr);
+                }
+            }
+}
+
 struct World {
     float org[3] = {0, 0, 0};
     float cell = 0.1f;
     int dims[3] = {0, 0, 0};
     const uint16_t* cells = nullptr;
+    const MapSurf* map = nullptr;  // a BeamNG mesh map's surfaces near the car, or none
     float friction = 1.0f;     // the ground's friction factor (BeamNG node friction is multiplied by it)
     float gravity = 9.81f;
     inline uint16_t at(int x, int y, int z) const {
@@ -1012,39 +1254,46 @@ inline void substep(Car& c, const World& w, float dt) {
         // on; the deepest facing another way (a wall beside or ahead of it, the kerb's face) pushes
         // the hub back. A fan of rays round "down" missed edges between its rays and anything ahead:
         // tyres sank into kerbs and walls up to the hub. Rolling on a wall it was pressed into (v74
-        // WIP) left the weight on that wheel without grip and a wreck wedged at a wall.
+        // WIP) left the weight on that wheel without grip and a wreck wedged at a wall. A BeamNG mesh
+        // map's triangles (w.map) are candidates the same way, at each one's point nearest the hub.
         float best = 0, rim = 0;
         V3 nrm = v3(0, 1, 0), rimN = v3(0, 0, 0);
-        if (w.cells) {
+        if (w.cells || w.map) {
             const float R = wd.radius, hw = fmaxf(0.5f * wd.width, 0.05f);
             const float cv[3] = {ctr.x, ctr.y, ctr.z}, av[3] = {axis.x, axis.y, axis.z};
-            int c0[3], c1[3];
-            for (int k = 0; k < 3; ++k) {
-                float ext = R * sqrtf(fmaxf(0.0f, 1.0f - av[k] * av[k])) + hw * fabsf(av[k]);
-                c0[k] = (int)floorf((cv[k] - ext - w.org[k]) / w.cell);
-                c1[k] = (int)floorf((cv[k] + ext - w.org[k]) / w.cell);
-            }
+            float ext[3];
+            for (int k = 0; k < 3; ++k) ext[k] = R * sqrtf(fmaxf(0.0f, 1.0f - av[k] * av[k])) + hw * fabsf(av[k]);
             float pen[48];
             V3 dirs[48];
             int nh = 0;
             float upBest = 0;
             V3 upN = v3(0, 1, 0);
-            for (int z = c0[2]; z <= c1[2]; ++z)
-                for (int y = c0[1]; y <= c1[1]; ++y)
-                    for (int x = c0[0]; x <= c1[0]; ++x) {
-                        if (!w.at(x, y, z)) continue;
-                        float lx = w.org[0] + x * w.cell, ly = w.org[1] + y * w.cell, lz = w.org[2] + z * w.cell;
-                        V3 q = v3(clampf(cv[0], lx, lx + w.cell) - cv[0], clampf(cv[1], ly, ly + w.cell) - cv[1], clampf(cv[2], lz, lz + w.cell) - cv[2]);
-                        float qa = dot(q, axis);
-                        if (fabsf(qa) > hw) continue;
-                        V3 rad = q - axis * qa;
-                        float dist = len(rad);
-                        if (dist >= R || dist < 1e-4f) continue;
-                        V3 n = rad * (-1.0f / dist);  // from the contact to the hub
-                        if (R - dist > best) { best = R - dist; nrm = n; }
-                        if (R - dist > upBest && dot(n, c.up) > 0.4f) { upBest = R - dist; upN = n; }
-                        if (nh < 48) { pen[nh] = R - dist; dirs[nh++] = n; }
-                    }
+            auto candidate = [&](V3 q) {  // q: from the hub to the contact's point nearest it
+                float qa = dot(q, axis);
+                if (fabsf(qa) > hw) return;
+                V3 rad = q - axis * qa;
+                float dist = len(rad);
+                if (dist >= R || dist < 1e-4f) return;
+                V3 n = rad * (-1.0f / dist);  // from the contact to the hub
+                if (R - dist > best) { best = R - dist; nrm = n; }
+                if (R - dist > upBest && dot(n, c.up) > 0.4f) { upBest = R - dist; upN = n; }
+                if (nh < 48) { pen[nh] = R - dist; dirs[nh++] = n; }
+            };
+            if (w.cells) {
+                int c0[3], c1[3];
+                for (int k = 0; k < 3; ++k) {
+                    c0[k] = (int)floorf((cv[k] - ext[k] - w.org[k]) / w.cell);
+                    c1[k] = (int)floorf((cv[k] + ext[k] - w.org[k]) / w.cell);
+                }
+                for (int z = c0[2]; z <= c1[2]; ++z)
+                    for (int y = c0[1]; y <= c1[1]; ++y)
+                        for (int x = c0[0]; x <= c1[0]; ++x) {
+                            if (!w.at(x, y, z)) continue;
+                            float lx = w.org[0] + x * w.cell, ly = w.org[1] + y * w.cell, lz = w.org[2] + z * w.cell;
+                            candidate(v3(clampf(cv[0], lx, lx + w.cell) - cv[0], clampf(cv[1], ly, ly + w.cell) - cv[1], clampf(cv[2], lz, lz + w.cell) - cv[2]));
+                        }
+            }
+            if (w.map) mapNear(*w.map, ctr, ext, candidate);
             if (upBest > 0) { best = upBest; nrm = upN; }
             for (int k = 0; k < nh; ++k)
                 if (dot(dirs[k], nrm) < 0.85f && pen[k] > rim) { rim = pen[k]; rimN = dirs[k]; }
@@ -1197,6 +1446,35 @@ inline void substep(Car& c, const World& w, float dt) {
                     float vd = vxn * dir.x + vyn * dir.y + vzn * dir.z;
                     if (vd < want) { vxn += (want - vd) * dir.x; vyn += (want - vd) * dir.y; vzn += (want - vd) * dir.z; }
                 }
+            }
+        }
+        // a BeamNG mesh map: its faces and terrain (mapNode), the same response as a cell's face
+        if ((d.nodes[i].flags & 1) && w.map) {
+            V3 p = v3(nx, ny, nz), nrmv = v3(0, 1, 0);
+            float depth = 0;
+            int how = mapNode(*w.map, v3(ox, oy, oz), &p, &nrmv, &depth);
+            if (how == 1) {
+                nx = p.x; ny = p.y; nz = p.z;
+                float vn = vxn * nrmv.x + vyn * nrmv.y + vzn * nrmv.z;
+                if (vn < 0) {
+                    if (-vn > 4.0f && c.nImpacts < kMaxImpacts) {
+                        Impact& ip = c.impacts[c.nImpacts++];
+                        ip.at = p; ip.normal = nrmv; ip.speed = -vn; ip.mass = c.mass[i]; ip.who = kWhoMap;
+                        ip.carIn = -dot(c.vel, nrmv);
+                    }
+                    if (-vn > c.maxImpact) c.maxImpact = -vn;
+                    vxn -= vn * nrmv.x; vyn -= vn * nrmv.y; vzn -= vn * nrmv.z;
+                    float tl = sqrtf(vxn * vxn + vyn * vyn + vzn * vzn);
+                    float dv = d.nodes[i].fric * fr * -vn;
+                    if (tl > 1e-6f) {
+                        float k = tl > dv ? (tl - dv) / tl : 0.0f;
+                        vxn *= k; vyn *= k; vzn *= k;
+                    }
+                }
+            } else if (how == 2) {  // under the terrain at both ends: led up at a bounded speed
+                float want = fminf(0.5f + 15.0f * depth, kOutSpeed);
+                float vd = vxn * nrmv.x + vyn * nrmv.y + vzn * nrmv.z;
+                if (vd < want) { vxn += (want - vd) * nrmv.x; vyn += (want - vd) * nrmv.y; vzn += (want - vd) * nrmv.z; }
             }
         }
         VX[i] = vxn; VY[i] = vyn; VZ[i] = vzn;

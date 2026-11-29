@@ -15,6 +15,7 @@ namespace sbg {
 
 const int kMaxCars = 3, kMaxCat = 24;
 static_assert(kMaxCars <= sbgl::kMaxCarsGl && kMaxCat <= sbgl::kMaxDefs, "softbody_gl.h sizes");
+static_assert(kMaxCars == bmapg::kCars, "bmap_glue.h keeps a map surface per car slot");
 struct Entry { char file[160]; char name[64]; bool asset; };
 Entry gCat[kMaxCat];
 int gNCat;
@@ -487,8 +488,8 @@ inline void impacts(Slot& s, const Grid& g, void* sc, void* phys) {
             drv::gApi.impulse(phys, sc, body, &at, &j, 20.0f);
             if (drv::gApi.wake) drv::gApi.wake(phys, body);
         }
-        // queued: carved once a frame outside the step
-        float r = sb::carveRadius(ip);
+        // queued: carved once a frame outside the step; a BeamNG map is never damaged
+        float r = ip.who == sb::kWhoMap ? 0.0f : sb::carveRadius(ip);
         if (r > 0 && carves < 3 && drv::gNHits < 8) {
             car::V3 at = car::v3(ip.at.x - ip.normal.x * 0.12f, ip.at.y - ip.normal.y * 0.12f, ip.at.z - ip.normal.z * 0.12f);
             bool close = false;
@@ -568,7 +569,10 @@ inline void frame(void* phys, void* sc, float dt) {
         if (!n) continue;
         double t0 = nowSec();
         if (run)
-            for (int k = 0; k < n; ++k) buildGrid(gGrids[idx[k]], *cars[k], dt);
+            for (int k = 0; k < n; ++k) {
+                buildGrid(gGrids[idx[k]], *cars[k], dt);
+                bmapg::carWorld(idx[k], *cars[k], dt, gGrids[idx[k]].w);  // a BeamNG map's surfaces round it, or none
+            }
         double t1 = nowSec();
         if (n == 1) sb::step(*cars[0], *worlds[0], dt);
         else sb::stepTogether(cars, worlds, n, dt);
@@ -577,7 +581,7 @@ inline void frame(void* phys, void* sc, float dt) {
             int i = idx[k];
             Slot& s = gCars[i];
             sb::Car& c = s.car;
-            if (c.dead || c.origin.y < kFallOut) {
+            if (c.dead || c.origin.y < bmapg::fallLimit(kFallOut)) {
                 say(c.dead ? "The soft-body car fell apart" : "The soft-body car fell out of the world");
                 LOG("soft-body car %d %s: removed", i, c.dead ? "blew up numerically" : "fell out of the world");
                 freeSlot(s, true);
