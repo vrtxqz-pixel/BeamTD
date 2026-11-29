@@ -28,6 +28,7 @@ import tdmod_obey  # noqa: E402
 import bmap_read  # noqa: E402
 
 GAME_VERSION = 40  # 39: map.weather.fog, map.solid, map.vehicles; 40: map.mesh (a BeamNG map, map/level.bmap)
+CONVERT_GAME = 39  # convert-map's mods: its newest keys are game 39's (map.mesh comes from tools/beam_level.py)
 MIB = 1024 ** 2
 MAX_ENTRIES = 32
 MAX_FILE = 256 * MIB
@@ -3363,7 +3364,7 @@ def convert_map(src_path, out_dir, voxel=0.4, xml="main.xml", mod_id=None, name=
     manifest = {
         "format": 1, "id": mid, "name": mname, "version": ver,
         "author": ascii_text(info.get("author"), 32, "Unknown"), "type": "map", "description": desc, "tags": tags,
-        "requires": {"game": GAME_VERSION},
+        "requires": {"game": CONVERT_GAME},
         "map": {"scene": SCENE_PATH, "category": category or guess_category(mname + " " + " ".join(tags))},
     }
     if snow_amt is not None:

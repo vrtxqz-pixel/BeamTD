@@ -487,7 +487,7 @@ def test_convert_map_snow_and_report():
         w = dict(m["map"]["weather"])
         assert w.pop("fog") == {"color": [0.7, 0.74, 0.8], "start": 15.0, "end": 220.0, "density": 0.9, "exponent": 2.0}, m
         assert w == {"snow": 0.5, "snowonground": True}, m
-        assert m["map"]["solid"] is True and m["requires"]["game"] == P.GAME_VERSION, m
+        assert m["map"]["solid"] is True and m["requires"]["game"] == P.CONVERT_GAME == 39, m
         assert m["id"] == "cafe-snow-town" and m["name"] == "Cafe Snow Town", m
         assert not os.path.exists("/tmp/tdmod-lua-ran"), "mod Lua must never run"
         assert os.path.exists(os.path.join(d, "out.conversion-report.json"))

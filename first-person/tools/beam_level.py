@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A BeamNG.drive level as a mesh map for Breakdown (.bmap): BeamNG's own models, terrain, roads and
-water drawn as meshes by the game (native/bmap_gl.h), not converted to voxels, and solid for the
-player and the soft-body cars (native/bmap.h). Nothing in it can be destroyed.
+water drawn as meshes by the game (native/bmap_gl.h), not converted to voxels; its terrain and models'
+collision meshes solid for the player and the soft-body cars (native/bmap.h; roads and water are drawn
+only). Nothing in it can be destroyed. docs/BEAMNG-MAP.md; tested by tools/test_beam_level.py.
 
     beam_level.py --root <folder holding levels/<name>/> --level GridMap -o level.bmap [--report r.json]
                   [--mod <folder>]   also writes a map mod folder (mod.json, map/scene.bin, map/level.bmap)
