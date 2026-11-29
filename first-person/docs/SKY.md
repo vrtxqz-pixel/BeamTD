@@ -97,3 +97,19 @@ within a few tenths of it. "Level's sun" on a day level looks like the level its
 - The engine's own volumetric light is drawn towards the light, as before.
 - Not yet run on a phone; GPU cost there is unmeasured (the desktop's software renderer takes
   about 75 ms per cubemap, a phone's GPU should take a few).
+
+## Status (v75, 2026-11-29)
+
+Draft release `FIRSTPERSON_BETA75`: `Breakdown-zylxdev-FirstPerson-v75.apk`, 101,811,557 bytes,
+sha256 `fe6ce1401a5843fae80505cc11cd7c2a0cb1f5eb7ab6220f1713e1b0b3f39a2c`, v1 + v2 signatures with
+the v71-v74 key (cert 7e519bac...92dccb: installs over v74), `zipalign -c -p 4` ok. Against v74:
+the four shims and `ui/hud.lua` changed, `ui/sky.lua` added, the other 462 entries identical (the
+bundled Russian Town Winter, the three cars and the hand image are v74's).
+
+`make -i test APK_DIR=<the v71 APK through tools/v42_from_build.py> SB_CAR=hatch.sbc`: every check
+passes, rh_sky's included, and unlike v72-v74 also rh_upscale and rh_shadows. Their failures were
+the harness, not Mesa (`docs/SOFTBODY-HANDOFF.md`, environment recipe): with the HUD in APK_DIR's
+assets every shadow run was On, so the old check compared three On runs (493-515 texels where the
+body lands, run to run) and failed by chance, v74's shim as often as v75's. With the mode set
+through the registry, three runs each with v74's and v75's shim agree: Off keeps the shadow (407 ->
+407 texels, no batches), On and Smooth move it (407 -> 91). Not yet run on a phone.

@@ -76,7 +76,8 @@ other, and the player walked through them; then "the steering speed too slow". P
 - `make -i test APK_DIR=<hard-linked copy> SB_CAR=hatch.sbc` (`logs/first-person/v74/make-test.txt`):
   every desktop suite passes; the shim links with 58 hooks on all four ABIs; render tests startup,
   autodetect, lights, lines, the Spawn panel by touch and the Covet's soft-body run (37 checks) pass;
-  rh_upscale (GSR) and rh_shadows ("Off" and "smooth") fail from this sandbox's Mesa as in v72/v73.
+  rh_upscale (GSR) and rh_shadows ("Off" and "smooth") fail from this sandbox's Mesa as in v72/v73
+  (v75 found the real cause, the harness: see the environment recipe).
 - APK `Breakdown-zylxdev-FirstPerson-v74.apk`: 101,757,074 bytes, sha256 a95dae4f...c92d81eb,
   `apksigner verify` (v1 + v2) and `zipalign -c -p 4` pass, cert 7e519bac...92dccb (installs over
   v71-v73). Against v73: 8 entries changed (the three cars, four shims, `hud.lua` label v74), the
@@ -152,6 +153,12 @@ other, and the player walked through them; then "the steering speed too slow". P
   aside (it is the already-patched DEX, so test_picker_dex's "unchanged" comparison would fail), then
   `make -i test APK_DIR=<copy> SB_CAR=<hatch.sbc>` and read the log for errors (`-i`: the known
   environment failures do not stop the later checks).
+- Make that APK_DIR from the v71 APK: an APK that bundles cars (v72 on) adds them to the Spawn
+  catalog beside SB_CAR, so rh_spawnui (2 checks) and rh_softbody ("1 in the catalog") fail.
+- rh_upscale and rh_shadows did not fail from v72 to v74 because of Mesa: the first-person HUD in
+  such an APK_DIR applies the saved options when the level starts, over the harness's RH_UPSCALE and
+  RH_SHADOW_MODE, so GSR never ran and all three shadow runs were On. Since v75 both scripts set the
+  registry too (RH_SET), and both pass.
 - Package: `make apk-assets BUNDLED_MODS=<russian-town-winter.tdmod from the previous APK>
   HAND_PNG=<skill user-data/crosshair-hand.png> SOFTBODY_CARS="hatch.sbc pessima.sbc pickup.sbc"`,
   then `python3 tools/package_apk.py base.apk build build/apk_assets <out.apk>`; check with

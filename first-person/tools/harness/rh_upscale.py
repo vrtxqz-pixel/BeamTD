@@ -20,8 +20,10 @@ def run(name, upscale):
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
     shutil.copy(os.path.join(assets, 'options.xml'), os.path.join(d, 'options.xml'))
+    # options.gfx.upscale too: the first-person HUD's init applies the saved option over RH_UPSCALE
+    # (options.lua, villageColorSync), so with an APK_DIR made from a Breakdown APK GSR never ran
     env = dict(os.environ, EGL_PLATFORM='surfaceless', RH_GPUSCORE='0', RH_UPSCALE=str(upscale),
-               RH_SET='options.gfx.quality=2,options.gfx.renderscale=50')
+               RH_SET='options.gfx.quality=2,options.gfx.renderscale=50,options.gfx.upscale=%d' % upscale)
     p = subprocess.run([render_run, shim, assets, d, str(SHOT + 1), str(W), str(H), 'mission:minecraft_village', '',
                         str(SHOT)], env=env, cwd=d, capture_output=True, text=True, timeout=600)
     log = p.stdout + p.stderr
