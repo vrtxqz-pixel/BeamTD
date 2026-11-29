@@ -94,7 +94,12 @@ for everyone.
   (forward-lit on Graphics VeryLow). They are in the Spawn panel under Soft-body
   car and drive with the vehicle controls; they collide with each other (BeamNG's
   collision triangles) and with the player, hard hits carve the level and blasts
-  throw them. Single player.
+  throw them. Single player. Since v76 their windows are BeamNG's glass, seen
+  through, and crack (the windshield) or shatter into shards (side windows, lamp
+  lenses) when the beams BeamNG ties to them bend or break, showing BeamNG's own
+  damaged materials; they have BeamNG's engine (rpm bands on and off load),
+  starter, crash and glass sounds, converted with `beam_convert.py --audio
+  gameengine.zip` (`docs/SOFTBODY.md`, "Glass and sounds").
 - Time of day (v75, `docs/SKY.md`): **Pause > Sky** sets the hour, the sun's
   compass direction and noon height, and the scene's brightness. The sky is drawn
   to match (an atmosphere with sun, moon and stars, rendered into the cubemap the

@@ -222,11 +222,33 @@ int main() {
     CHECK(near3(p, 6, 161, 11, 6), "texture albedo (sRGB 43 208 59 read linear): %d %d %d", p[0], p[1], p[2]);
     px(gb, 2, x, y, p);
     CHECK(near3(p, 5, 51, 0, 2), "plain material: %d %d %d", p[0], p[1], p[2]);
-    win(vp, -0.65f, 0.65f, -4, &x, &y);
-    px(gb, 0, x, y, p);
-    CHECK(near3(p, 64, 64, 64, 3), "glass albedo darkened by its opacity 0.25: %d %d %d", p[0], p[1], p[2]);
-    px(gb, 2, x, y, p);
-    CHECK(near3(p, 26, 255, 0, 2), "glass material: %d %d %d", p[0], p[1], p[2]);
+    // glass, opacity 0.25: a quarter of its pixels drawn (shiny, reflective), the paint behind through the rest
+    auto glassShare = [&](int* hits, int* paint, bool* matOk) {
+        int gx0, gy0, gx1, gy1;
+        win(vp, -0.8f, 0.5f, -4, &gx0, &gy0);
+        win(vp, -0.5f, 0.8f, -4, &gx1, &gy1);
+        *hits = *paint = 0;
+        *matOk = true;
+        unsigned char a[4], m[4];
+        for (int yy = gy0 < gy1 ? gy0 : gy1; yy <= (gy0 < gy1 ? gy1 : gy0); ++yy)
+            for (int xx = gx0; xx <= gx1; ++xx) {
+                px(gb, 0, xx, yy, a);
+                if (near3(a, 255, 255, 255, 3)) {
+                    ++*hits;
+                    px(gb, 2, xx, yy, m);
+                    *matOk = *matOk && near3(m, 153, 255, 0, 2);
+                } else if (near3(a, 255, 0, 0, 3)) {
+                    ++*paint;
+                }
+            }
+    };
+    int gHits, gPaint;
+    bool gMat;
+    glassShare(&gHits, &gPaint, &gMat);
+    float share = gHits / (float)(gHits + gPaint > 0 ? gHits + gPaint : 1);
+    CHECK(gHits + gPaint > 200 && fabsf(share - 0.25f) < 0.08f, "glass: %.0f%% of its pixels drawn (opacity 25%%), the paint behind the rest: %d + %d",
+          share * 100, gHits, gPaint);
+    CHECK(gMat, "its pixels shiny and reflective (the glass material 0.6 1 0 0)");
     win(vp, 0.65f, -0.65f, -4, &x, &y);
     px(gb, 0, x, y, p);
     CHECK(near3(p, 6, 161, 11, 6), "a cutout below alpha 0.5 is a hole (the texture behind): %d %d %d", p[0], p[1], p[2]);
@@ -283,6 +305,48 @@ int main() {
     // red albedo 1 * (0.2 + 1): 1 - exp(-1.2) = 0.70, gamma 1/2.2 -> 0.85, saturation 1.2 around the grey
     CHECK(p[0] > 200 && p[1] < 40 && p[2] < 40, "forward: lit red with the mesh renderer's curve: %d %d %d", p[0], p[1], p[2]);
     CHECK(glGetError() == GL_NO_ERROR, "no GL error (forward)");
+    {   // forward glass, the mesh unbent again: blended over the paint by its opacity; the target's alpha (luma) stays the paint's
+        Z[1] = -5;
+        glBindFramebuffer(GL_FRAMEBUFFER, fwd);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        CHECK(sbgl::begin(f, true, vp, vp, vp, light, 4), "forward again");
+        sbgl::drawSlot(f, 0, 0, d, c);
+        sbgl::end(f);
+        unsigned char q[4];
+        win(vp, -0.6f, 0.0f, -5, &x, &y);
+        px(fwd, 0, x, y, p);
+        win(vp, -0.65f, 0.65f, -4, &x, &y);
+        px(fwd, 0, x, y, q);
+        CHECK(q[0] > 200 && q[1] > 30 && q[1] < 110 && abs(q[3] - p[3]) <= 2, "forward glass: a quarter white over the red paint, luma kept: %d %d %d %d (paint %d %d %d %d)",
+              q[0], q[1], q[2], q[3], p[0], p[1], p[2], p[3]);
+    }
+    // a window that went (its deform group): drawn with its damaged material, or not at all
+    sb::DgSwitch sw = {0, 2, 2, -1};
+    uint8_t on = 1;
+    d.nDg = 1; d.nDgSwitch = 1; d.dgSwitch = &sw;
+    c.dgOn = &on;
+    for (int k = 0; k < 2; ++k) {
+        sw.damaged = k == 0 ? -1 : 1;
+        glBindFramebuffer(GL_FRAMEBUFFER, gb);
+        glDrawBuffers(5, bufs);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        CHECK(sbgl::begin(f, false, vp, vp, vp, nullptr, 5 + k), "deferred again");
+        sbgl::drawSlot(f, 0, 0, d, c);
+        sbgl::end(f);
+        glassShare(&gHits, &gPaint, &gMat);
+        win(vp, -0.65f, 0.65f, -4, &x, &y);
+        px(gb, 0, x, y, p);
+        printf("window gone, damaged material %d: %d triangles drawn, %d glass and %d paint pixels\n", sw.damaged, sbgl::gTris, gHits, gPaint);
+        if (k == 0) CHECK(gHits == 0 && gPaint > 200, "a shattered window is gone: %d glass pixels, %d paint", gHits, gPaint);
+        else CHECK(near3(p, 6, 161, 11, 6), "a cracked one drawn with its damaged material (the texture): %d %d %d", p[0], p[1], p[2]);
+    }
+    on = 0;
+    sw.damaged = -1;
+    CHECK(sb::matNow(d, c, 2) == 2 && sb::matNow(d, c, 1) == 1, "a whole window keeps its material");
+    c.dgOn = nullptr;
 
     if (failures) printf("%d soft-body GL checks failed\n", failures);
     else printf("soft-body GL: all checks passed\n");

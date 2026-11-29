@@ -54,6 +54,10 @@ test: all
 	# soft-body cars (native/softbody.h): a synthetic car, and SB_CAR settling, driving, steering, crashing
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody tools/test_softbody.cpp
 	$(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
+	# the soft-body cars' sounds (native/sb_audio.h): engine bands pitched and crossfaded, load, one-shots, pan,
+	# the limiter, the fade when frames stop, the decoder thread; under the address and undefined-behaviour sanitizers
+	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_sb_audio tools/test_sb_audio.cpp -lpthread
+	$(OUT)/test/test_sb_audio
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_snow tools/test_snow.cpp
 	$(OUT)/test/test_snow
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_mods tools/test_mods.cpp -lz

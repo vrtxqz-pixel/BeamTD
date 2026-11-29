@@ -584,6 +584,7 @@ def build_vehicle(db, main_name, config, log=None):
         beam['breakGroup'] = [g for g in (bg if isinstance(bg, list) else [bg]) if isinstance(g, str) and g]
         dg = row.get('deformGroup')
         beam['deformGroup'] = dg if isinstance(dg, str) else ''
+        beam['deformationTriggerRatio'] = num(row.get('deformationTriggerRatio'), 0.0)
         beam['disable'] = row.get('disableMeshBreaking') is True and False
         beam['part'] = row.get('partOrigin', '')
         v.beams.append(beam)
@@ -681,6 +682,8 @@ def build_vehicle(db, main_name, config, log=None):
               'pos': row.get('pos'), 'rot': row.get('rot'), 'scale': row.get('scale'),
               'nodeOffset': row.get('nodeOffset'), 'nodeMove': row.get('nodeMove'),
               'ignoreNodeOffset': row.get('ignoreNodeOffset') is True, 'deformGroup': row.get('deformGroup', ''),
+              'deformMaterialBase': row.get('deformMaterialBase', ''), 'deformMaterialDamaged': row.get('deformMaterialDamaged', ''),
+              'deformSound': row.get('deformSound', ''), 'deformVolume': num(row.get('deformVolume'), 1.0),
               'part': row.get('partOrigin', '')}
         v.flexbodies.append(fb)
 

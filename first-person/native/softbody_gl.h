@@ -40,7 +40,7 @@ int gDrawn, gTris;  // the last frame's (harness)
 
 struct Prog {
     GLuint p;
-    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, colour, base, paint;
+    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint;
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
 };
 Prog gDeferred, gForward;
@@ -83,25 +83,34 @@ void main() {
 }
 )";
 
-// The material: the texture (sRGB, so read linear) or the colour, glass darkened by its opacity
-// (the engine draws glass opaque), cutouts discarded, paint glossier than the trim around it.
+// The material: the texture (sRGB, so read linear) or the colour, cutouts discarded, paint glossier
+// than the trim around it. Glass (flag 1) is see-through by its opacity (alpha): the deferred pass
+// keeps that share of its pixels, a pattern that moves every frame, written to the albedo and material
+// only (drawSlot) so the engine's TAA blends them with what is behind; the forward pass blends it.
 #define SB_MATERIAL_GLSL R"(
 in vec3 vNormal;
 in vec2 vUv;
 in vec4 vCur, vOld;
 uniform sampler2D uTex;
-uniform int uHasTex, uFlags;
+uniform int uHasTex, uFlags, uFrame;
 uniform vec4 uColour, uBase, uPaint;
-void material(out vec3 albedo, out vec4 mat, out vec3 n) {
+const vec4 kGlassMat = vec4(0.6, 1.0, 0.0, 0.0);
+void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
     vec4 c = uHasTex != 0 ? texture(uTex, vUv) * vec4(pow(uColour.rgb, vec3(2.2)), uColour.a)
                           : vec4(pow(uColour.rgb, vec3(2.2)), uColour.a);
     if ((uFlags & 2) != 0 && c.a < 0.5) discard;
     albedo = c.rgb;
     mat = uBase;
-    if ((uFlags & 1) != 0) albedo *= c.a;
+    alpha = 1.0;
+    if ((uFlags & 1) != 0) { alpha = clamp(c.a, 0.0, 1.0); mat = kGlassMat; }
     else if ((uFlags & 4) != 0) mat = mix(uBase, uPaint, c.a);
     n = normalize(vNormal);
     if (!gl_FrontFacing) n = -n;
+}
+// interleaved gradient noise, its pattern moved every frame
+float dither() {
+    vec2 p = gl_FragCoord.xy + float(uFrame % 64) * vec2(5.588238);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 )"
 
@@ -114,7 +123,9 @@ layout(location=4) out vec4 outMotion;
 void main() {
     vec3 albedo, n;
     vec4 mat;
-    material(albedo, mat, n);
+    float alpha;
+    material(albedo, mat, n, alpha);
+    if (alpha < 1.0 && dither() >= alpha) discard;
     outColor = vec4(albedo, 1.0);
     outLight = vec4(0.0);
     outMaterial = mat;
@@ -123,7 +134,8 @@ void main() {
 }
 )";
 
-// The mesh renderer's own light and tone curve (its mesh and particle shaders).
+// The mesh renderer's own light and tone curve (its mesh and particle shaders). Its target's alpha
+// is the luma the anti-aliasing reads: glass is blended by its own alpha, which only weights the colour.
 const char* kFsForward = "#version 300 es\nprecision highp float;\nprecision highp int;\n" SB_MATERIAL_GLSL R"(
 uniform vec3 uAmbient, uLightColor, uLightDir;
 uniform float uExposure, uInvGamma, uLumaScale;
@@ -131,7 +143,8 @@ layout(location=0) out vec4 glFragColor;
 void main() {
     vec3 albedo, n;
     vec4 mat;
-    material(albedo, mat, n);
+    float alpha;
+    material(albedo, mat, n, alpha);
     float P = floor(100.0 / (2.2 * uInvGamma) + 0.5), I = uInvGamma, S = 1.2;
     if (P > 200.0) { I = 1.0 / (0.022 * floor(P / 256.0)); S = mod(P, 256.0) * 0.01; }
     vec3 J = uAmbient + uLightColor * max(dot(n, uLightDir), 0.0);
@@ -140,7 +153,7 @@ void main() {
     c = vec3(1.0) - exp(-c * uExposure);
     c = pow(c, vec3(I));
     c = mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, S);
-    glFragColor = vec4(c, L);
+    glFragColor = vec4(c, (uFlags & 1) != 0 ? alpha : L);
 }
 )";
 
@@ -192,6 +205,7 @@ inline bool makeProg(Prog& pr, const char* fs) {
     pr.tex = glGetUniformLocation(p, "uTex");
     pr.hasTex = glGetUniformLocation(p, "uHasTex");
     pr.flags = glGetUniformLocation(p, "uFlags");
+    pr.frame = glGetUniformLocation(p, "uFrame");
     pr.colour = glGetUniformLocation(p, "uColour");
     pr.base = glGetUniformLocation(p, "uBase");
     pr.paint = glGetUniformLocation(p, "uPaint");
@@ -521,8 +535,10 @@ inline void prepare(Saved& s) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
-// One car: its nodes texture on unit 1, each submesh with its material on unit 0.
-inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg) {
+// One car: its nodes texture on unit 1, each submesh with its material on unit 0: the opaque ones, or
+// (glass) its windows and lenses. A window or lens that has gone (sb::matNow, its deform group) draws
+// its damaged material instead, or nothing.
+inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, cg.nodes);
     glUniform1i(pr.nodes, 1);
@@ -533,7 +549,10 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
     glBindVertexArray(g.vao);
     for (int s = 0; s < d.nSub; ++s) {
         const sb::SubMesh& sm = d.subs[s];
-        const sb::MeshMat& m = d.mats[sm.mat];
+        int mi = sb::matNow(d, car, (int)sm.mat);
+        if (mi < 0) continue;
+        const sb::MeshMat& m = d.mats[mi];
+        if (((m.flags & sb::MAT_GLASS) != 0) != glass) continue;
         // as BeamNG: back faces culled unless the material is doubleSided (then the normal turns to
         // the viewer in the shader); a window's inner glass layer is not seen from outside
         if (m.flags & sb::MAT_TWO_SIDED) glDisable(GL_CULL_FACE);
@@ -574,6 +593,7 @@ inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, 
     glUniformMatrix4fv(f.pr->vp, 1, GL_FALSE, vp);
     glUniformMatrix4fv(f.pr->stableVp, 1, GL_FALSE, stable);
     glUniformMatrix4fv(f.pr->oldStableVp, 1, GL_FALSE, old);
+    glUniform1i(f.pr->frame, (GLint)(frame & 0x7fffffff));
     if (forward && light) {
         glUniform3fv(f.pr->ambient, 1, light);
         glUniform3fv(f.pr->lightColor, 1, light + 3);
@@ -592,7 +612,32 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
     const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};
     if (!visible(f.vp, l, h)) return;
     ++gDrawn;
-    drawCar(*f.pr, d, gDef[di], gCar[ci]);
+    drawCar(*f.pr, d, gDef[di], gCar[ci], c, false);
+    // the windows: blended over the forward target (luma kept), or dithered into the G-buffer's albedo
+    // and material only: a kept pixel keeps the depth, normal and motion of what is behind it, because
+    // the engine's TAA averages only taps on one surface plane (and clamps its history to them), so a
+    // pixel that brought the glass's own depth and normal stayed a visible dot next to the cabin's
+    const int nGb = f.saved.nDraw < 5 ? f.saved.nDraw : 5;
+    if (f.forward) {
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glDepthMask(GL_FALSE);
+    } else {
+        const GLenum surface[5] = {(GLenum)f.saved.draw[0], GL_NONE, nGb > 2 ? (GLenum)f.saved.draw[2] : GL_NONE, GL_NONE, GL_NONE};
+        glDrawBuffers(nGb, surface);
+        glDepthMask(GL_FALSE);
+    }
+    drawCar(*f.pr, d, gDef[di], gCar[ci], c, true);
+    if (f.forward) {
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    } else {
+        GLenum bufs[8];
+        for (int i = 0; i < f.saved.nDraw; ++i) bufs[i] = (GLenum)f.saved.draw[i];
+        glDrawBuffers(f.saved.nDraw, bufs);
+        glDepthMask(GL_TRUE);
+    }
     float corners[12], inner[2];
     if (gShadowOn && shadowQuad(c, corners, inner) && shadowProgram()) {
         // over what is drawn: multiplied into the albedo (the G-buffer's first target) or the colour
