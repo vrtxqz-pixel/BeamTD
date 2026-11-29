@@ -3639,7 +3639,7 @@ bool modStart(void* (*fn)(void*), char* arg, int state, int libN) {
 // normal installer the first time the game sees each build of them. A marker
 // (files/mods/.bundled-<id>-<size>) keeps a mod the player deleted deleted.
 AAssetManager* gAssetMgr;
-const char* const kBundledMods[] = {"russian-town-winter"};
+const char* const kBundledMods[] = {"russian-town-winter", "beamng-gridmap"};
 
 void bundledMarker(const char* files, const char* id, long size, char* out, size_t n) {
     snprintf(out, n, "%s/mods/.bundled-%s-%ld", files, id, size);
@@ -3668,25 +3668,35 @@ void* modBundledThread(void* arg) {
     return nullptr;
 }
 
-// Once per run, from FpMods: start installing the first bundled mod not seen yet.
+// From FpMods: start installing the next bundled mod not seen yet, one at a time. Each is tried
+// once a run (a failed one waits for the next start); the next starts once the Mods screen has
+// shown the last one's result (the job idle again).
 void maybeInstallBundled() {
     static bool done = false;
+    static unsigned tried = 0;
     if (done || !gAssetMgr) return;
     char files[400], asset[96], marker[600];
     if (!modFilesDir(files, sizeof files)) return;
-    done = true;
-    for (const char* id : kBundledMods) {
+    {
+        ModLock l;
+        if (gModJob.state != 0) return;
+    }
+    for (unsigned i = 0; i < sizeof kBundledMods / sizeof *kBundledMods; ++i) {
+        if (tried & (1u << i)) continue;
+        const char* id = kBundledMods[i];
         snprintf(asset, sizeof asset, "mods/%s.tdmod", id);
         AAsset* a = AAssetManager_open(gAssetMgr, asset, AASSET_MODE_STREAMING);
-        if (!a) continue;
+        if (!a) { tried |= 1u << i; continue; }
         long size = (long)AAsset_getLength(a);
         AAsset_close(a);
         bundledMarker(files, id, size, marker, sizeof marker);
         struct stat st;
-        if (stat(marker, &st) == 0) continue;
+        if (stat(marker, &st) == 0) { tried |= 1u << i; continue; }
         char* arg = strdup(id);
-        if (arg && modStart(modBundledThread, arg, 2, 0)) return;  // one at a time
+        if (arg && modStart(modBundledThread, arg, 2, 0)) tried |= 1u << i;
+        return;
     }
+    done = true;
 }
 
 // FpModInstall("picker") -> true when started: installs the file the Android

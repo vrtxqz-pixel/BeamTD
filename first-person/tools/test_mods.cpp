@@ -1,6 +1,7 @@
 // Desktop test of native/mods.h: good and malicious .tdmod archives.
 // Build: c++ -std=c++17 -Wall -Wextra -Werror -o test_mods tools/test_mods.cpp -lz
 #include "../native/mods.h"
+#include "bmap_writer.h"
 
 #include <string>
 #include <vector>
@@ -349,6 +350,58 @@ int main(int argc, char** argv) {
         memcpy(&raw[mid + 97], par, 16);
         std::string same = pack(raw);
         CHECK(installed(same) == same);
+    }
+
+    {
+        // Game 40: map.mesh, a BeamNG map (native/bmap.h) beside the scene. Installed into the mod's
+        // folder and read back whole first; a damaged one, a misnamed one, a missing one, or one in
+        // a mod that asks for an older game is refused.
+        BmapSpec sp;
+        sp.n = 9;
+        sp.h.assign(81, 0.5f);
+        const float wall[9] = {0, 0, 0, 0, 2, 0, 2, 0, 0};
+        sp.tris.assign(wall, wall + 9);
+        std::vector<uint8_t> bm = writeBmap(sp);
+        const std::string mesh(bm.begin(), bm.end());
+        const std::string head40 = "{\"format\":1,\"id\":\"beamng-gridmap\",\"name\":\"BeamNG Grid Map\",\"version\":\"1.0.0\",\"author\":\"a\",\"type\":\"map\",";
+        const std::string ok40 = head40 + "\"requires\":{\"game\":40},\"map\":{\"scene\":\"map/scene.bin\",\"mesh\":\"map/level.bmap\",\"category\":\"test\"}}";
+        tdmod::Manifest mm;
+        tdmod::Err ee;
+        bool okMesh = installBytes(zip({{"mod.json", ok40}, {"map/scene.bin", scene(), 0}, {"map/level.bmap", mesh}}), mm, ee);
+        if (!okMesh) printf("mesh install: %s\n", ee.msg);
+        CHECK(okMesh && !strcmp(mm.mesh, "map/level.bmap"));
+        std::string path = gDir + "/mods/beamng-gridmap/map/level.bmap", got;
+        FILE* mf = fopen(path.c_str(), "rb");
+        if (mf) { char b[4096]; size_t k; while ((k = fread(b, 1, sizeof b, mf)) > 0) got.append(b, k); fclose(mf); }
+        CHECK(got == mesh);
+        {
+            void* al = aligned_alloc(16, (got.size() + 15) & ~(size_t)15);
+            memcpy(al, got.data(), got.size());
+            bmap::Map back;
+            char why[160] = "";
+            CHECK(bmap::read((const uint8_t*)al, got.size(), back, why, sizeof why) && back.ter.n == 9 && back.col.nTri == 1);
+            bmap::release(back);
+            free(al);
+        }
+        tdmod::Installed list[8];
+        int n = tdmod::list(gDir.c_str(), list, 8);
+        bool listed = false;
+        for (int i = 0; i < n; ++i) listed = listed || (!strcmp(list[i].m.id, "beamng-gridmap") && !strcmp(list[i].m.mesh, "map/level.bmap"));
+        CHECK(listed);
+        CHECK(tdmod::removeMod(gDir.c_str(), "beamng-gridmap"));
+        std::string damaged = mesh.substr(0, mesh.size() - 40);
+        expectReject("damaged mesh", {{"mod.json", ok40}, {"map/scene.bin", scene(), 0}, {"map/level.bmap", damaged}}, "is damaged");
+        std::string wrongBytes = mesh;
+        wrongBytes[0] = 'X';
+        expectReject("not a mesh", {{"mod.json", ok40}, {"map/scene.bin", scene(), 0}, {"map/level.bmap", wrongBytes}}, "is damaged");
+        expectReject("mesh missing", {{"mod.json", ok40}, {"map/scene.bin", scene(), 0}}, "not in the archive");
+        const std::string old = head40 + "\"requires\":{\"game\":39},\"map\":{\"scene\":\"map/scene.bin\",\"mesh\":\"map/level.bmap\"}}";
+        expectReject("mesh with game 39", {{"mod.json", old}, {"map/scene.bin", scene(), 0}, {"map/level.bmap", mesh}}, "needs");
+        const std::string other = head40 + "\"requires\":{\"game\":40},\"map\":{\"scene\":\"map/scene.bin\",\"mesh\":\"map/other.bmap\"}}";
+        expectReject("mesh misnamed", {{"mod.json", other}, {"map/scene.bin", scene(), 0}, {"map/other.bmap", mesh}}, "not a file");
+        const std::string newer = head40 + "\"requires\":{\"game\":41},\"map\":{\"scene\":\"map/scene.bin\",\"mesh\":\"map/level.bmap\"}}";
+        expectReject("game 41", {{"mod.json", newer}, {"map/scene.bin", scene(), 0}, {"map/level.bmap", mesh}}, "newer");
+        CHECK(tdmod::kGameBuild == 40);
     }
 
     tdmod::removeTree(gDir.c_str());

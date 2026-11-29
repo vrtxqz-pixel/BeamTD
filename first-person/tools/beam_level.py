@@ -813,7 +813,11 @@ def write_mod(a, level, info, spawn, objs, step):
     xml = ('<scene version="5">\n'
            '  <environment template="sunny" sunDir="%.3f %.3f %.3f" fogColor="%.3f %.3f %.3f" fogParams="40 1500 0.9 2"/>\n'
            '  <spawnpoint pos="%.2f %.2f %.2f" rot="0 %.1f 0"/>\n'
-           '</scene>\n') % (sun[0], sun[1], sun[2], fog[0], fog[1], fog[2], pos[0], pos[1] + 0.2, pos[2], math.degrees(yaw))
+           # the engine's scene needs some voxels (convert-map refuses none): one 10 cm voxel, 3 m under the
+           # ground at the spawn, hidden by the BeamNG map and below anything the player stands on
+           '  <voxbox pos="%.2f %.2f %.2f" size="1 1 1" color="0.3 0.3 0.3"/>\n'
+           '</scene>\n') % (sun[0], sun[1], sun[2], fog[0], fog[1], fog[2], pos[0], pos[1] + 0.2, pos[2], math.degrees(yaw),
+                            pos[0], pos[1] - 3.0, pos[2])
     open(os.path.join(src, 'main.xml'), 'w').write(xml)
     r = subprocess.run([sys.executable, os.path.join(here, 'tdmod_pack.py'), 'convert-map', src, '-o', os.path.join(src, 'out'), '--no-floor',
                         '--spawn', '%.2f %.2f %.2f' % (pos[0], pos[1] + 0.2, pos[2])], capture_output=True, text=True)

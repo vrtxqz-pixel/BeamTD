@@ -3,9 +3,10 @@
 #include "textfit.lua"
 #include "spawn.lua"
 #include "sky.lua"
+#include "bmapview.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v77"
+FP_BUILD = "v78"
 
 function init()
 	villageColorSync()
@@ -46,7 +47,7 @@ function pauseMenu()
 		UiSound("hud/pause-off.ogg")
 	end
 	local visible = pauseMenuAlpha
-	if not paused then gSpawn.open = false gSky.open = false end
+	if not paused then gSpawn.open = false gSky.open = false gMapView.open = false end
 	if visible == 0 then return end
 
 	UiModalBegin()
@@ -63,6 +64,14 @@ function pauseMenu()
 	if gSky.open then
 		UiPush()
 			skyPanel()
+		UiPop()
+		UiModalEnd()
+		return
+	end
+	-- Ours: the Map panel (bmapview.lua), a BeamNG map's draw distance and detail, no blur either.
+	if gMapView.open then
+		UiPush()
+			mapViewPanel()
 		UiPop()
 		UiModalEnd()
 		return
@@ -133,6 +142,15 @@ function pauseMenu()
 				if UiTextButton("Sky", 200, bh) then
 					UiSound("common/click.ogg")
 					skyOpen()
+				end
+				UiTranslate(0, bh+space)
+			end
+
+			-- Ours: the Map panel (bmapview.lua), only while a BeamNG map is loaded.
+			if mapViewAvailable() then
+				if UiTextButton("Map", 200, bh) then
+					UiSound("common/click.ogg")
+					mapViewOpen()
 				end
 				UiTranslate(0, bh+space)
 			end

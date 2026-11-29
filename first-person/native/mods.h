@@ -887,6 +887,11 @@ inline bool install(const char* path, const char* files, Manifest& m, Err& e) {
             // Only the fixed names of allowedSize() get here; map/ is the one subfolder.
             if (isScene) pathf(p, sizeof p, "%s", sceneTmp);
             else pathf(p, sizeof p, "%s/%s", tmp, en.name);
+            if (!isScene && !strncmp(en.name, "map/", 4)) {  // map/level.bmap: its folder, with or without a directory entry
+                char sub[620];
+                pathf(sub, sizeof sub, "%s/map", tmp);
+                mkdir(sub, 0700);
+            }
             if (!writeFile(p, buf, en.usize)) ok = fail(e, "cannot write to the game's storage (full?)");
         }
         free(buf);
