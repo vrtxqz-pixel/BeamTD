@@ -180,7 +180,7 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_softbody.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/softbody "$(SB_CAR)"
 	# BMAP_MOD in the engine: its scene as the level, the map loaded, drawn into the G-buffer (detail levels,
 	# draw distance) and on the mesh renderer, stood on, SB_CAR settling and driving on it, Pause > Map
-	# played with a finger. No BMAP_MOD: skipped.
+	# played with a finger, the map loading with its level as the menu starts it. No BMAP_MOD: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/beammap "$(BMAP_MOD)" "$(SB_CAR)"
 
 .PHONY: all clean test engine-test entity-trace maps-test apk-assets render-test

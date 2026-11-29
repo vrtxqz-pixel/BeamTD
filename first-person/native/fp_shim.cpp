@@ -3384,11 +3384,18 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
 #include "bmap_glue.h"
 #include "softbody_glue.h"
 #include "daylight_glue.h"
+void modWeather(float snow, const char* id);  // FpModWeather, further down
 // The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, "bmap ..." for a BeamNG map,
-// anything else for the mods.
+// "modplay [id]" for the map the menu is about to start (as FpModWeather), anything else for the mods.
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
     if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
+    if (!strncmp(cmd, "modplay", 7) && (!cmd[7] || cmd[7] == ' ')) {
+        static char out[700];
+        modWeather(0, cmd[7] ? cmd + 8 : "");
+        snprintf(out, sizeof out, "next map mesh %s", bmapg::g.next[0] ? bmapg::g.next : "none");
+        return out;
+    }
     return !strncmp(cmd, "sb ", 3) ? sbg::debugCommand(cmd + 3) : modrt::debugCommand(cmd);
 }
 // The engine's line pass (shot tracers), every frame inside the 3D render with the scene's depth
@@ -3911,17 +3918,15 @@ int lua_FpModDelete(lua_State* L) {
     return 1;
 }
 // FpModWeather(snow[, id]): the map about to start (the menu passes a map mod's
-// snow and id, or 0 for every other map). The mod's mod.json gives its vehicles
-// and solid base, applied when the level loads (drv::applyLevel).
-int lua_FpModWeather(lua_State* L) {
-    float a = (float)l_tonumber(L, 1);
+// snow and id, or 0 for every other map). The mod's mod.json gives its vehicles,
+// solid base and BeamNG mesh, applied when the level loads (drv::applyLevel).
+void modWeather(float a, const char* id) {
     gSnowAmount = a > 0 && a <= 1 ? a : 0;
     gSnowCarry = 0;
     drv::gNextMod = drv::ModLevel();
     drv::gNextFresh = true;
     drv::gModBodies = 0;
     bmapg::setNext("");
-    const char* id = argStr(L, 2);
     char files[400], path[700];
     if (tdmod::idOk(id) && modFilesDir(files, sizeof files)) {
         snprintf(path, sizeof path, "%s/mods/%s/mod.json", files, id);
@@ -3946,6 +3951,9 @@ int lua_FpModWeather(lua_State* L) {
             LOG("map mod %s: mod.json not read (%s)", id, e.msg);
         }
     }
+}
+int lua_FpModWeather(lua_State* L) {
+    modWeather((float)l_tonumber(L, 1), argStr(L, 2));
     return 0;
 }
 

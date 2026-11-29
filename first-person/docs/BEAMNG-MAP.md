@@ -83,8 +83,10 @@ make test SB_CAR=hatch.sbc BMAP_MOD=gridmap-mod   # adds the real level to the m
 - `tools/test_mods.cpp`: a game-40 map mod installed and read back; `tools/test_hud.lua`: Pause > Map.
 - `make render-test SB_CAR=... BMAP_MOD=...` runs `tools/harness/rh_beammap.py` in the real x86_64
   engine: the mod's scene as the level, the map drawn (deferred and VeryLow), stood on (terrain and a
-  structure), the draw distance and detail, the car settling, driving and braking on it, and Pause >
-  Map played with a finger.
+  structure), the draw distance and detail, the car settling, driving and braking on it, Pause > Map
+  played with a finger, and the player's way in: the installed mod announced as the menu does
+  (`FpModWeather`), its level loaded by the engine and the map with it, kept on a restart, gone when
+  another map starts.
 
 ## Limits
 

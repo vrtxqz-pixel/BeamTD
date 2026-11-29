@@ -3,10 +3,13 @@ own near-empty scene as the level, its map/level.bmap loaded by native/bmap_glue
 the game does when the mod's level starts), drawn into the engine's G-buffer with BeamNG's detail
 levels and the draw distance, and solid: the player stands on its terrain and on a structure, a
 soft-body car spawned on it settles, drives and stays on top; then the mesh renderer (Graphics VeryLow)
-draws it forward. Frames go to <out-dir>/*/ as PPM (and PNG when Pillow is there).
+draws it forward; Pause > Map is played with a finger; and the player's way in: the installed mod
+announced as the menu does (FpModWeather), its level loaded by the engine, the map with it. Frames go
+to <out-dir>/*/ as PPM (and PNG when Pillow is there).
   rh_beammap.py <render_run> <shim.so> <assets> <assets at Graphics VeryLow> <out-dir> <mod folder> [car.sbc]
 <mod folder>: beam_level.py --mod output (mod.json, map/scene.bin, map/level.bmap); BeamNG's data is not
 in git, so without it the test is skipped."""
+import json
 import os
 import re
 import shutil
@@ -99,7 +102,7 @@ def stat(log, frame):
     if not m:
         return None
     g = m.groups()
-    return dict(map=g[0], inst=int(g[2]), tris=int(g[3]), draws=int(g[4]), chunks=int(g[5]), tertris=int(g[6]), upload=float(g[7]),
+    return dict(map=g[0], gen=int(g[1]), inst=int(g[2]), tris=int(g[3]), draws=int(g[4]), chunks=int(g[5]), tertris=int(g[6]), upload=float(g[7]),
                 dist=float(g[8]), detail=float(g[9]), gpu=int(g[10]), err=g[11])
 
 
@@ -202,5 +205,31 @@ check(p150 and p150['dist'] == 250 and p150['detail'] == 2 and saved == ['250', 
       'Back, then playing on: the setting holds and is saved (%s)' % ' '.join(saved))
 shots = [p for p in re.findall(r'render_run: saved (\S+)', log) if os.path.exists(p)]
 check(len(shots) == 4, 'panel: %d frames saved (the pause menu, the panel, its choices, the menu again)' % len(shots))
+
+# The player's way in, Play > the map: the mod as the installer leaves it (files/mods/<id>/), the menu
+# announcing it (FpModWeather; the harness's "modplay"), the engine loading its level: the map comes
+# with it, no "bmap load". A restart keeps it; another map started from the menu drops it.
+mid = json.load(open(os.path.join(modfolder, 'mod.json')))['id']
+inst = os.path.join(files, 'mods', mid)
+shutil.rmtree(inst, ignore_errors=True)
+os.makedirs(os.path.join(inst, 'map'))
+shutil.copy(os.path.join(modfolder, 'mod.json'), inst)
+shutil.copy(mesh, os.path.join(inst, 'map', 'level.bmap'))
+installed = os.path.join(inst, 'map', 'level.bmap')
+rc, log = run('play', level_assets(assets, 'fp'), ['+2 bmap stat', '+3 modplay ' + mid, '+40 bmap stat', '+40 player', '+41 sky view 180 -3',
+                                                   '+60 shot', '+100 bmap stat', '+101 modplay', '+140 bmap stat', '+141 end'],
+              touch=[(8, 'cmd game.startmission beammap'), (72, 'cmd game.startmission beammap'), (106, 'cmd game.startmission test')])
+q2, q40, q100, q140 = stat(log, 2), stat(log, 40), stat(log, 100), stat(log, 140)
+check(rc == 0 and q2 and q2['map'] == 'none', 'play: started without the menu, no map (%s)' % (q2 and q2['map']))
+check(mod(log, 3, 'modplay').endswith(installed), 'the menu announces the mod: %s' % mod(log, 3, 'modplay')[-60:])
+check(q40 and q40['map'] == installed and q40['inst'] > 0 and q40['err'] == '-',
+      'its level loads and the map with it: %s' % (q40 and '%s, %d instances' % (os.path.basename(os.path.dirname(os.path.dirname(q40['map']))), q40['inst'])))
+pp = nums(mod(log, 40, 'player'), 'feet', 3)
+check(pp is not None and abs(pp[1]) < 0.3, 'the player stands on it at the spawn: feet %s' % (pp and '%.2f' % pp[1]))
+check(q100 and q100['map'] == installed and q40 and q100['gen'] == q40['gen'], 'a restart keeps it, not read again (load %s, %s)' % (
+    q40 and q40['gen'], q100 and q100['gen']))
+check(mod(log, 101, 'modplay').endswith('none') and q140 and q140['map'] == 'none', 'another map from the menu: the BeamNG map is gone (%s)' % (
+    q140 and q140['map']))
+shutil.rmtree(inst, ignore_errors=True)
 print('rh_beammap: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)
