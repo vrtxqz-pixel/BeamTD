@@ -79,6 +79,50 @@ Converted cars and BeamNG's data are never kept in git.
   the level (or another soft-body car) would be inside it more than 12 cm above the tyres; the Spawn
   panel tries a few spots around the one in front of the player.
 
+## Glass and sounds (v76)
+
+- **Glass.** BeamNG's translucent window materials are drawn as glass: on Graphics VeryLow alpha
+  blended; in the G-buffer dithered by their opacity (a pattern that changes every frame) into the
+  albedo and material only, so each kept pixel keeps the depth, normal and motion of what is behind
+  it and the engine's TAA, which blends a pixel with its history only within its neighbours' range,
+  averages the glass and the cabin behind it. Glass that wrote its own depth and normal stayed a
+  visible mesh of dots (the first v76 build; measured in the engine harness: the door window's
+  local contrast 9.4 with its glass, 5.7 now, 4.4 with the window gone). Each car draws its opaque
+  parts, then its glass. The converter keeps each flexbody's `deformGroup`, `deformMaterialBase` /
+  `deformMaterialDamaged`, `deformSound` and `deformVolume`, and each beam's
+  `deformationTriggerRatio` (the `DFG1` section: per group its switched materials, keyed
+  `material@group`, and its trigger beams). A group goes as in BeamNG's `beamstate.lua`: when any
+  of its trigger beams has stretched or shortened past its ratio from its length at spawn, or has
+  broken. Then each of its materials switches to the damaged one or disappears: the windshield shows
+  BeamNG's cracked glass (its `*_windshield_dmg` crack meshes, hidden until then), side windows and
+  lamp lenses fall out in shards (engine particles that bounce: 36 for a window, 12 for a lens), and
+  the group's glass sound plays.
+- **Sounds** (the optional `SND1` section, `beam_convert.py --audio gameengine.zip`;
+  `tools/beam_audio.py` reads BeamNG's FMOD Studio banks: the event paths, the events' instruments
+  and crossfade curves, the FSB5 audio in Vorbis, PCM16 and FADPCM). The engine is BeamNG's: its
+  `soundConfig` (engine, the muffled or open variant by `intakeMuffling`) and `soundConfigExhaust`
+  (open) layers at their `mainGain`, each a set of rpm bands, a recording per reference rpm on and
+  off load, faded in and out over BeamNG's rpm ranges with their trims; the starter is the
+  `starterSample` event's recording at `starterVolume`; crashes are the metal impacts of BeamNG's
+  `vehicle_part_break` event by size (very small to very large), its low thump for big hits and the
+  shrapnel of parts breaking off; each `deformSound` event gives a glass set (all of its takes: in
+  0.21 every glass event holds the same 12 side-window recordings). Samples are Ogg Vorbis at
+  32 kHz (the Covet: 100 samples, 2.3 MB, 51 bands).
+- **The mixer** (`native/sb_audio.h`). The engine plays clips by name with a volume only, so the cars
+  bring their own mixer, added to each block `Audio::mixInto` fills on the audio thread (44.1 kHz
+  stereo), at the player's sound volume (`Audio::setVolumes`). The Ogg samples are decoded by the
+  engine's own `stb_vorbis` on a thread when a car model is first spawned. Each band plays pitched by
+  rpm / reference rpm, its gain eased over a block; one-shots go through a lock-free queue to 24
+  voices, a little higher or lower each time, attenuated past a few metres and panned to the
+  camera; everything fades out within 0.2 s when the game stops drawing (pause, background). Our part
+  is passed unchanged up to half scale and saturates smoothly above (several crash voices at once
+  reached full scale alone), and the sum with the game's own sounds is held at full scale.
+- **When they play** (`sounds()` in `native/softbody_glue.h`). The engine runs while the car is
+  driven: the starter first, the engine catching 0.6 s later; rpm from the drivetrain, load from the
+  throttle (at idle the on-load bands). A crash's size is how fast the car bends (metres of plastic
+  change a second over all its beams: 0.15, 0.6, 2, 6 and 16 for the five sizes), the thump with the
+  two largest, shrapnel when six or more beams break in a frame.
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the
@@ -95,6 +139,11 @@ Converted cars and BeamNG's data are never kept in git.
    `--config` picks a `.pc` configuration (default: the vehicle's default), `--paint` one of its
    colours. The Covet takes about 15 s and makes 8.7 MB (54k triangles, 6.3 MB of textures); the
    report lists every material, its texture size and how far the binding is from the mesh.
+   `--audio <gameengine.zip>` (from the same BeamNG data, about 400 MB) adds BeamNG's sounds (the
+   Covet: 14.1 MB, 25 s); it needs ffmpeg with libvorbis, and for the Vorbis samples the `fsb5`
+   package (`pip install fsb5`) with the libvorbis and libogg libraries (Debian/Ubuntu `libvorbis0a`,
+   `libogg0`). `python3 tools/beam_audio.py gameengine.zip bands I4_2_engine` lists an engine's
+   bands; `event`, `list` and `wav` show an event's samples, the sample names and one sample.
 3. Either bundle it into the APK (`make apk-assets SOFTBODY_CARS="hatch.sbc ..."`, listed in
    `softbody/cars.txt`), or copy the `.sbc` to the app's `files/softbody/` folder on the phone.
    Cars converted before version 2 (voxels) are refused with a message to convert them again. Cars
@@ -122,11 +171,21 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   into another at about 30 km/h, and a car on full throttle into a wall stays on the ground and backs
   away. Without `SB_CAR` the real-car checks are skipped.
   `rh_softbody.py` times its steps from the level's first physics step (render_run's `+<n>` script
-  lines): the mesh renderer's level takes over 100 frames to load in the harness.
+  lines): the mesh renderer's level takes over 100 frames to load in the harness. With a car
+  converted with `--audio`, the wall crash is also heard (its mix in `collide/wall-crash.wav`) and a
+  fourth run checks the glass and sounds: every window whole after spawning and silent while parked,
+  the starter then the idling engine, the windshield cracked and the door windows shattered with their
+  glass sounds (`glass/*.ppm`, `starter.wav`, `engine.wav`, `windshield.wav`, `doorglass.wav`).
+  `tools/test_sb_audio.cpp` checks the mixer on its own under ASan and UBSan.
+- `tools/beam_audio.py` was checked against BeamNG 0.21's banks with two independent readers: all
+  6,148 FSB5 sample headers agree with python-fsb5, and every sample the three cars use decodes like
+  vgmstream's (284 Vorbis within 2 of 32768; 90 FADPCM samples checked as well, identical).
 - Harness commands through `fp_debug_mod("sb ...")`: `spawn`, `stat [i]` (with `drawn` cars and
   `tris` of the last frame, the steering command, car-to-car contacts and the node box),
   `drive t s [b] [car]`, `enter`, `face x z` (the player looks at that point), `boom`, `boomat`,
-  `shadow 0|1`, `grid`, `dumpgrid`.
+  `shadow 0|1`, `grid`, `dumpgrid`, `glass [i]` (each deform group, 1 when gone), `break <group> [i]`
+  (as if its trigger beams had gone), `audio [ms] [file.wav]` (the cars' mix rendered: the harness has
+  no audio device).
 - A level's ground as the game samples it can be replayed on the desktop:
   `sb dumpgrid x0 y0 z0 x1 y1 z1 file` in the harness, then
   `SB_GRID=file SB_AT="x ground z yaw" SB_INPUTS="50:1,0,0" [SB_CARVE=1] build/test/test_softbody car.sbc`.
@@ -142,7 +201,19 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   Drawing is 54k-80k triangles per car. Phone cost is untested.
 - The car casts only its contact shadow (it is not in the voxel shadow volume); the ground under it
   is darkened on a plane through its tyres, so on a step or a slope's edge the patch can float or be
-  cut off. Glass is opaque (as the engine's own glass): the cabin is not seen through the windows.
+  cut off. Since v76 the windows are see-through glass (before, opaque as the engine's own glass).
+- Glass can need harder crashes than in BeamNG: this physics crumples less, so BeamNG's trigger ratios
+  are reached later. Desktop wall crashes (`test_softbody`): at 50 km/h the Covet loses its headlights
+  (its windshield's beams reach 44 % of their ratio), the Pessima its headlights and windshield, the
+  D-Series its windshield; at 90 km/h the Covet's and Pessima's windshields crack and their front door
+  windows shatter, the D-Series loses its windshield and rear window. BeamNG's ratios are kept as
+  they are.
+- The D-Series' lamps do not break: its 0.21 data names lamp materials (`gavril_lights`,
+  `pickup_glass`) that its lamp meshes do not have (`gavril_highbeam`, `pickup_lowbeamglass`, ...),
+  and a material switches only where the names match. Its windows do.
+- Sounds: the engine is heard from outside the car (no cabin filter, reverb, occlusion or Doppler);
+  of BeamNG's engine event parameters only rpm and load are played (no turbo, transmission, wind or
+  tyre sounds); the intake's muffled and open variants are not crossfaded, the car picks one.
 - Holding GAS with full steering into a wall after a crash can make a few crushed nodes jitter
   (bounded, the car stays together).
 - Converted and tested (desktop and engine harness, default configuration each): the Ibishu Covet

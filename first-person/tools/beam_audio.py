@@ -249,7 +249,7 @@ def encode_ogg(pcm, rate, out_rate=32000, quality=3):
 # ---- the sounds -------------------------------------------------------------------------------
 class AudioSource:
     """BeamNG's vehicle audio. path is gameengine.zip or a folder with the same tree; banks load when
-    first needed. Safe to use from several threads once names() has been called."""
+    first needed, into caches that are not filled thread-safely (the converter uses one thread)."""
 
     def __init__(self, path):
         self.files = _Files(path)

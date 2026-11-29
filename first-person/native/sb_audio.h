@@ -244,6 +244,16 @@ inline void startShots() {
 }
 
 // After the engine mixed its own sounds into out (frames of stereo int16).
+// Our part (x: 1 = full scale) as is up to half scale, then saturating smoothly towards full scale:
+// a big crash stacks several voices (the Covet's 50 km/h wall crash peaked at 99.5 % alone), which
+// would otherwise clip hard against the game's own sounds.
+inline float limit(float x) {
+    const float k = 0.5f;
+    float a = fabsf(x);
+    if (a <= k) return x;
+    float y = k + (1 - k) * tanhf((a - k) / (1 - k));
+    return x < 0 ? -y : y;
+}
 inline void mix(short* out, int frames) {
     ++gBlocks;
     startShots();
@@ -267,10 +277,10 @@ inline void mix(short* out, int frames) {
             }
             v.pos = pos;
         }
-        float g = kMaster * gVolume * gLevel * 32767.0f;
+        float g = kMaster * gVolume * gLevel;
         short* o = out + 2 * at;
         for (int i = 0; i < 2 * n; ++i) {
-            float v = o[i] + gMix[i] * g;
+            float v = o[i] + limit(gMix[i] * g) * 32767.0f;
             if (v > 32767) v = 32767, ++gClipped;
             if (v < -32768) v = -32768, ++gClipped;
             o[i] = (short)v;

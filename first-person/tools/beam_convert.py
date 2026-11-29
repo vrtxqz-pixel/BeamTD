@@ -249,7 +249,9 @@ def sound_section(path, v, step, per_set=6):
     for fb in v.flexbodies:
         ev = fb.get('deformSound')
         if isinstance(ev, str) and ev and ev not in set_of_event:
-            names = src.event_samples(ev)[:per_set]
+            # all of the event's takes: its multi-instrument picks one at random (the 0.21 glass events
+            # each hold the same 12 side-window recordings)
+            names = src.event_samples(ev)[:16]
             if names:
                 set_of_event[ev] = len(sets)
                 sets.append(('glass%d' % len(set_of_event), 1.0, [sample(n) for n in names]))

@@ -85,8 +85,8 @@ void main() {
 
 // The material: the texture (sRGB, so read linear) or the colour, cutouts discarded, paint glossier
 // than the trim around it. Glass (flag 1) is see-through by its opacity (alpha): the deferred pass
-// keeps that share of its pixels, a pattern that moves every frame (the engine's TAA blends it, as it
-// does the engine's own dithered particles), shiny and reflective; the forward pass blends it.
+// keeps that share of its pixels, a pattern that moves every frame, written to the albedo and material
+// only (drawSlot) so the engine's TAA blends them with what is behind; the forward pass blends it.
 #define SB_MATERIAL_GLSL R"(
 in vec3 vNormal;
 in vec2 vUv;
@@ -613,16 +613,29 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
     if (!visible(f.vp, l, h)) return;
     ++gDrawn;
     drawCar(*f.pr, d, gDef[di], gCar[ci], c, false);
-    // the windows: dithered into the G-buffer, or blended over the forward target (luma kept)
+    // the windows: blended over the forward target (luma kept), or dithered into the G-buffer's albedo
+    // and material only: a kept pixel keeps the depth, normal and motion of what is behind it, because
+    // the engine's TAA averages only taps on one surface plane (and clamps its history to them), so a
+    // pixel that brought the glass's own depth and normal stayed a visible dot next to the cabin's
+    const int nGb = f.saved.nDraw < 5 ? f.saved.nDraw : 5;
     if (f.forward) {
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         glDepthMask(GL_FALSE);
+    } else {
+        const GLenum surface[5] = {(GLenum)f.saved.draw[0], GL_NONE, nGb > 2 ? (GLenum)f.saved.draw[2] : GL_NONE, GL_NONE, GL_NONE};
+        glDrawBuffers(nGb, surface);
+        glDepthMask(GL_FALSE);
     }
     drawCar(*f.pr, d, gDef[di], gCar[ci], c, true);
     if (f.forward) {
         glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    } else {
+        GLenum bufs[8];
+        for (int i = 0; i < f.saved.nDraw; ++i) bufs[i] = (GLenum)f.saved.draw[i];
+        glDrawBuffers(f.saved.nDraw, bufs);
         glDepthMask(GL_TRUE);
     }
     float corners[12], inner[2];

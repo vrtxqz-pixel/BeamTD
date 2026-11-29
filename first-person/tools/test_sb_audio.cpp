@@ -125,13 +125,26 @@ int main() {
     snprintf(line, sizeof line, "and ends (rms %.1f)", rms(gOut, 4096, 1));
     check(rms(gOut, 4096, 1) < 1, line);
 
-    // saturation: a full-scale one-shot far too loud is clipped, not wrapped
+    // saturation: a full-scale one-shot far too loud is limited below full scale, not wrapped or clipped
     long clipped = sba::gClipped;
     sba::play(shot, 40, 40);
     run(2048);
     short lo = 0;
     for (int i = 0; i < 2 * 2048; ++i) lo = gOut[i] < lo ? gOut[i] : lo;
-    check(sba::gClipped > clipped && lo == -32768, "too loud: held at full scale");
+    snprintf(line, sizeof line, "too loud: limited just below full scale (lowest %d)", lo);
+    check(sba::gClipped == clipped && lo < -30000 && lo > -32768, line);
+    // the limit is gentle: half scale and below pass unchanged, and nothing goes beyond full scale
+    check(sba::limit(0.5f) == 0.5f && sba::limit(-0.25f) == -0.25f && sba::limit(0.75f) < 0.75f && sba::limit(8.0f) <= 1.0f &&
+          sba::limit(-8.0f) >= -1.0f, "the limiter leaves half scale alone and never goes beyond full scale");
+    run(8192);
+    // over a loud game mix the sum is held at full scale, not wrapped
+    sba::play(shot, 40, 40);
+    for (int i = 0; i < 2 * 1024; ++i) gOut[i] = -20000;
+    __atomic_store_n(&sba::gFade, 0, __ATOMIC_RELAXED);
+    sba::mix(gOut, 1024);
+    lo = 0;
+    for (int i = 0; i < 2 * 1024; ++i) lo = gOut[i] < lo ? gOut[i] : lo;
+    check(sba::gClipped > clipped && lo == -32768, "over a loud game mix: held at full scale");
     run(8192);
 
     // the game stops sending frames (pause, background): faded out within a few blocks

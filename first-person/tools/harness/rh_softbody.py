@@ -257,8 +257,8 @@ if eng and 'samples 0 ' not in aud[0][1]:  # a car converted with --audio
 # their deform groups ("sb break": as if their beams had gone), with BeamNG's glass sounds; the engine
 # started by BeamNG's starter and heard while the autopilot drives
 glass = lines([
-    (20, 'tp 17.8 1.6 -19.6'),
-    (25, 'sb spawn %s 21 1.6 -20 3.14159' % name),     # car 0, facing +z, its left side to the camera
+    (20, 'tp 19.3 1.6 -16.2'),                         # the street at its front left (x 17.8 is inside a house)
+    (25, 'sb spawn %s 21 1.6 -20 3.14159' % name),     # car 0, facing +z: its windshield and left door window to the camera
     (40, 'sb face 21 -20'), (41, 'sb glass 0'), (42, 'sb audio 300'),
     (70, 'sb audio 300'),                              # every sample decoded by now
     (75, 'sb drive 0 0 1'),                            # the autopilot holds it: the engine starts, the camera stays

@@ -1,4 +1,20 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76 below)
+
+## v76: glass and BeamNG sounds (draft release FIRSTPERSON_BETA76, draft PR stacked on v75's)
+- The user, after v75: "make the windows on the cars actually glass and can breaks or cracks with
+  beamng own textures, also crashes have beamng sfx, cars have engine sounds". How it works:
+  `docs/SOFTBODY.md`, "Glass and sounds (v76)". Converter sections `DFG1` (deform groups) and `SND1`
+  (`--audio gameengine.zip`, read by `tools/beam_audio.py`); runtime `native/sb_audio.h` and
+  `sounds()` / `deformGroups()`; harness `sb glass`, `sb break`, `sb audio`.
+- Found in the engine harness: the libc stand-ins must be regenerated after the shim imports new libc
+  symbols (`pthread_attr_destroy`, `tanhf`: dlopen failed); dithered glass that wrote its own depth
+  and normal never blended under the engine's TAA (it now writes albedo and material only); the
+  50 km/h wall crash peaked at 99.5 % of full scale from our mix alone (soft limiter).
+- Results for all three cars: `test_softbody` (desktop glass thresholds per car in `docs/SOFTBODY.md`,
+  Limitations), `rh_softbody.py` 50 of 50 checks each (with the glass and sound run), `test_sb_audio`
+  20 checks under ASan/UBSan, `beam_audio.py` checked against python-fsb5 and vgmstream.
+- Open: the phone test; glass needs harder crashes than BeamNG for the Covet (ask the user before
+  changing BeamNG's trigger ratios); the D-Series' lamps do not break (its data's material names).
 
 ## Where things are
 - Repo `vrtxqz-pixel/BeamTD` (private). v74 is on branch `hoplite/samos-51de298e`: v73 (`4cccb9d`),
@@ -149,6 +165,9 @@ other, and the player walked through them; then "the steering speed too slow". P
   archive, a few minutes), unzip each into its own folder, then
   `python3 tools/beam_convert.py --root <car folder> --root <common folder> --vehicle hatch -o hatch.sbc
   --report hatch.json` (15-30 s a car). `.sbc` files never go into git or the skill ZIP.
+- Sounds (v76): also extract `gamedata/gameengine.zip` (BeamNG's FMOD banks) and add `--audio
+  gameengine.zip` (about 25-35 s a car); needs apt `ffmpeg libvorbis0a libogg0` and pip `fsb5`.
+  Captured mixes (`sb audio ... file.wav`) hold BeamNG's audio: keep them out of git and the ZIP.
 - `make all`; full tests: hard-link `/tmp/apk/x` to another folder, move `/tmp/apk/x/classes.dex`
   aside (it is the already-patched DEX, so test_picker_dex's "unchanged" comparison would fail), then
   `make -i test APK_DIR=<copy> SB_CAR=<hatch.sbc>` and read the log for errors (`-i`: the known
