@@ -56,6 +56,7 @@
 #include "scene_meta.h"
 #include "grab.h"
 #include "start_guard.h"
+#include "sb_audio.h"
 struct lua_State;
 typedef int (*lua_CFunction)(lua_State*);
 typedef double lua_Number;
@@ -1749,6 +1750,21 @@ const char* const kWarmSounds[] = {
 void h_playSound(void* audio, const LcxxString* path, float volume) {
     gAudio = audio;
     o_playSound(audio, path, volume);
+}
+
+// The soft-body cars' own sounds (native/sb_audio.h), added to every block the engine mixes on its
+// audio thread, at the player's sound volume.
+typedef void (*MixIntoFn)(void* audio, short* out, int frames);
+MixIntoFn o_mixInto;
+void h_mixInto(void* audio, short* out, int frames) {
+    o_mixInto(audio, out, frames);
+    if (out && frames > 0) sba::mix(out, frames);
+}
+typedef void (*SetVolumesFn)(void* audio, float music, float sound);
+SetVolumesFn o_setVolumes;
+void h_setVolumes(void* audio, float music, float sound) {
+    sba::gVolume = sound >= 0 && sound <= 4 ? sound : 1.0f;
+    o_setVolumes(audio, music, sound);
 }
 
 void warmSounds() {
@@ -4098,6 +4114,7 @@ __attribute__((constructor)) void init() {
     sym(core, "_ZNK7Physics10velocityAtEiRK4Vec3", drv::gApi.velAt);
     sym(core, "_ZN7Physics12applyImpulseERK9SceneDataiRK4Vec3S5_f", drv::gApi.impulse);
     sym(core, "_ZN7Physics8wakeBodyEi", drv::gApi.wake);
+    sym(core, "stb_vorbis_decode_memory", sba::gDecode);  // the soft-body cars' sounds (sb_audio.h)
     sym(core, "_ZN12ShadowVolume12updateRegionERK9SceneDataRK4Vec3S5_", e_updateRegion);
     sym(core, "_Z17closestShapeVoxelRK9SceneDataRK13ShapeInstanceRK4Vec3fPf", e_closestVoxel);
     sym(core, "_ZN9ShapeGrid5buildERK9SceneDataf", drv::gApi.gridBuild);
@@ -4192,6 +4209,8 @@ __attribute__((constructor)) void init() {
         {"_ZN3App12applyImpactsERKNSt6__ndk16vectorI6ImpactNS0_9allocatorIS2_EEEE", (void*)h_applyImpacts, (void**)&o_applyImpacts},
         {"_ZN3App12guardedCarveERK4Vec3fffibRi", (void*)h_guardedCarve, (void**)&o_guardedCarve},
         {"_ZN5Audio9playSoundERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEf", (void*)h_playSound, (void**)&o_playSound},
+        {"_ZN5Audio7mixIntoEPsi", (void*)h_mixInto, (void**)&o_mixInto},
+        {"_ZN5Audio10setVolumesEff", (void*)h_setVolumes, (void**)&o_setVolumes},
         {"_ZN3App14stepFireSystemEv", (void*)h_stepFire, (void**)&o_stepFire},
         {"_ZN3App7explodeERK4Vec3f", (void*)h_explode, (void**)&o_explode},
         {"_ZN11SkyRenderer4loadERK9SceneData", (void*)h_skyLoad, (void**)&o_skyLoad},

@@ -404,6 +404,14 @@ static void testReal(const char* path, const char* ppm) {
     float yaw = atan2f(sb::cross(f0, c.fwd).y, sb::dot(f0, c.fwd));
     printf("steer left 1.5 s: heading change %.1f deg, speed %.1f km/h\n", yaw * 57.3f, c.speed * 3.6f);
     CHECK(fabsf(yaw) > 0.2f, "steers: %.2f rad", yaw);
+    // windows and lenses (DFG1): parking, 0-80 km/h and full lock leave every one whole
+    {
+        int gone = 0;
+        for (int g = 0; g < d.nDg; ++g)
+            if (c.dgOn[g]) { ++gone; printf("  deform group %s went while driving\n", d.dg[g].name); }
+        printf("deform groups: %d (%d switched materials, %d trigger beams), gone while driving %d\n", d.nDg, d.nDgSwitch, d.nDgTrig, gone);
+        CHECK(gone == 0, "no window or lens breaks from driving: %d", gone);
+    }
     sb::carFree(c);
     // crash: 50 km/h into the wall at z = -25
     tw.build(25);
@@ -429,6 +437,52 @@ static void testReal(const char* path, const char* ppm) {
     printf("mesh after the crash: %.3f m long (was %.3f), front at z %.3f\n", len1, len0, front);
     CHECK(len1 < len0 - 0.05f, "the mesh crumples with the nodes: %.3f -> %.3f m", len0, len1);
     CHECK(front > -25.15f, "the bumper's mesh stops at the wall: front z %.3f", front);
+    if (d.nDg) {  // the crash breaks the windshield (cracked) and the headlights; their materials switch
+        char went[512] = "";
+        int windshield = -1, gone = 0, switched = 0;
+        for (int g = 0; g < d.nDg; ++g) {
+            if (!strcmp(d.dg[g].name, "windshield_break")) windshield = g;
+            if (k.dgOn[g]) {
+                ++gone;
+                snprintf(went + strlen(went), sizeof went - strlen(went), " %s", d.dg[g].name);
+            }
+        }
+        for (int s = 0; s < d.nDgSwitch; ++s)
+            if (k.dgOn[d.dgSwitch[s].group] && sb::matNow(d, k, d.dgSwitch[s].mat) == d.dgSwitch[s].damaged) ++switched;
+        printf("crash: %d of %d deform groups went (%s), %d materials switched, %d events\n", gone, d.nDg, went, switched, k.nDgEvents);
+        for (int g = 0; g < d.nDg; ++g) {  // how near each group came: its trigger beams' plastic change over their ratio
+            float most = 0, ratio = 0;
+            int n = 0;
+            for (int t = 0; t < d.nDgTrig; ++t) {
+                const sb::DgTrigger& tr = d.dgTrig[t];
+                if (tr.group != g) continue;
+                ++n;
+                float f = fabsf(k.L0[tr.beam] / k.dgRest[t] - 1) / fmaxf(tr.ratio, 1e-4f);
+                if (f > most) most = f, ratio = tr.ratio;
+            }
+            printf("  %-24s %3d triggers, nearest %.2f of its ratio (%.3f)%s\n", d.dg[g].name, n, most, ratio, k.dgOn[g] ? ", went" : "");
+        }
+        CHECK(gone > 0 && switched > 0 && k.nDgEvents > 0, "windows go in the crash and their materials switch");
+        // BeamNG's own thresholds: a harder crash cracks the windshield too
+        tw.build(25);
+        sb::Car h;
+        CHECK(sb::carInit(h, d, sb::v3(0, 0.05f, -12), 0), "init 3");
+        run(h, tw.w, 3);
+        for (int i = 0; i < h.n; ++i) h.vz[i] -= 25.0f;
+        for (int i = 0; i < d.nWheels; ++i) h.wOmega[i] = h.wSign[i] * 25.0f / d.wheels[i].radius;
+        h.handbrake = false;
+        for (int fr = 0; fr < 60; ++fr) {
+            sb::step(h, tw.w, 1.0f / 30);
+            sb::visuals(h);
+        }
+        char went90[512] = "";
+        for (int g = 0; g < d.nDg; ++g)
+            if (h.dgOn[g]) snprintf(went90 + strlen(went90), sizeof went90 - strlen(went90), " %s", d.dg[g].name);
+        printf("crash 90 km/h: plastic change %.2f m, deform groups gone:%s, dead %d\n", h.deformation, went90, h.dead);
+        CHECK(!h.dead, "survives the 90 km/h crash numerically");
+        CHECK(windshield < 0 || h.dgOn[windshield], "the 90 km/h crash cracks the windshield");
+        sb::carFree(h);
+    }
     if (ppm) writePPM(ppm, k);
     sb::carFree(k);
     testCollisions(d);

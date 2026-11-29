@@ -305,7 +305,8 @@ class Materials:
             return None
         stages = [s for s in (m.get('Stages') or []) if isinstance(s, dict)]
         low = name.lower()
-        glass = bool(m.get('translucent')) and ('glass' in low or any('opacityMap' in s for s in stages))
+        # a cracked windshield ("*_windshield_dmg") is glass too: its colour map's alpha is the opacity
+        glass = bool(m.get('translucent')) and ('glass' in low or 'windshield' in low or any('opacityMap' in s for s in stages))
         return {'stages': stages, 'glass': glass, 'name': name}
 
 

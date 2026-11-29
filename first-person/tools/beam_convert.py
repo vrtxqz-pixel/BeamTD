@@ -2,7 +2,7 @@
 """BeamNG vehicle -> soft-body car (.sbc) for Breakdown (native/softbody.h).
 
     beam_convert.py --root <dir with vehicles/> [--root ...] --vehicle hatch [--config DXi_M.pc]
-                    [--paint "Sea Blue"] -o hatch.sbc [--report hatch.json]
+                    [--paint "Sea Blue"] [--audio gameengine.zip] -o hatch.sbc [--report hatch.json]
 
 The roots are folders holding vehicles/<name>/ and vehicles/common/ as BeamNG unpacks them
 (content/vehicles/<name>.zip and common.zip extracted). The physics is the vehicle's JBeam
@@ -30,6 +30,7 @@ import beam_render as br  # noqa: E402
 MAGIC, VERSION = b'SBC1', 2
 GLASS, WOOD, METAL, PLASTIC, HARDMETAL = 1, 2, 5, 10, 11
 F32_MAX = 3.0e38
+HIDDEN_MATS = ('invis', 'glass_invisible')  # BeamNG's materials that draw nothing
 
 
 def to_engine(p):
@@ -189,6 +190,85 @@ def bind_points(points, node_pos, node_sets):
     return out_n, out_c
 
 
+# Crash sounds: BeamNG's metal impacts by size (native/sb_audio.h picks the size from how much the car
+# bent that frame), its low thump for big hits and the shrapnel of parts breaking off. (set, name prefix)
+CRASH_SETS = [('impact_vsmall', 'imp_metalmix_vsmall_'), ('impact_small', 'imp_metalmix_small_'),
+              ('impact_medium', 'imp_metalmix_medium_'), ('impact_large', 'imp_metalmix_large_'),
+              ('impact_vlarge', 'imp_metalmix_vlarge_'), ('impact_lfe', 'imp_lfe_'), ('shrapnel', 'vehicle_impact_shrapnel_')]
+SND_RATE = 32000  # engine bands and one-shots alike (the bands are pitched by rpm, the source is 48 kHz)
+
+
+def sound_section(path, v, step, per_set=6):
+    """SND1: the engine's bands (BeamNG's own: a sample per reference rpm, on and off load, faded in and
+    out over rpm ranges), its starter, and the one-shot sets (crash sizes, shrapnel, each glass sound
+    the deform groups name). Returns (section bytes, {deformSound event: set index}, report)."""
+    import beam_audio as ba
+    src = ba.AudioSource(path)
+    eng = v.sections.get('mainEngine') if isinstance(v.sections.get('mainEngine'), dict) else {}
+    idle = jb.num(eng.get('idleRPM'), 800)
+    top = jb.num(eng.get('revLimiterRPM'), jb.num(eng.get('maxRPM'), 6500))
+    samples, index = [], {}
+
+    def sample(name):
+        if name not in index:
+            pcm, rate = src.pcm(name)
+            index[name] = len(samples)
+            samples.append((name, ba.encode_ogg(pcm, rate, SND_RATE)))
+        return index[name]
+
+    bands, gains = [], [0.0, 0.0]
+    for layer, key in ((0, 'soundConfig'), (1, 'soundConfigExhaust')):
+        cfg = v.sections.get(eng.get(key)) if isinstance(eng.get(key), str) else None
+        if not isinstance(cfg, dict) or not cfg.get('sampleName'):
+            continue
+        gains[layer] = jb.num(cfg.get('mainGain'), 0.0)
+        found = src.engine_bands(cfg['sampleName'])
+        # the intake's muffling picks the engine layer's variant (BeamNG crossfades the two); the
+        # exhaust is heard as from outside the car, open
+        want = ('muffled' if jb.num(cfg.get('intakeMuffling'), 1.0) >= 0.5 else 'open') if layer == 0 else 'open'
+        if not any(b['variant'] == want for b in found):
+            want = found[0]['variant'] if found else want
+        for b in found:
+            lo = (b['fade_in'] or (0, 0))[0]
+            hi = (b['fade_out'] or (1e9, 1e9))[1]
+            if b['variant'] != want or hi < idle * 0.8 or lo > top * 1.1:
+                continue
+            fi, fo = b['fade_in'] or (-1.0, -1.0), b['fade_out'] or (-1.0, -1.0)
+            bands.append((sample(b['name']), layer, 1 if b['load'] == 'on' else 0, b['ref_rpm'], *fi, *fo, b['trim_db']))
+    sets = []  # (name, gain, [sample indices])
+    starter = eng.get('starterSample')
+    if isinstance(starter, str) and starter:
+        names = src.event_samples(starter)[:1]
+        if names:
+            sets.append(('starter', jb.num(eng.get('starterVolume'), 1.0), [sample(n) for n in names]))
+    for set_name, prefix in CRASH_SETS:
+        names = [n for n in src.names(prefix) if not n.endswith('_r')][:per_set]  # the _l/_r pairs: one side
+        if names:
+            sets.append((set_name, 1.0, [sample(n) for n in names]))
+    set_of_event = {}
+    for fb in v.flexbodies:
+        ev = fb.get('deformSound')
+        if isinstance(ev, str) and ev and ev not in set_of_event:
+            names = src.event_samples(ev)[:per_set]
+            if names:
+                set_of_event[ev] = len(sets)
+                sets.append(('glass%d' % len(set_of_event), 1.0, [sample(n) for n in names]))
+    out = bytearray(b'SND1')
+    out += struct.pack('<3I4f', len(samples), len(bands), len(sets), gains[0], gains[1], idle, top)
+    for name, ogg in samples:
+        out += struct.pack('<48sII', name.encode('utf-8')[:47], SND_RATE, len(ogg)) + ogg + b'\0' * (-len(ogg) % 4)
+    for b in bands:
+        out += struct.pack('<HBB6f', *b)
+    for name, gain, idx in sets:
+        out += struct.pack('<16sfI', name.encode('utf-8')[:15], gain, len(idx)) + struct.pack('<%dH' % len(idx), *idx)
+        out += b'\0' * (-2 * len(idx) % 4)
+    rep = {'samples': len(samples), 'bands': len(bands), 'sets': [(n, len(i)) for n, _, i in sets],
+           'ogg_bytes': sum(len(o) for _, o in samples)}
+    step('sounds: %d samples (%.2f MB Ogg), %d engine bands, sets %s' % (
+        rep['samples'], rep['ogg_bytes'] / 1e6, rep['bands'], ', '.join('%s %d' % s for s in rep['sets'])))
+    return bytes(out), set_of_event, rep
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', action='append', required=True)
@@ -197,6 +277,7 @@ def main():
     ap.add_argument('--paint')
     ap.add_argument('-o', '--out', required=True)
     ap.add_argument('--report')
+    ap.add_argument('--audio', help="BeamNG's gameengine.zip (its FMOD banks): engine, starter, crash and glass sounds")
     a = ap.parse_args()
     t0 = time.time()
 
@@ -259,14 +340,23 @@ def main():
         up = np.array([0, 1.0, 0]) - ax * ax[1]
         up /= np.linalg.norm(up) or 1
         wframes.append(((p1 + p2) * 0.5, np.stack([ax, up, np.cross(ax, up)])))
-    wanted = [fb['mesh'] for fb in v.flexbodies if not fb['mesh'].endswith('_dmg')]
+    # deform groups (BeamNG's flexbody deformMaterialBase -> deformMaterialDamaged): a window's
+    # material switches when a beam of its group deforms past its trigger ratio or breaks. A switched
+    # mesh's base material gets its own key "material@group" (its own submeshes); "_dmg" meshes (the
+    # windshield's crack lines) are kept when they belong to a group, hidden until it triggers.
+    def switched(fb):
+        g, base, dmg = fb.get('deformGroup') or '', fb.get('deformMaterialBase') or '', fb.get('deformMaterialDamaged') or ''
+        return bool(g and base and dmg and (dmg != base or base in HIDDEN_MATS))
+
+    wanted = [fb['mesh'] for fb in v.flexbodies if not fb['mesh'].endswith('_dmg') or switched(fb)]
     step('mesh index: %d files' % len(lib.files))
     meshes = lib.find_many(sorted(set(wanted)))
     step('meshes: %d of %d found, %d triangles' % (len(meshes), len(set(wanted)), sum(len(m.tris) for m in meshes.values())))
     builder = br.Builder()
     missing, used, area = [], [], {}
+    switches, dg_sound = {}, {}  # key -> (group, base, damaged); group -> (deformSound, volume)
     for fi, fb in enumerate(v.flexbodies):
-        if fb['mesh'].endswith('_dmg'):
+        if fb['mesh'].endswith('_dmg') and not switched(fb):
             continue
         mesh = meshes.get(fb['mesh'])
         if mesh is None:
@@ -282,7 +372,19 @@ def main():
         lin = np.stack([tf(e) - tf(np.zeros(3)) for e in np.eye(3)])  # row vectors: p @ lin
         nrms = to_engine(mesh.nrms.reshape(-1, 3) @ np.linalg.inv(lin).T).reshape(-1, 3, 3)
         wi = next((wheel_of[g] for g in fb['groups'] if g in wheel_of), None)
-        builder.add(tuple(fb['groups']) if wi is None else ('wheel', wi), wi, tris, nrms, mesh.uvs, mesh.mat)
+        tri_mats = list(mesh.mat)
+        if switched(fb):
+            g, base = fb['deformGroup'], fb['deformMaterialBase']
+            key = base + '@' + g
+            n_sw = sum(1 for m in tri_mats if m == base)
+            if n_sw:
+                tri_mats = [key if m == base else m for m in tri_mats]
+                switches[key] = (g, base, fb['deformMaterialDamaged'])
+            elif fb['mesh'].endswith('_dmg'):
+                continue  # crack lines whose material is not the switched one: never shown
+            if fb.get('deformSound') and g not in dg_sound:
+                dg_sound[g] = (fb['deformSound'], float(fb.get('deformVolume', 1.0)))
+        builder.add(tuple(fb['groups']) if wi is None else ('wheel', wi), wi, tris, nrms, mesh.uvs, tri_mats)
         tri_area = 0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
         names, inv = np.unique(np.array(mesh.mat, dtype=object), return_inverse=True)
         for k, nm in enumerate(names):
@@ -314,19 +416,29 @@ def main():
     cls_params = {GLASS: (0.1, 1.0, 0.0, 0.0), METAL: (0.25, 0.7, 0.35, 0.0), HARDMETAL: (0.15, 0.4, 0.6, 0.0)}
     plain = (0.02, 0.2, 0.0, 0.0)
     textures, mats_out, tex_bytes, mat_rep = [], [], 0, []
+    # the damaged materials are baked too (no triangles of their own: the switch draws them instead)
+    for key, (g, base, dmg) in sorted(switches.items()):
+        if dmg not in HIDDEN_MATS:
+            builder.material(dmg)
+            area[dmg] = max(area.get(dmg, 0.0), area.get(base, 0.0))
+    baked = {}  # real material -> (texture, flags, colour): a material keyed per deform group shares its texture
     for mname, mid in sorted(builder.mat_ids.items(), key=lambda kv: kv[1]):
-        ar = area.get(mname, 0.0)
-        rgba, colour, flags = br.bake(mats, mname, paint, 1024 if ar >= 2.0 else 512 if ar >= 0.25 else 256)
-        cls = GLASS if flags & br.FLAG_GLASS else material_class(mname)
+        real = mname.split('@')[0]
+        ar = area.get(real, 0.0)
+        if real not in baked:
+            rgba, colour, flags = br.bake(mats, real, paint, 1024 if ar >= 2.0 else 512 if ar >= 0.25 else 256)
+            ti = -1
+            if rgba is not None:
+                levels = br.etc2_levels(rgba)
+                ti = len(textures)
+                textures.append((rgba.shape[1], rgba.shape[0], levels))
+                tex_bytes += sum(len(lv) for lv in levels)
+            baked[real] = (ti, flags, colour)
+        ti, flags, colour = baked[real]
+        cls = GLASS if flags & br.FLAG_GLASS else material_class(real)
         base = paintp = cls_params.get(cls, plain)
         if flags & br.FLAG_PAINT:
             base, paintp = plain, cls_params[METAL]  # the trim between the panels; the paint
-        ti = -1
-        if rgba is not None:
-            levels = br.etc2_levels(rgba)
-            ti = len(textures)
-            textures.append((rgba.shape[1], rgba.shape[0], levels))
-            tex_bytes += sum(len(lv) for lv in levels)
         mats_out.append((ti, flags, colour, base, paintp))
         mat_rep.append({'name': mname, 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': round(ar, 3)})
     step('materials: %d (%d two-sided), textures: %d (%.1f MB ETC2)' % (
@@ -398,6 +510,31 @@ def main():
     for t in tris:
         out += struct.pack('<4H', *t['n'], gid(t['breakGroup']))
     step('collision triangles: %d' % len(tris))
+    # SND1 (optional, last): BeamNG's own engine, starter, crash and glass sounds (tools/beam_audio.py)
+    snd, set_of_event = b'', {}
+    if a.audio:
+        snd, set_of_event, snd_rep = sound_section(a.audio, v, step)
+    # DFG1 (optional, after TRI1): the deform groups' material switches and the beams that trigger them
+    dg_names = sorted({g for g, _, _ in switches.values()})
+    dg_index = {g: i for i, g in enumerate(dg_names)}
+    trig = [(bi, dg_index[b['deformGroup']], float(b.get('deformationTriggerRatio', 0.0)))
+            for bi, b in enumerate(v.beams) if b.get('deformGroup') in dg_index]
+    out += b'DFG1' + struct.pack('<3I', len(dg_names), len(switches), len(trig))
+    for g in dg_names:
+        dmgs = [d for gg, _, d in switches.values() if gg == g]
+        # what is left of the pane: side windows' "_glass_dmg" is a ragged rim (the pane falls out in
+        # shards), lamps' "_lights_dmg" broken lenses, a windshield's "_windshield_dmg" a crack web
+        shatter = 2 if any(d.endswith('_glass_dmg') for d in dmgs) else 1 if any('lights_dmg' in d for d in dmgs) else 0
+        ev, vol = dg_sound.get(g, ('', 1.0))
+        out += struct.pack('<32sBBHf', g.encode('utf-8')[:31], set_of_event.get(ev, 0xFF), shatter, 0, vol)
+    for key, (g, base, dmg) in sorted(switches.items()):
+        mid = builder.mat_ids[key]
+        out += struct.pack('<HHhh', dg_index[g], mid, -1 if base in HIDDEN_MATS else mid,
+                           -1 if dmg in HIDDEN_MATS else builder.mat_ids[dmg])
+    for bi, gi, ratio in trig:
+        out += struct.pack('<HHf', bi, gi, ratio)
+    step('deform groups: %d (%d switched materials, %d trigger beams)' % (len(dg_names), len(switches), len(trig)))
+    out += snd
     Path(a.out).write_bytes(bytes(out))
 
     rep = {
@@ -410,6 +547,8 @@ def main():
         'materials': len(mats_out), 'material_list': mat_rep, 'textures': len(textures), 'texture_bytes': tex_bytes, 'submeshes': n_sub,
         'bind_error_max_m': round(float(bind_err.max(initial=0)), 5), 'bind_over_1cm': int((bind_err > 0.01).sum()),
         'break_groups': len(groups), 'collision_triangles': len(tris), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
+        'deform_groups': dg_names, 'switched_materials': len(switches), 'deform_triggers': len(trig),
+        'sounds': snd_rep if a.audio else None,
         'torque_peak': max(t for _, t in torque), 'bytes': len(out), 'seconds': round(time.time() - t0, 1), 'log': log[:20],
     }
     if a.report:

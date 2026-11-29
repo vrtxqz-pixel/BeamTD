@@ -129,6 +129,22 @@ static_assert(sizeof(MeshVert) == 36 && sizeof(MeshMat) == 56 && sizeof(SubMesh)
 // that removes it (0xFFFF none).
 struct TriDef { uint16_t n[3], group; };
 static_assert(sizeof(TriDef) == 8, "sbc layout");
+// Deform groups (the optional DFG1 section, tools/beam_convert.py): BeamNG's windows and lamp lenses.
+// When a trigger beam's rest length has changed by more than its ratio, or it broke, the group goes
+// off once and for good: each switch then draws its submeshes' material `mat` as `damaged` instead
+// of `intact` (-1: nothing; the windshield's crack lines are hidden until then).
+struct DgGroup { char name[32]; uint8_t sound, shatter; uint16_t pad; float volume; };  // sound: SND1 set (0xFF none); shatter 2 pane, 1 lens, 0 crack
+struct DgSwitch { uint16_t group, mat; int16_t intact, damaged; };
+struct DgTrigger { uint16_t beam, group; float ratio; };
+static_assert(sizeof(DgGroup) == 40 && sizeof(DgSwitch) == 8 && sizeof(DgTrigger) == 8, "sbc layout");
+// Sounds (the optional SND1 section, last): BeamNG's own, as Ogg Vorbis (native/sb_audio.h decodes and
+// mixes them). An engine band is one sample at a reference rpm, on or off load, faded in over
+// [in0, in1] rpm and out over [out0, out1] (-1: no fade on that side), pitched by rpm / ref.
+struct SndSample { char name[48]; uint32_t rate, bytes; const uint8_t* data; };
+struct SndBand { uint16_t sample; uint8_t layer, load; float ref, in0, in1, out0, out1, trimDb; };  // layer 0 engine, 1 exhaust; load 1 on
+struct SndSet { char name[16]; float gain; int n; const uint16_t* samples; };
+static_assert(sizeof(SndBand) == 28, "sbc layout");
+const int kMaxSndSamples = 256, kMaxSndSets = 32;
 
 struct Def {
     uint8_t* blob = nullptr;  // the file, owned; the arrays point into it
@@ -160,6 +176,15 @@ struct Def {
     const SubMesh* subs = nullptr;
     int nTris = 0;                    // TRI1: BeamNG's collision triangles (none in older files)
     const TriDef* tris = nullptr;
+    int nDg = 0, nDgSwitch = 0, nDgTrig = 0;  // DFG1: windows and lenses (none before v76)
+    const DgGroup* dg = nullptr;
+    const DgSwitch* dgSwitch = nullptr;
+    const DgTrigger* dgTrig = nullptr;
+    int nSnd = 0, nBand = 0, nSet = 0;  // SND1: sounds (none in cars converted without --audio)
+    float engGainDb = 0, exhGainDb = 0;
+    SndSample snd[kMaxSndSamples] = {};
+    const SndBand* bands = nullptr;
+    SndSet sets[kMaxSndSets] = {};
 };
 
 inline void defFree(Def& d) {
@@ -329,6 +354,63 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
             for (int k = 0; k < 3; ++k)
                 if (d.tris[i].n[k] >= d.nNodes) return fail("collision triangle node out of range");
     }
+    // optional deform groups (DFG1) and sounds (SND1) after them: cars converted before v76 have neither
+    if (r.n - r.at >= 16 && !memcmp(r.p + r.at, "DFG1", 4)) {
+        r.take(4);
+        uint32_t ng = 0, ns = 0, nt = 0;
+        r.get(&ng); r.get(&ns); r.get(&nt);
+        if (r.bad || ng > 1024 || ns > 4096 || nt > 65535) return fail("bad deform groups");
+        d.dg = (const DgGroup*)r.take(sizeof(DgGroup) * (size_t)ng);
+        d.dgSwitch = (const DgSwitch*)r.take(sizeof(DgSwitch) * (size_t)ns);
+        d.dgTrig = (const DgTrigger*)r.take(sizeof(DgTrigger) * (size_t)nt);
+        if (r.bad) return fail("truncated deform groups");
+        d.nDg = (int)ng; d.nDgSwitch = (int)ns; d.nDgTrig = (int)nt;
+        for (int i = 0; i < d.nDgSwitch; ++i) {
+            const DgSwitch& s = d.dgSwitch[i];
+            if (s.group >= ng || s.mat >= d.nMat || s.intact < -1 || s.intact >= d.nMat || s.damaged < -1 || s.damaged >= d.nMat)
+                return fail("deform group switch out of range");
+        }
+        for (int i = 0; i < d.nDgTrig; ++i)
+            if (d.dgTrig[i].beam >= d.nBeams || d.dgTrig[i].group >= ng || !(d.dgTrig[i].ratio >= 0)) return fail("deform group trigger out of range");
+    }
+    if (r.n - r.at >= 32 && !memcmp(r.p + r.at, "SND1", 4)) {
+        r.take(4);
+        uint32_t ns = 0, nb = 0, nset = 0;
+        float lim[2];
+        r.get(&ns); r.get(&nb); r.get(&nset); r.get(&d.engGainDb); r.get(&d.exhGainDb); r.get(&lim);
+        if (r.bad || ns > (uint32_t)kMaxSndSamples || nb > 1024 || nset > (uint32_t)kMaxSndSets) return fail("bad sounds");
+        for (uint32_t i = 0; i < ns; ++i) {
+            SndSample& s = d.snd[i];
+            const uint8_t* nm = r.take(48);
+            r.get(&s.rate); r.get(&s.bytes);
+            if (r.bad || s.bytes > (64u << 20) || s.rate < 4000 || s.rate > 192000) return fail("bad sound sample");
+            memcpy(s.name, nm, 47);
+            s.name[47] = 0;
+            s.data = r.take(s.bytes);
+            r.take((4 - s.bytes % 4) % 4);
+        }
+        d.bands = (const SndBand*)r.take(sizeof(SndBand) * (size_t)nb);
+        for (uint32_t i = 0; i < nset && !r.bad; ++i) {
+            SndSet& s = d.sets[i];
+            const uint8_t* nm = r.take(16);
+            uint32_t n = 0;
+            r.get(&s.gain); r.get(&n);
+            if (r.bad || n > 256) return fail("bad sound set");
+            memcpy(s.name, nm, 15);
+            s.name[15] = 0;
+            s.n = (int)n;
+            s.samples = (const uint16_t*)r.take(2 * (size_t)n);
+            r.take((2 * (size_t)n) % 4);
+            for (uint32_t k = 0; k < n && s.samples; ++k)
+                if (s.samples[k] >= ns) return fail("sound set sample out of range");
+        }
+        if (r.bad) return fail("truncated sounds");
+        d.nSnd = (int)ns; d.nBand = (int)nb; d.nSet = (int)nset;
+        for (int i = 0; i < d.nBand; ++i)
+            if (d.bands[i].sample >= ns || !(d.bands[i].ref > 0)) return fail("engine band out of range");
+        for (int i = 0; i < d.nDg; ++i)
+            if (d.dg[i].sound != 0xFF && d.dg[i].sound >= nset) return fail("deform group sound out of range");
+    }
     return true;
 }
 
@@ -494,6 +576,12 @@ struct Car {
     float speed = 0;          // along fwd, m/s
     int beamsBroken = 0, beamsDeformed = 0;
     float deformation = 0;    // sum of |plastic change| over beams (m)
+    // deform groups (DFG1): which windows have gone, and those that went since the caller last looked
+    uint8_t* dgOn = nullptr;
+    float* dgRest = nullptr;  // each trigger beam's rest length at spawn
+    struct DgEvent { uint16_t group; V3 at, normal; };
+    DgEvent dgEvents[8];
+    int nDgEvents = 0;
 };
 
 inline void carFree(Car& c) {
@@ -507,6 +595,8 @@ inline void carFree(Car& c) {
     free(c.tBroken);
     free(c.sBroken);
     free(c.groupBroken);
+    free(c.dgOn);
+    free(c.dgRest);
     free(c.restPos);
     if (c.piece)
         for (int i = 0; i < c.d->nPieces; ++i) free(c.piece[i].vox);
@@ -563,10 +653,13 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     for (int i = 0; i < d.nHydros; ++i) if (d.hydros[i].group != kNoGroup && d.hydros[i].group + 1 > c.nGroups) c.nGroups = d.hydros[i].group + 1;
     for (int i = 0; i < d.nTors; ++i) if (d.tors[i].group != kNoGroup && d.tors[i].group + 1 > c.nGroups) c.nGroups = d.tors[i].group + 1;
     c.groupBroken = (uint8_t*)calloc((size_t)c.nGroups, 1);
+    c.dgOn = (uint8_t*)calloc((size_t)d.nDg + 1, 1);
+    c.dgRest = (float*)calloc((size_t)d.nDgTrig + 1, sizeof(float));
     c.restPos = (V3*)calloc(nn, sizeof(V3));
     c.piece = (PieceState*)calloc((size_t)d.nPieces + 1, sizeof(PieceState));
     c.pointCell = (uint32_t*)calloc((size_t)d.nPoints + 1, sizeof(uint32_t));
-    if (!c.x || !c.L0 || !c.broken || !c.bent || !c.hL0 || !c.hBroken || !c.tTheta0 || !c.tBroken || !c.sBroken || !c.groupBroken || !c.restPos || !c.piece || !c.pointCell) {
+    if (!c.x || !c.L0 || !c.broken || !c.bent || !c.hL0 || !c.hBroken || !c.tTheta0 || !c.tBroken || !c.sBroken || !c.groupBroken || !c.restPos || !c.piece || !c.pointCell ||
+        !c.dgOn || !c.dgRest) {
         carFree(c);
         return false;
     }
@@ -593,6 +686,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         c.Lmax[i] = limx < 1e29f ? c.L0[i] * (1.0f + limx) : 1e30f;
         if (b.k <= 0 && b.type != B_BOUNDED) c.broken[i] = 2;  // springless rows (BeamNG skips them too)
     }
+    for (int t = 0; t < d.nDgTrig; ++t) c.dgRest[t] = c.L0[d.dgTrig[t].beam];
     {   // Explicit damping diverges once a node's dampers sum past 2 m / h, which a crushed car reaches
         // when its beams line up (the rest-shape rate check cannot see it): each node's dampers are
         // scaled to at most 0.75 m / h together, and a beam takes the smaller scale of its two nodes.
@@ -1539,6 +1633,40 @@ inline void voxelizePiece(Car& c, int pi, bool force) {
 }
 
 // Every frame after step(): piece poses, re-voxelized pieces (dirty), wheel poses.
+// Once a frame (visuals): a deform group goes when one of its trigger beams has bent past its ratio
+// (BeamNG: |L0 / L0 at spawn - 1| > deformationTriggerRatio) or broken. Its event is where that beam
+// is, with the pane's outward normal estimated from the car's middle (for the shards).
+inline void deformGroups(Car& c) {
+    const Def& d = *c.d;
+    for (int t = 0; t < d.nDgTrig; ++t) {
+        const DgTrigger& tr = d.dgTrig[t];
+        if (c.dgOn[tr.group]) continue;
+        float r0 = c.dgRest[t];
+        bool went = c.broken[tr.beam] == 1 || (r0 > 0 && fabsf(c.L0[tr.beam] - r0) > fmaxf(tr.ratio, 1e-4f) * r0);
+        if (!went) continue;
+        c.dgOn[tr.group] = 1;
+        if (c.nDgEvents < 8) {
+            const BeamDef& b = d.beams[tr.beam];
+            V3 at = (nodeP(c, b.a) + nodeP(c, b.b)) * 0.5f;
+            V3 mid = v3(0, 0, 0);
+            int k = 0;
+            for (int i = 0; i < c.n; i += 7, ++k) mid = mid + nodeP(c, i);
+            mid = mid * (1.0f / (float)(k > 0 ? k : 1));
+            c.dgEvents[c.nDgEvents++] = Car::DgEvent{tr.group, at, unit(at - mid)};
+        }
+    }
+}
+
+// The material submeshes of material `mat` are drawn with now (-1: nothing), as their deform group says.
+inline int matNow(const Def& d, const Car& c, int mat) {
+    for (int i = 0; i < d.nDgSwitch; ++i) {
+        const DgSwitch& s = d.dgSwitch[i];
+        if (s.mat == mat) return c.dgOn && c.dgOn[s.group] ? s.damaged : s.intact;
+    }
+    return mat;
+}
+
+// Every frame after step(): piece poses, re-voxelized pieces (dirty), wheel poses, deform groups.
 inline void visuals(Car& c) {
     if (!c.d) return;
     const Def& d = *c.d;
@@ -1561,6 +1689,7 @@ inline void visuals(Car& c) {
         V3 ctr = (p1 + p2) * 0.5f;
         c.wPos[i] = ctr - qrot(q, v3(ws.centre[0], ws.centre[1], ws.centre[2]));
     }
+    deformGroups(c);
 }
 
 // The nodes the mesh is bound to (MeshVert), 4 floats each: the car's, then three per wheel - its

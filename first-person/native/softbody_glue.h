@@ -27,6 +27,12 @@ struct Slot {
     int cat;
     sb::Car car;
     bool driven;
+    // sounds (native/sb_audio.h): the engine runs while the car is driven, BeamNG's starter first
+    bool engineOn;
+    double startAt, crashAt, shrapAt;
+    int crashSize;
+    float lastDef;
+    int lastBroken;
 };
 Slot gCars[kMaxCars];
 const void* gScene;
@@ -164,6 +170,144 @@ inline bool loadDef(int ci) {
 // ---- spawning ----------------------------------------------------------------------------------------
 inline void* physics() { return drv::gPhys ? drv::gPhys : gPhysLast; }
 
+// ---- sounds (native/sb_audio.h): BeamNG's own, from the car's SND1 section --------------------------------
+// Engine slot i is car slot i. Its bands go to the mixer and every sample of the car is queued for
+// decoding (a sample two cars share is decoded once).
+inline int soundSet(const sb::Def& d, const char* name) {
+    for (int k = 0; k < d.nSet; ++k)
+        if (!strcmp(d.sets[k].name, name)) return k;
+    return -1;
+}
+inline int pcmOf(const sb::Def& d, int sample) {
+    if (sample < 0 || sample >= d.nSnd) return -1;
+    return sba::sample(d.snd[sample].name, d.snd[sample].data, d.snd[sample].bytes);
+}
+inline void registerSounds(int slot, const sb::Def& d) {
+    sba::Engine& e = sba::gEng[slot];
+    e.on = 0;
+    __atomic_store_n(&e.nBands, 0, __ATOMIC_RELEASE);
+    if (!d.nSnd) return;
+    for (int k = 0; k < d.nSet; ++k)  // the one-shots first: a crash can come before the engine runs
+        for (int j = 0; j < d.sets[k].n; ++j) pcmOf(d, d.sets[k].samples[j]);
+    int n = 0;
+    for (int b = 0; b < d.nBand && n < sba::kMaxBands; ++b) {
+        const sb::SndBand& bd = d.bands[b];
+        e.bands[n++] = sba::Band{pcmOf(d, bd.sample), bd.layer, bd.load, bd.ref, bd.in0, bd.in1, bd.out0, bd.out1, powf(10.0f, bd.trimDb / 20)};
+    }
+    e.layerGain[0] = powf(10.0f, d.engGainDb / 20);
+    e.layerGain[1] = powf(10.0f, d.exhGainDb / 20);
+    for (int b = 0; b < n; ++b) e.pos[b] = 0, e.cur[b] = 0;
+    __atomic_store_n(&e.nBands, n, __ATOMIC_RELEASE);
+}
+
+uint32_t gSndSeed = 0x9e3779b9u;
+inline float rnd() { gSndSeed = gSndSeed * 1664525u + 1013904223u; return (float)(gSndSeed >> 8) / 16777216.0f; }
+// The listener: the camera, and which way is its right.
+inline bool listener(Vec3* at, Vec3* right) {
+    if (!gCam || !e_basis) return false;
+    *at = camPos(gCam);
+    Vec3 f = camFwd(gCam);
+    float l = sqrtf(f.x * f.x + f.z * f.z);
+    *right = l > 1e-4f ? Vec3{-f.z / l, 0, f.x / l} : Vec3{1, 0, 0};
+    return true;
+}
+inline void placeAt(sb::V3 p, float vol, float ref, float* gl, float* gr) {
+    Vec3 at, right;
+    if (!listener(&at, &right)) { *gl = *gr = vol * 0.7f; return; }
+    sb::V3 dv = p - sb::v3(at.x, at.y, at.z);
+    float dist = sb::len(dv);
+    float side = dist > 1e-3f ? (dv.x * right.x + dv.z * right.z) / dist : 0.0f;
+    sba::place(vol, dist, side, ref, gl, gr);
+}
+// One of a set's samples, a little higher or lower each time.
+inline void playSet(const sb::Def& d, int set, sb::V3 at, float vol, float ref) {
+    if (set < 0 || set >= d.nSet || !d.sets[set].n) return;
+    const sb::SndSet& s = d.sets[set];
+    int pcm = pcmOf(d, s.samples[(int)(rnd() * s.n) % s.n]);
+    float gl, gr;
+    placeAt(at, vol * s.gain, ref, &gl, &gr);
+    sba::play(pcm, gl, gr, 0.94f + 0.12f * rnd());
+}
+
+// Shards of a window that fell out (shatter 2) or a lamp lens (1): small, light, bouncing on the level.
+inline void shards(const sb::Car& c, sb::V3 at, sb::V3 out, int shatter, float dt) {
+    if (!gParticles || !e_particleSpawn) return;
+    sh::Particle t;
+    memset(&t, 0, sizeof t);
+    t.type = 1;
+    t.tile = 4;
+    t.alpha[0] = 1, t.alpha[1] = 0.6;
+    for (int k = 0; k < 6; ++k) t.color[k] = k % 3 == 0 ? 0.78 : 0.86;
+    t.gravity[0] = t.gravity[1] = -10;
+    t.drag[0] = t.drag[1] = 0.02;
+    t.collide[0] = t.collide[1] = 1;
+    t.emissive[0] = t.emissive[1] = 0.02;  // the embers' system: they bounce and streak, as glass does
+    int n = shatter == 2 ? 36 : 12;
+    for (int k = 0; k < n; ++k) {
+        float r = (shatter == 2 ? 0.012f : 0.008f) + 0.012f * rnd();
+        t.radius[0] = t.radius[1] = r;
+        modfx::Spawn s = modfx::map(t, fmaxf(dt, 1.0f / 120), (uint32_t)k);
+        sb::V3 p = at + sb::v3(rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f) * 0.5f;
+        sb::V3 v = c.vel + out * (1.0f + 2.5f * rnd()) + sb::v3(rnd() - 0.5f, 0.6f + rnd(), rnd() - 0.5f) * 1.5f;
+        Vec3 pp = {p.x, p.y, p.z}, vv = {v.x, v.y, v.z};
+        e_particleSpawn(gParticles, s.system, &s.prm, &pp, &vv, 2.5f + 1.5f * rnd(), s.tile);
+    }
+}
+
+// Crash sizes by how fast the car bends (m of plastic change a second over its beams): the metal impacts
+// BeamNG has, a low thump with the big ones, shrapnel when parts break off.
+const float kCrashAt[5] = {0.15f, 0.6f, 2.0f, 6.0f, 16.0f};
+const char* const kCrashSet[5] = {"impact_vsmall", "impact_small", "impact_medium", "impact_large", "impact_vlarge"};
+inline void sounds(int i, Slot& s, float fdt, double now) {
+    sb::Car& c = s.car;
+    const sb::Def& d = *c.d;
+    sba::Engine& e = sba::gEng[i];
+    // the engine: on while driven (or the harness's autopilot), the starter first, catching at 0.6 s
+    bool want = s.driven || (gAuto && i == gAutoCar);
+    if (want && !s.engineOn) {
+        s.engineOn = true;
+        s.startAt = now;
+        playSet(d, soundSet(d, "starter"), c.origin + c.fwd * 1.2f, 1.0f, 4.0f);
+    }
+    if (!want) s.engineOn = false;
+    float on = s.engineOn && now - s.startAt > 0.6 ? 1.0f : 0.0f;
+    e.on += (on - e.on) * fminf(1.0f, fdt * 5.0f);
+    float idle = d.idleRpm > 0 ? d.idleRpm : 800;
+    e.rpm = fminf(fmaxf(c.rpm, idle * 0.8f), d.revLimit * 1.05f);
+    // load: the throttle; at idle the engine holds itself up (BeamNG's idle is its on-load bands)
+    float load = c.throttle > 0.02f ? c.throttle : c.rpm < idle * 1.3f ? 0.35f : 0.0f;
+    e.load += (load - e.load) * fminf(1.0f, fdt * 10.0f);
+    placeAt(c.origin + c.fwd * 1.2f, 1.0f, 5.0f, &e.gl, &e.gr);
+    // crashes
+    float bend = fdt > 0 ? (c.deformation - s.lastDef) / fdt : 0.0f;
+    s.lastDef = c.deformation;
+    int broke = c.beamsBroken - s.lastBroken;
+    s.lastBroken = c.beamsBroken;
+    int size = -1;
+    for (int k = 0; k < 5; ++k)
+        if (bend >= kCrashAt[k]) size = k;
+    if (now - s.crashAt > 0.18) s.crashSize = -1;
+    if (size > s.crashSize) {
+        playSet(d, soundSet(d, kCrashSet[size]), c.origin, 0.45f + 0.14f * size, 8.0f);
+        if (size >= 3) playSet(d, soundSet(d, "impact_lfe"), c.origin, 0.8f, 8.0f);
+        s.crashAt = now;
+        s.crashSize = size;
+    }
+    if (broke >= 6 && now - s.shrapAt > 0.3) {
+        playSet(d, soundSet(d, "shrapnel"), c.origin, 0.7f, 8.0f);
+        s.shrapAt = now;
+    }
+    // windows and lenses that went this frame
+    for (int k = 0; k < c.nDgEvents; ++k) {
+        const sb::Car::DgEvent& ev = c.dgEvents[k];
+        const sb::DgGroup& g = d.dg[ev.group];
+        if (g.sound != 0xFF) playSet(d, g.sound, ev.at, g.volume, 6.0f);
+        if (g.shatter) shards(c, ev.at, ev.normal, g.shatter, fdt);
+        LOG("soft-body car %d: %s went (%s)", i, g.name, g.shatter == 2 ? "shattered" : g.shatter == 1 ? "lens broken" : "cracked");
+    }
+    c.nDgEvents = 0;
+}
+
 inline void freeSlot(Slot& s, bool) {
     if (s.driven && gSbDrive >= 0) gSbDrive = -1;
     if (&s >= gCars && &s < gCars + kMaxCars) {
@@ -171,6 +315,7 @@ inline void freeSlot(Slot& s, bool) {
         sbgl::release(i);
         gSteerF[i] = 0;
         gCarHits[i] = 0;
+        sba::gEng[i].on = 0;  // its engine falls silent (eased out on the audio thread)
     }
     sb::carFree(s.car);
     s = Slot();
@@ -198,7 +343,11 @@ inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     gSteerF[slot] = 0;
     gCarHits[slot] = 0;
     sb::bounds(s.car, &gBoxLo[slot], &gBoxHi[slot]);
-    LOG("soft-body car %s spawned: %d triangles, %d nodes, %d beams", d.name, d.nIdx / 3, d.nNodes, d.nBeams);
+    registerSounds(slot, d);
+    s.lastDef = s.car.deformation;
+    s.crashSize = -1;
+    LOG("soft-body car %s spawned: %d triangles, %d nodes, %d beams, %d deform groups, %d sounds", d.name, d.nIdx / 3, d.nNodes,
+        d.nBeams, d.nDg, d.nSnd);
     return slot;
 }
 
@@ -362,6 +511,7 @@ inline bool boxesMeet(sb::V3 alo, sb::V3 ahi, sb::V3 blo, sb::V3 bhi) {
 
 inline void frame(void* phys, void* sc, float dt) {
     if (!sc) return;
+    __atomic_store_n(&sba::gFade, 0, __ATOMIC_RELAXED);  // the game runs: the cars' sounds play on
     if (gScene && sc != gScene) {
         for (Slot& s : gCars) if (s.used) freeSlot(s, false);
         gScene = nullptr;
@@ -432,6 +582,7 @@ inline void frame(void* phys, void* sc, float dt) {
             c.carHits = 0;
             sb::visuals(c);
             impacts(s, gGrids[i], sc, phys);
+            sounds(i, s, fdt, now);
             // for the player's rays until the next step
             sb::bounds(c, &gBoxLo[i], &gBoxHi[i]);
             float m = 0.3f + sb::len(c.vel) * 0.1f;
@@ -840,6 +991,63 @@ inline const char* debugCommand(const char* cmd) {
     } else if (!strncmp(cmd, "shadow ", 7)) {
         sbgl::gShadowOn = atoi(cmd + 7) != 0;
         snprintf(out, sizeof out, "contact shadow %s", sbgl::gShadowOn ? "on" : "off");
+    } else if (!strncmp(cmd, "glass", 5)) {  // "glass [i]": car i's windows and lenses, gone or whole
+        int i = atoi(cmd + 5);
+        if (i < 0 || i >= kMaxCars || !gCars[i].used) { snprintf(out, sizeof out, "no car %d", i); return out; }
+        const sb::Car& c = gCars[i].car;
+        int n = snprintf(out, sizeof out, "glass car%d: %d groups", i, c.d->nDg);
+        for (int g = 0; g < c.d->nDg && n < (int)sizeof out - 48; ++g) n += snprintf(out + n, sizeof out - n, " %s=%d", c.d->dg[g].name, c.dgOn[g]);
+    } else if (!strncmp(cmd, "break ", 6)) {  // "break <group part> [i]": as if its beams had gone (sound, shards)
+        char part[40] = "";
+        int i = 0;
+        sscanf(cmd + 6, "%39s %d", part, &i);
+        if (i < 0 || i >= kMaxCars || !gCars[i].used) { snprintf(out, sizeof out, "no car %d", i); return out; }
+        sb::Car& c = gCars[i].car;
+        int hit = 0;
+        for (int g = 0; g < c.d->nDg; ++g) {
+            if (c.dgOn[g] || !strstr(c.d->dg[g].name, part)) continue;
+            for (int t = 0; t < c.d->nDgTrig; ++t)
+                if (c.d->dgTrig[t].group == g) { c.broken[c.d->dgTrig[t].beam] = 1; break; }  // deformGroups() takes it next frame
+            ++hit;
+        }
+        snprintf(out, sizeof out, "break %s: %d groups", part, hit);
+    } else if (!strncmp(cmd, "audio", 5)) {  // "audio [ms] [file.wav]": the cars' mix rendered here (the harness has no audio device)
+        int ms = 500;
+        char file[200] = "";
+        sscanf(cmd + 5, "%d %199s", &ms, file);
+        int frames = (int)((int64_t)sba::kRate * (ms < 1 ? 1 : ms > 10000 ? 10000 : ms) / 1000);
+        short* buf = (short*)calloc((size_t)frames * 2, sizeof(short));
+        if (!buf) return "audio: out of memory";
+        for (int at = 0; at < frames; at += 1024) {
+            __atomic_store_n(&sba::gFade, 0, __ATOMIC_RELAXED);
+            sba::mix(buf + 2 * at, frames - at < 1024 ? frames - at : 1024);
+        }
+        double s2[2] = {0, 0};
+        int peak = 0;
+        for (int k = 0; k < frames * 2; ++k) {
+            s2[k & 1] += (double)buf[k] * buf[k];
+            peak = abs(buf[k]) > peak ? abs(buf[k]) : peak;
+        }
+        int ready = 0, failed = 0, voices = 0, bands = 0;
+        for (int k = 0; k < sba::gNPcm; ++k) ready += sba::ready(sba::gPcm[k]) == 1, failed += sba::ready(sba::gPcm[k]) < 0;
+        for (const sba::Voice& v : sba::gVoice) voices += v.on;
+        for (const sba::Engine& e : sba::gEng) bands += e.on > 0.01f ? e.nBands : 0;
+        if (file[0]) {  // 16-bit stereo WAV
+            FILE* f = fopen(file, "wb");
+            if (f) {
+                uint32_t data = (uint32_t)frames * 4, riff = 36 + data, fmt = 16, rate = sba::kRate, bps = sba::kRate * 4;
+                uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+                fwrite("RIFF", 1, 4, f); fwrite(&riff, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f); fwrite(&fmt, 4, 1, f);
+                fwrite(&pcm, 2, 1, f); fwrite(&ch, 2, 1, f); fwrite(&rate, 4, 1, f); fwrite(&bps, 4, 1, f);
+                fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f); fwrite("data", 1, 4, f); fwrite(&data, 4, 1, f);
+                fwrite(buf, 4, (size_t)frames, f);
+                fclose(f);
+            }
+        }
+        free(buf);
+        const sba::Engine& e0 = sba::gEng[0];
+        snprintf(out, sizeof out, "audio %d ms: rms %.0f %.0f peak %d, samples %d ready %d failed %d, voices %d, engine0 on %.2f rpm %.0f load %.2f bands %d, clipped %ld",
+                 ms, sqrt(s2[0] / frames), sqrt(s2[1] / frames), peak, sba::gNPcm, ready, failed, voices, e0.on, e0.rpm, e0.load, bands, sba::gClipped);
     } else if (!strcmp(cmd, "auto off")) {
         gAuto = false;
         snprintf(out, sizeof out, "autopilot off");
@@ -963,7 +1171,7 @@ inline const char* debugCommand(const char* cmd) {
             }
         }
     } else {
-        snprintf(out, sizeof out, "sb commands: spawn <file> [x y z yaw], drive <t> <s> [b], auto off, enter, face x z, boom x y z size, boomat i dx dy dz size, stat [i], grid, dumpgrid");
+        snprintf(out, sizeof out, "sb commands: spawn <file> [x y z yaw], drive <t> <s> [b], auto off, enter, face x z, boom x y z size, boomat i dx dy dz size, stat [i], glass [i], break <group> [i], audio [ms] [wav], grid, dumpgrid");
     }
     LOG("sb %s -> %s", cmd, out);
     return out;

@@ -181,7 +181,7 @@ collide = lines([
     (301, 'tp 15 1.6 -30'), (301, 'sb face 27 -36.5'), (302, 'sb drive 1 0 0 2'),
 ] + [(f, 'sb stat 2') for f in range(310, 460, 10)] + [
     (460, 'sb drive 0 0 1 2'), (490, 'sb stat 2'), (491, 'sb drive -1 0 0 2'), (550, 'sb stat 2'),
-], [124, 200, 250, 360, 550], 551)
+] + [(f, 'sb audio 333 %s/wall%03d.wav' % (os.path.join(out, 'collide'), f)) for f in range(310, 460, 10)], [124, 200, 250, 360, 550], 551)
 rc, log = run('collide', assets, collide)
 for line in log.splitlines():
     if (line.startswith('mod ') and ' sb stat ' not in line) or 'soft-body' in line:
@@ -233,6 +233,60 @@ check(w and w[-1]['plastic'] > 0.5 and front < 29.0, 'it crashes into the wall a
 check(low > 1.45 and r0 is not None, 'held on full throttle against it 3 s, it stays on the ground: lowest node %.2f (ground 1.60)' % low)
 check(r0 is not None and r1 is not None and r0['x'] - r1['x'] > 1.0, 'then it backs away: %s' % (r0 and r1 and '%.2f m' % (r0['x'] - r1['x'])))
 shots_saved(log, 'collisions', 5)
+# sounds through the wall crash (sb audio: the mix rendered every 10 frames, 333 ms each, as it plays)
+aud = [(f, mod(log, f, 'sb audio')) for f in range(310, 460, 10)]
+aud = [(f, a, re.search(r'rms (\d+) (\d+) peak (\d+).*voices (\d+), engine0 on ([\d.]+) rpm (\d+) load ([\d.]+) bands (\d+)', a)) for f, a in aud]
+eng = [m for f, a, m in aud if m]
+if eng and 'samples 0 ' not in aud[0][1]:  # a car converted with --audio
+    crash = [(f, m) for f, a, m in aud if m and int(m.group(4)) > 0]
+    check(len(eng) == 15 and all(int(m.group(8)) > 0 for m in eng), 'car 2\'s engine runs while the autopilot drives it: %s' % (eng and '%d bands, rpm %s' % (
+        int(eng[0].group(8)), ' '.join(m.group(6) for m in eng[:6]))))
+    check(crash and max(int(m.group(3)) for f, m in crash) > 2000, 'the crash is heard (BeamNG\'s impacts): %s' % (
+        ', '.join('frame %d: %s voices, peak %s' % (f, m.group(4), m.group(3)) for f, m in crash[:4]) or 'no one-shots'))
+    try:
+        import wave
+        with wave.open(os.path.join(out, 'collide', 'wall-crash.wav'), 'wb') as wo:
+            wo.setnchannels(2), wo.setsampwidth(2), wo.setframerate(44100)
+            for f in range(310, 460, 10):
+                with wave.open(os.path.join(out, 'collide', 'wall%03d.wav' % f), 'rb') as wi:
+                    wo.writeframes(wi.readframes(wi.getnframes()))
+    except Exception as e:  # evidence only
+        print('wall-crash.wav: %s' % e)
+
+# windows (v76): BeamNG's glass seen through, then a windshield cracked and the door windows shattered by
+# their deform groups ("sb break": as if their beams had gone), with BeamNG's glass sounds; the engine
+# started by BeamNG's starter and heard while the autopilot drives
+glass = lines([
+    (20, 'tp 17.8 1.6 -19.6'),
+    (25, 'sb spawn %s 21 1.6 -20 3.14159' % name),     # car 0, facing +z, its left side to the camera
+    (40, 'sb face 21 -20'), (41, 'sb glass 0'), (42, 'sb audio 300'),
+    (70, 'sb audio 300'),                              # every sample decoded by now
+    (75, 'sb drive 0 0 1'),                            # the autopilot holds it: the engine starts, the camera stays
+    (78, 'sb audio 400 %s/starter.wav' % os.path.join(out, 'glass')),
+    (110, 'sb drive 0.4 0 0'), (120, 'sb drive 0 0 1'), (122, 'sb stat 0'), (123, 'sb audio 600 %s/engine.wav' % os.path.join(out, 'glass')),
+    (140, 'sb break windshield 0'), (141, 'sb glass 0'), (142, 'sb audio 400 %s/windshield.wav' % os.path.join(out, 'glass')),
+    (160, 'sb break doorglass 0'), (161, 'sb glass 0'), (162, 'sb audio 400 %s/doorglass.wav' % os.path.join(out, 'glass')),
+], [60, 150, 163, 175], 176)
+rc, log = run('glass', assets, glass)
+check(rc == 0, 'glass and sounds: the engine ran (exit %d)' % rc)
+g0 = mod(log, 41, 'sb glass')
+check(re.search(r'\d+ groups', g0) and '=1' not in g0, 'every window and lens whole after spawning: %s' % g0[:120])
+a0, a1, a2, a3 = (mod(log, f, 'sb audio') for f in (42, 70, 78, 123))
+if 'samples 0 ' not in a1:
+    rm = lambda a: [int(x) for x in re.search(r'rms (\d+) (\d+)', a).groups()] if re.search(r'rms (\d+) (\d+)', a) else [0, 0]
+    check(max(rm(a0)) < 5 and 'failed 0' in a1 and re.search(r'samples (\d+) ready \1 ', a1),
+          'parked with the engine off it is silent; its samples decode (%s)' % (re.search(r'samples \d+ ready \d+ failed \d+', a1) or re.search('', '')).group(0))
+    check(re.search(r'voices [1-9]', a2) and max(rm(a2)) > 300, 'entering it starts the engine with BeamNG\'s starter: %s' % a2[:90])
+    m = re.search(r'engine0 on ([\d.]+) rpm (\d+) load ([\d.]+) bands (\d+)', a3)
+    check(m and float(m.group(1)) > 0.9 and int(m.group(4)) > 10 and max(rm(a3)) > 300, 'the engine runs at idle, heard: %s' % a3[:150])
+    w1, w2 = mod(log, 142, 'sb audio'), mod(log, 162, 'sb audio')
+    check(re.search(r'voices [1-9]', w1) and re.search(r'voices [1-9]', w2), 'a cracked windshield and a shattered window are heard: %s / %s' % (w1[:60], w2[:60]))
+g1, g2 = mod(log, 141, 'sb glass'), mod(log, 161, 'sb glass')
+check('windshield_break=1' in g1 and re.search(r'doorglass_\w+=1', g2), 'the windshield cracks and the door windows go: %s' % ' '.join(
+    t for t in g2.split() if t.endswith('=1')))
+check('windshield_break went (cracked)' in log, 'the windshield is cracked, not gone (BeamNG\'s *_windshield_dmg)')
+check(re.search(r'doorglass_\w+_break went \(shattered\)', log), 'a door window falls out in shards (BeamNG\'s *_glass_dmg)')
+shots_saved(log, 'glass', 4)
 
 # the mesh renderer (Graphics VeryLow): spawned and dented pieces rebuilt by Es2Scene::buildShape; a second
 # car on top of the first is refused
