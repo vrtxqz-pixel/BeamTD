@@ -671,6 +671,48 @@ reg["game.paused"] = false
 env.draw()
 assert(not env.gMapView.open, "unpausing closes it")
 env.FpMapView, env.FpSetMapView = nil, nil
+print("hud map panel checks passed")
+
+-- v80: the Spawn panel's Damage pills (spawn.lua), shown only while a soft-body car is selected; a pill
+-- sets the shim's damage setting (it saves it and applies it to the cars already out too).
+local dmg, dmgSet = 0.4, {}
+env.FpCarDamage = function() return dmg end
+env.FpSetCarDamage = function(s) dmgSet[#dmgSet + 1] = s dmg = s end
+local prevCatalog = env.FpSpawnCatalog
+local dmgCatalog = {
+	{key = "car:1", name = "Pickup", category = "Car", source = "Built-in", mod = false},
+	{key = "sb:0", name = "Ibishu Covet", category = "Soft-body car", source = "BeamNG", mod = false},
+}
+env.FpSpawnCatalog = function() return dmgCatalog, 3, "" end
+reg["game.paused"] = true
+env.pauseMenuAlpha = 1
+env.spawnOpen()
+env.gSpawn.source, env.gSpawn.category, env.gSpawn.search = "All", "", ""
+env.gSpawn.item = "car:1"
+calls.texts = {}
+env.draw()
+assert(env.gSpawn.open and calls.texts["Pickup"] and not calls.texts["Damage"], "no Damage pills for an engine vehicle")
+env.gSpawn.item = "sb:0"
+calls.texts = {}
+env.draw()
+assert(calls.texts["Damage"] and calls.texts["Low"] and calls.texts["Normal"] and calls.texts["High"], "Damage pills for a soft-body car")
+assert(#dmgSet == 0, "nothing set by looking")
+optPress = "spawndmg3"
+env.draw()
+assert(#dmgSet == 1 and dmgSet[1] == 0.2, "High sets 0.2")
+optPress = "spawndmg1"
+env.draw()
+assert(#dmgSet == 2 and dmgSet[2] == 1.0, "Low sets BeamNG's values (1.0)")
+env.draw()
+assert(#dmgSet == 2 and env.gSpawn.open, "nothing set again while nothing is pressed; the panel stays")
+env.FpCarDamage, env.FpSetCarDamage = nil, nil
+calls.texts = {}
+env.draw()
+assert(not calls.texts["Damage"], "no shim: no Damage pills")
+
+env.FpSpawnCatalog = prevCatalog
+env.gSpawn.open = false
+reg["game.paused"] = false
+print("hud damage pills checks passed")
 env.pauseMenuAlpha = 0
 env.optButton, env.UiBlur, env.UiText = prevOptButton, nil, prevUiText
-print("hud map panel checks passed")

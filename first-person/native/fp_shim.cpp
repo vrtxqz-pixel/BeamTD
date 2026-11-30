@@ -4011,6 +4011,8 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSky", lua_FpSky);
     reg(L, "FpMapView", bmapg::luaGet);
     reg(L, "FpSetMapView", bmapg::luaSet);
+    reg(L, "FpCarDamage", sbg::luaDamage);
+    reg(L, "FpSetCarDamage", sbg::luaSetDamage);
     reg(L, "FpSkyLevel", lua_FpSkyLevel);
     reg(L, "FpGetPerf", lua_FpGetPerf);
     reg(L, "FpGetHealth", lua_FpGetHealth);

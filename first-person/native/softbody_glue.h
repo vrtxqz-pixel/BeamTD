@@ -22,6 +22,7 @@ int gNCat;
 bool gCatDone;
 sb::Def gDefs[kMaxCat];
 bool gDefOk[kMaxCat];
+inline float damage();  // the damage setting (below, with the Spawn panel)
 
 struct Slot {
     bool used;
@@ -343,6 +344,7 @@ inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     s = Slot();
     const sb::Def& d = gDefs[ci];
     if (!sb::carInit(s.car, d, at, yaw)) { say("Out of memory"); return -1; }
+    s.car.deformScale = damage();
     sb::visuals(s.car);
     s.used = true;
     s.cat = ci;
@@ -813,6 +815,47 @@ inline int catalogEntries(lua_State* L, int n) {
     return n;
 }
 
+// ---- the damage setting (the Spawn panel, assets/ui/spawn.lua; files/sb_damage.txt) ------------------
+// Every car's beamDeform times sb::kDamageLow (BeamNG's values), kDamageNormal (the default) or kDamageHigh.
+float gDamage = sb::kDamageNormal;
+bool gDamageRead;
+inline bool damagePath(char* out, size_t n) {
+    char files[400];
+    if (!modFilesDir(files, sizeof files)) return false;
+    snprintf(out, n, "%s/sb_damage.txt", files);
+    return true;
+}
+inline float damageClamp(float s) { return s < sb::kDamageHigh ? sb::kDamageHigh : (s > sb::kDamageLow ? sb::kDamageLow : s); }
+inline float damage() {
+    if (!gDamageRead) {
+        gDamageRead = true;
+        char p[500], t[32] = "";
+        float s = 0;
+        if (damagePath(p, sizeof p) && tdmod::readFile(p, t, sizeof t) && sscanf(t, "%f", &s) == 1 && s > 0) gDamage = damageClamp(s);
+    }
+    return gDamage;
+}
+// Saved, and applied to the cars already out as well as the next ones.
+inline void setDamage(float s) {
+    damage();
+    gDamage = damageClamp(s);
+    for (Slot& sl : gCars)
+        if (sl.used) sl.car.deformScale = gDamage;
+    char p[500], t[32];
+    int n = snprintf(t, sizeof t, "%.2f\n", gDamage);
+    if (damagePath(p, sizeof p)) tdmod::writeFile(p, t, (size_t)n);
+}
+// FpCarDamage() -> the setting (sb::kDamageLow, kDamageNormal or kDamageHigh)
+inline int luaDamage(lua_State* L) {
+    l_pushnumber(L, damage());
+    return 1;
+}
+// FpSetCarDamage(setting)
+inline int luaSetDamage(lua_State* L) {
+    setDamage((float)l_tonumber(L, 1));
+    return 0;
+}
+
 // ---- driving ---------------------------------------------------------------------------------------
 // The car within reach of the player's feet (its node box, sideways), or -1.
 inline int nearest(Vec3 feet, float reach) {
@@ -973,6 +1016,14 @@ inline const char* debugCommand(const char* cmd) {
     static char out[640];
     out[0] = 0;
     readCatalog();
+    if (!strncmp(cmd, "damage", 6)) {  // "damage [setting]": the damage setting, set when given
+        float s = 0;
+        if (sscanf(cmd + 6, "%f", &s) == 1) setDamage(s);
+        int carsAt = 0;
+        for (Slot& sl : gCars) carsAt += sl.used && sl.car.deformScale == damage();
+        snprintf(out, sizeof out, "damage %.2f (%d cars at it)", damage(), carsAt);
+        return out;
+    }
     if (!strncmp(cmd, "spawn ", 6)) {
         char name[64];
         float x = 0, y = 0, z = 0, yaw = 0;

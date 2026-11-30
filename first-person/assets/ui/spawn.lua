@@ -5,12 +5,41 @@
 -- The native side (fp_shim.cpp) lists what can be spawned:
 --   FpSpawnCatalog() -> { {key, name, category, source, mod}, ... }, room, message
 --   FpSpawnItem(key) -> true when it will appear in front of the player
+--   FpCarDamage() -> the soft-body cars' damage setting; FpSetCarDamage(setting) (saved, applied at once)
 -- Without the shim (FpSpawnCatalog nil) the pause menu shows no Spawn button.
 
 gSpawn = gSpawn or { open = false, source = "All", category = "", item = "", search = "",
 	scroll = {0, 0, 0}, drag = nil, searching = false, catalog = nil, room = 0, msg = "" }
 
 local SPAWN_ROW = 46
+
+-- How easily the soft-body cars crumple (native/softbody.h kDamage*): the share of BeamNG's beamDeform a
+-- beam holds once it has given. Low keeps BeamNG's beam strengths.
+SPAWN_DAMAGE = { {"Low", 1.0}, {"Normal", 0.4}, {"High", 0.2} }
+SPAWN_DAMAGE_W = 3 * 112 + 2 * 8
+
+function spawnIsSoftBody(it)
+	return it ~= nil and string.sub(it.key or "", 1, 3) == "sb:"
+end
+
+-- The Damage pills at the right of the details box (a soft-body car selected).
+local function damagePills()
+	if FpCarDamage == nil or FpSetCarDamage == nil then return end
+	local cur = FpCarDamage()
+	UiPush()
+		UiAlign("top left")
+		UiFont("font/regular.ttf", 22)
+		UiColor(1, 1, 1, 0.75)
+		UiText("Damage")
+		UiTranslate(0, 34)
+		for i, d in ipairs(SPAWN_DAMAGE) do
+			if optPill("spawndmg" .. i, d[1], 112, 44, math.abs(cur - d[2]) < 0.01) then
+				FpSetCarDamage(d[2])
+			end
+			UiTranslate(120, 0)
+		end
+	UiPop()
+end
 
 local function lower(s) return string.lower(s or "") end
 
@@ -278,13 +307,21 @@ function spawnPanel()
 			UiTranslate(16, 14)
 			UiAlign("top left")
 			if sel ~= nil then
+				local tw = dw - 32
+				if spawnIsSoftBody(sel) and FpCarDamage ~= nil then
+					tw = dw - 32 - SPAWN_DAMAGE_W - 24
+					UiPush()
+						UiTranslate(dw - 32 - SPAWN_DAMAGE_W, 0)
+						damagePills()
+					UiPop()
+				end
 				UiFont("font/regular.ttf", 30)
 				UiColor(1, 1, 1)
-				UiText(textFit(sel.name, dw - 32))
+				UiText(textFit(sel.name, tw))
 				UiTranslate(0, 42)
 				UiFont("font/regular.ttf", 22)
 				UiColor(1, 1, 1, 0.75)
-				UiText(textFit((sel.mod and ("Mod: " .. sel.source) or "Built-in: this level") .. "    Category: " .. sel.category, dw - 32))
+				UiText(textFit((sel.mod and ("Mod: " .. sel.source) or "Built-in: this level") .. "    Category: " .. sel.category, tw))
 			elseif #cat == 0 then
 				UiFont("font/regular.ttf", 24)
 				UiColor(1, 1, 1, 0.6)
