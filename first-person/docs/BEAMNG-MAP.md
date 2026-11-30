@@ -66,6 +66,10 @@ What it needed beyond Grid Map:
   by the Prefab's position, rotation and scale (see the module's notes on the two formats' origins).
 - **PBR terrain materials** (BeamNG 1.5 on): a base colour tiled every `baseColorBaseTexSize`
   metres with grey-centred detail and macro maps, beside 0.21's diffuse and detail.
+- **Opacity maps** (BeamNG 1.5 materials): a cutout's or glass's alpha is its first stage's
+  `opacityMap`, not its colour map's alpha (19 of Pepper Valley's: the trees' leaves, fences, road
+  lines, logos; without it they drew as solid cards). Only the maps' converter reads them
+  (`tools/beam_render.py`, `opacity_maps`); the cars keep their colour maps' alpha.
 - **Forest collision by shape** (`SCL1`, `native/bmap.h`): 694,963 forest items. Each shape's
   collision mesh is written once and each instance tested through its own matrix, from a grid of
   cells (written out per instance, the rocks alone would be about 45 million triangles).

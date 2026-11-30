@@ -468,6 +468,28 @@ def test_level2(tmp):
           'a bend keeps its samples: %d triangles, all 3 cm over the ground' % len(bend))
 
 
+# ---- BeamNG 1.5's opacity maps (tools/beam_render.py) ----------------------------------------------
+def test_opacity_map(tmp):
+    import beam_mesh as BM
+    import beam_render as BRR
+    d = os.path.join(tmp, 'opacity')
+    os.makedirs(d)
+    Image.new('RGBA', (8, 8), (40, 120, 30, 255)).save(os.path.join(d, 'leaves_b.color.png'))
+    op = Image.new('L', (8, 8), 0)
+    op.paste(255, (4, 0, 8, 8))  # opaque on the right half only
+    op.save(os.path.join(d, 'leaves_o.data.png'))
+    json.dump({'leaves': {'name': 'leaves', 'mapTo': 'leaves', 'version': 1.5, 'alphaTest': True, 'alphaRef': 127,
+                          'Stages': [{'baseColorMap': 'leaves_b.color.png', 'opacityMap': 'leaves_o.data.png'}, {}, {}, {}]}},
+              open(os.path.join(d, 'main.materials.json'), 'w'))
+    mats = BM.Materials([d], [tmp])
+    rgba, _, flags = BRR.bake(mats, 'leaves', (1, 1, 1, 1), 64, opacity_maps=True)
+    a = rgba[..., 3] if rgba is not None else None
+    check(a is not None and bool(flags & BRR.FLAG_CUTOUT) and a[:, :3].max() < 0.1 and a[:, 5:].min() > 0.9,
+          "a cutout's opacity map is its alpha (BeamNG 1.5): cut out where it is black")
+    rgba, _, _ = BRR.bake(mats, 'leaves', (1, 1, 1, 1), 64)
+    check(rgba is not None and rgba[..., 3].min() > 0.99, "without opacity_maps (the cars) the colour map's alpha, as before")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         got = test_level(tmp)
@@ -476,6 +498,7 @@ def main():
             test_damage(data)
             test_mod(mod, data)
         test_level2(tmp)
+        test_opacity_map(tmp)
     for p in sys.argv[1:]:
         test_converted(p)
     print('test_beam_level: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))

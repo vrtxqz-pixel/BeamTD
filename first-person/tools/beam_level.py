@@ -442,7 +442,7 @@ class Out:
         elif ce:
             rgba, colour, flags = None, tuple(int(v) / 255.0 for v in ce.groups()) + (1.0,), 0
         else:
-            rgba, colour, flags = br.bake(self.mats, name, (1, 1, 1, 1), cap or self.tex_cap)
+            rgba, colour, flags = br.bake(self.mats, name, (1, 1, 1, 1), cap or self.tex_cap, opacity_maps=True)
         f = (F_GLASS if flags & br.FLAG_GLASS else 0) | (F_CUTOUT if flags & br.FLAG_CUTOUT else 0) | (F_TWO_SIDED if flags & br.FLAG_TWO_SIDED else 0)
         f |= extra
         if f & F_DECAL and rgba is not None and rgba[..., 3].min() < 0.5:
