@@ -737,6 +737,12 @@ struct Impact { V3 at, normal; float speed, mass, carIn; uint16_t who; };
 const int kMaxImpacts = 32;
 const float kMaxRel = 60.0f;  // m/s, a node's speed relative to the car (crashes stay well below)
 const float kOutSpeed = 3.0f;  // m/s, the fastest a node inside the level is led out
+// The damage setting (the Spawn panel; Car::deformScale): what share of its beamDeform a beam holds once
+// it has given (substep). With BeamNG's own values this physics crumples less than BeamNG's (closed) core
+// does: its glass thresholds, set for BeamNG, are reached later, and the Covet's front crushed 0.2 m into a
+// wall at 50 km/h where a real compact car's crushes about 0.4. Normal is set so that crash crushes it
+// about 0.38 m and cracks its windshield; Low keeps BeamNG's values; High is softer still.
+const float kDamageLow = 1.0f, kDamageNormal = 0.4f, kDamageHigh = 0.2f;
 
 // What a hit breaks (the radius the caller carves, 0 none). The car itself must be moving into it: a
 // crushed node ringing at the speed cap on a parked wreck dug the car through the floor and into
@@ -767,6 +773,8 @@ struct Car {
     float *x = nullptr, *y, *z, *vx, *vy, *vz, *fx, *fy, *fz, *im, *mass;
     float *L0 = nullptr, *Lmin, *Lmax;  // beam rest length now (plastic) and its limits
     float* cS = nullptr;                // beam damping scale (carInit)
+    float* L0s = nullptr;               // beam rest length at spawn (BeamNG's hardening is measured from it)
+    float deformScale = 1.0f;           // every beam's beamDeform times this (the player's damage setting)
     uint8_t* broken = nullptr;          // beams
     uint8_t* bent = nullptr;            // beams that have deformed at least once
     float* hL0 = nullptr;               // hydro rest length at rest
@@ -882,7 +890,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.n = d.nNodes;
     size_t nn = (size_t)d.nNodes;
     c.x = (float*)calloc(nn * 11, sizeof(float));
-    c.L0 = (float*)calloc((size_t)d.nBeams * 4 + 1, sizeof(float));
+    c.L0 = (float*)calloc((size_t)d.nBeams * 5 + 1, sizeof(float));
     c.broken = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.bent = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.hL0 = (float*)calloc((size_t)d.nHydros + 1, sizeof(float));
@@ -910,6 +918,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.Lmin = c.L0 + d.nBeams;
     c.Lmax = c.Lmin + d.nBeams;
     c.cS = c.Lmax + d.nBeams;
+    c.L0s = c.cS + d.nBeams;
     Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
     for (int i = 0; i < d.nNodes; ++i) {
         V3 r = v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]);
@@ -926,6 +935,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         float lim = b.defLim < 1e30f ? b.defLim : 1e30f, limx = b.defLimExp < 1e30f ? b.defLimExp : 1e30f;
         c.Lmin[i] = lim < 1e29f ? c.L0[i] * fmaxf(0.02f, 1.0f - lim) : 0.0f;
         c.Lmax[i] = limx < 1e29f ? c.L0[i] * (1.0f + limx) : 1e30f;
+        c.L0s[i] = c.L0[i];
         if (b.k <= 0 && b.type != B_BOUNDED) c.broken[i] = 2;  // springless rows (BeamNG skips them too)
     }
     for (int t = 0; t < d.nDgTrig; ++t) c.dgRest[t] = c.L0[d.dgTrig[t].beam];
@@ -1104,7 +1114,7 @@ inline void substep(Car& c, const World& w, float dt) {
         } else {
             F = b.k * ext + b.c * vd;
         }
-        float Fs = b.k * ext;  // the spring part decides deformation and breaking
+        float Fs = b.k * ext;  // the spring part decides breaking; with the damper's, yielding
         if (b.type != B_BOUNDED) {
             float af = fabsf(Fs);
             if (af > b.strength) {
@@ -1113,13 +1123,32 @@ inline void substep(Car& c, const World& w, float dt) {
                 breakGroup(c, b.group);
                 continue;
             }
-            if (af > b.deform) {
-                // plastic flow: the rest length moves until the spring holds exactly beamDeform
-                float nl = ext > 0 ? L - b.deform / b.k : L + b.deform / b.k;
-                nl = clampf(nl, c.Lmin[i], c.Lmax[i]);
+            // BeamNG: beamDeform rises as a beam deforms (and falls when it is pushed back the other way);
+            // here by how far its rest length has moved from its length at spawn. Hardened past
+            // beamStrength, the spring breaks it. deformScale, the player's damage setting: a beam first
+            // gives at BeamNG's beamDeform, then holds only that share of it (a crush rail folds on at a
+            // lower force than its first buckle), so spawning, parking and driving bend nothing that
+            // BeamNG's values would not, and crashes crumple further.
+            const float r = fmaxf(c.L0s[i] > 1e-6f ? c.L0[i] / c.L0s[i] : 1.0f, 1e-3f);
+            const float hard = b.deform * (ext < 0 ? 1.0f / r : r);
+            const float holdF = hard * c.deformScale;
+            const float yieldF = c.bent[i] ? holdF : hard;
+            const float Fd = b.c * vd;
+            float load = Fs + Fd;  // the damper counts too, so a fast crash yields sooner (Rigs of Rods' rule)
+            if ((load < 0) != (Fs < 0)) load = Fs;
+            if (fabsf(load) > yieldF) {
+                // plastic flow: the rest length moves until spring and damper hold exactly the hold force
+                float spring = (ext > 0 ? holdF : -holdF) - Fd;
+                spring = ext > 0 ? fmaxf(spring, 0.0f) : fminf(spring, 0.0f);
+                float nl = clampf(L - spring / b.k, c.Lmin[i], c.Lmax[i]);
                 if (!c.bent[i]) { c.bent[i] = 1; ++c.beamsDeformed; }
                 c.deformation += fabsf(nl - c.L0[i]);
                 c.L0[i] = nl;
+                // this substep already pushes with what the beam holds now: computed from the old rest
+                // length, a crushing beam passed on more than it yields at, the more the faster the crash
+                ext = L - nl;
+                F = b.k * ext + Fd;
+                if (b.type == B_SUPPORT && F > 0) F = 0;
             }
         }
         float fxv = F * dx, fyv = F * dy, fzv = F * dz;

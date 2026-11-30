@@ -11,7 +11,7 @@ namespace sbs {
 
 struct Params {
     float strain0 = 0.005f, strain1 = 0.05f;  // permanent change of a beam's length: none .. full smoothing
-    float pull = 0.6f;                        // share of the way to the rest-shape position, a pass
+    float pull = 0.4f;                        // share of the way to the rest-shape position, a pass
     int passes = 2;
     float maxMove = 0.06f;                    // m a pass, at most
     bool local = true;                        // the rest shape turned as each node's neighbours turned (else as the car)

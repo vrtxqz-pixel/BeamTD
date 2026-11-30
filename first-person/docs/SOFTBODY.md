@@ -148,7 +148,7 @@ Converted cars and BeamNG's data are never kept in git.
 - **Softer crash creases** (`native/sb_smooth.h`, called by `carNodes` before the nodes go to the GPU).
   In a hard crash neighbouring nodes end up far apart and the mesh bound to them creases and spikes.
   Each node whose beams have bent for good (its beams' rest lengths changed by 0.5 % to 5 % and more, or
-  broken) is pulled, two passes, 60 % of the way towards where its rest shape puts it among its unbroken
+  broken) is pulled, two passes, 40 % of the way (60 % in v79) towards where its rest shape puts it among its unbroken
   beam neighbours: their centre now plus its rest offset turned the way those neighbours turned (the
   rotation nearest their rest-to-now covariance, leaning on the car's when they are all in one plane).
   At most 6 cm a pass. Nodes whose beams never bent (suspension travel, steering, driving), the wheel
@@ -157,6 +157,59 @@ Converted cars and BeamNG's data are never kept in git.
   Measured on the 90 km/h wall crash (`test_softbody`): crash-made folds turned over 30 degrees 3.7 ->
   2.1 % (Covet), 4.8 -> 3.0 % (Pessima), 2.1 -> 1.2 % (D-Series); the very front can be drawn a few cm
   further forward than the physics' nodes (the D-Series' bumper about 5 cm against a wall, 10 cm after).
+
+## Crash damage and the Damage setting (v80)
+
+The user, after v79: "the damage is too little, even on high speed". The car data was checked against
+BeamNG 0.22's own loader (`lua/vehicle/jbeam/stage2.lua` `obj:setBeam`: strength, spring, damp,
+dampCutoffHz, deform, deformLimit, deformLimitExpansion, precompression; `jbeam/scaling.lua`; the Covet's
+info files: 940-955 kg, ours 902 without fuel): the converted values and masses are BeamNG's. The
+difference is in BeamNG's closed physics core, so v80 changes ours (`substep`, `native/softbody.h`):
+
+- **The force at yield.** A beam that yielded still pushed that substep with the spring force of its old
+  rest length, more than beamDeform, and the more the faster it was crushed: a fast crash made the car
+  stiffer. It now pushes with what it yields at (about 15 % more crush).
+- **The damper counts.** A beam yields when spring and damper together pass the yield force (Rigs of
+  Rods' rule, BeamNG's ancestor), so a fast crash yields sooner; the flow leaves spring and damper holding
+  exactly the yield force.
+- **Hardening and tearing** (BeamNG's documentation: "beamDeform increases as the beam deforms"): the
+  yield force is beamDeform times the rest length at spawn over the rest length now when compressed (the
+  inverse when stretched), so it rises the further a beam has gone and falls when pushed back. A beam
+  hardened past beamStrength breaks: parts can tear off in hard crashes (before, the yield cap kept
+  nearly every beam below its strength).
+- **The Damage setting** (Spawn panel, shown with a soft-body car selected: Low, Normal, High; saved in
+  `files/sb_damage.txt`, applied to the cars already out too; `FpCarDamage`/`FpSetCarDamage`, harness
+  `sb damage [setting]`): a beam first gives at BeamNG's beamDeform (hardened as above), then holds only
+  1.0 (Low: BeamNG's values), 0.4 (Normal, the default) or 0.2 (High) of it, as a crush rail folds on at a
+  lower force than its first buckle. So nothing bends that BeamNG's values would not bend: spawning,
+  parking, full throttle and full lock bend nothing at any setting (`probe` in the v80 logs); a full stop
+  from 78 km/h moves four of the Pessima's engine-mount beams by 0.1-1.4 mm, at Low as well. A first
+  version scaled the yield force itself (0.5 / 0.3): the Covet's engine-mount beams (about 4 MN/m against
+  7-16 kN of beamDeform, under 2 mm of give) then bent as it settled after spawning, which the engine
+  harness caught, and High bent beams while driving.
+- **How much** (`sweep-v80.txt` and `v79-vs-v80.txt` in the v80 logs; the crush measure below), Covet /
+  Pessima / D-Series, 50 / 90 / 120 km/h into a wall:
+  - v79: 0.14 / 0.19 / 0.12 m at 50, 0.34 / 0.46 / 0.35 m at 90, 0.55 / 0.70 / 0.54 m at 120.
+  - Low: 0.16 / 0.25 / 0.20 m at 50, 0.44 / 0.60 / 0.42 m at 90, 0.76 / 0.91 / 0.63 m at 120.
+  - Normal: 0.30 / 0.39 / 0.34 m at 50, 0.82 / 1.06 / 0.70 m at 90, 1.65 m (Pessima) and 1.03 m
+    (D-Series) at 120; the Covet tips over against the wall at 120 (the measure reads 2.4 m).
+  - High: 0.42 / 0.56 / 0.44 m at 50, 1.22 / 1.47 / 0.95 m at 90, 1.93 / 2.23 / 1.40 m at 120.
+
+  Against v79 the same crash crushes the front two to three times as far and bends about three times as
+  much metal (plastic change: Covet at 90 km/h 23 m in v79, 71 m at Normal). At Normal a 50 km/h wall
+  crash leaves the Covet 0.38 m and the Pessima 0.42 m shorter as drawn, bumper to tail (a real compact
+  car's front crushes about 0.4 m), and cracks all three windshields, as BeamNG's own trigger ratios
+  expect. Every `test_softbody` check passes at Normal for the three cars. At Low and High
+  (`SB_DAMAGE=1.0` / `0.2 test_softbody car.sbc`) driving, parking, steering, the map and car-to-car
+  pass; what differs are checks tuned on Normal's crashes: at Low the Covet's drawn length after 50 km/h
+  (a torn-off front part lies at the wall) and the D-Series' crease smoothing (a mild crash, little to
+  smooth); at High the Covet's drawn front 11 cm past the physics' (8 cm allowed), the Pessima's crease
+  smoothing and its pushed wreck (below, Known).
+- Measure it: `SB_CRASH_SWEEP=15,30,50,90,120 SB_DAMAGE=0.4 test_softbody car.sbc` (crush, rebound, broken
+  beams, the windshield's progress per speed). Crush is how much shorter the body is between its 10th and
+  90th percentile nodes along the run, so it leaves out the very front (which crushes more) and any part
+  torn off: the Covet at Low and 50 km/h loses a low front part (17 nodes, 8.5 kg) that stays at the wall
+  while the car rolls back.
 
 ## Converting a car
 
@@ -240,12 +293,16 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
 - The car casts only its contact shadow (it is not in the voxel shadow volume); the ground under it
   is darkened on a plane through its tyres, so on a step or a slope's edge the patch can float or be
   cut off. Since v76 the windows are see-through glass (before, opaque as the engine's own glass).
-- Glass can need harder crashes than in BeamNG: this physics crumples less, so BeamNG's trigger ratios
-  are reached later. Desktop wall crashes (`test_softbody`): at 50 km/h the Covet loses its headlights
-  (its windshield's beams reach 44 % of their ratio), the Pessima its headlights and windshield, the
-  D-Series its windshield; at 90 km/h the Covet's and Pessima's windshields crack and their front door
-  windows shatter, the D-Series loses its windshield and rear window. BeamNG's ratios are kept as
+- Glass breaks by BeamNG's trigger ratios, so it follows the Damage setting: at Normal (v80's default) a
+  50 km/h wall crash cracks the windshields of all three cars, as those ratios expect; at Low (BeamNG's
+  beam values in this physics) the Covet's needs between 50 and 90 km/h. BeamNG's ratios are kept as
   they are.
+- At High (v80) the crease smoothing can draw the very front up to 11 cm past the physics' nodes against
+  a wall (the Covet; within 8 cm at Normal). A wreck held at full throttle against a wall can get stuck:
+  the Pessima at High, after 50 km/h and 5 s of full throttle and full lock into the wall, sits with its
+  crushed front in the hole it broke (80 nodes past the wall face), one driven front wheel in the air and
+  the other nearly unloaded, so its open differential spins the lifted wheel and it cannot reverse out
+  (at Normal it backs 18 m).
 - The D-Series' lamps do not break: its 0.21 data names lamp materials (`gavril_lights`,
   `pickup_glass`) that its lamp meshes do not have (`gavril_highbeam`, `pickup_lowbeamglass`, ...),
   and a material switches only where the names match. Its windows do.
