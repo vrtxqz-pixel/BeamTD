@@ -58,6 +58,7 @@
 #include "grab.h"
 #include "start_guard.h"
 #include "sb_audio.h"
+#include "shader_fix.h"
 struct lua_State;
 typedef int (*lua_CFunction)(lua_State*);
 typedef double lua_Number;
@@ -4084,6 +4085,19 @@ void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (!us::draw(o_glDrawArrays, mode, first, count)) o_glDrawArrays(mode, first, count);
 }
 
+// ---- the engine's shaders corrected as they compile (native/shader_fix.h) ----
+void (*o_glShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+void h_glShaderSource(GLuint s, GLsizei n, const GLchar* const* str, const GLint* len) {
+    if (char* fixed = sfix::patchParts(n, str, len)) {
+        const GLchar* one = fixed;
+        o_glShaderSource(s, 1, &one, nullptr);
+        free(fixed);
+        LOG("normal smoothing shader %u fixed (the line across the ground 4 m ahead)", s);
+        return;
+    }
+    o_glShaderSource(s, n, str, len);
+}
+
 // ---- GOT patching ---------------------------------------------------------
 #if defined(__LP64__)
 typedef Elf64_Rela PltRel;
@@ -4281,6 +4295,7 @@ __attribute__((constructor)) void init() {
         {"glUseProgram", (void*)h_glUseProgram, (void**)&o_glUseProgram},
         {"glLinkProgram", (void*)h_glLinkProgram, (void**)&o_glLinkProgram},
         {"glDrawArrays", (void*)h_glDrawArrays, (void**)&o_glDrawArrays},
+        {"glShaderSource", (void*)h_glShaderSource, (void**)&o_glShaderSource},
     };
     int n = installHooks(hooks, sizeof hooks / sizeof hooks[0]);
     LOG("first-person hooks installed: %d of %d", n, (int)(sizeof hooks / sizeof hooks[0]));

@@ -8,9 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../native/softbody.h"
+#include "../native/sb_smooth.h"
 #include "../native/sb_audio.h"
 #include "../native/bmap_sb.h"
 #include "bmap_writer.h"
@@ -246,24 +249,33 @@ static void testBox() {
     sb::carFree(k);
 }
 
-// The skinned mesh (sb::renderNodes + sb::skinVertex, the vertex shader's formula) for car c.
-static void skinAll(const sb::Car& c, std::vector<sb::V3>& pos, std::vector<sb::V3>& nrm) {
+// The skinned mesh (sb::renderNodes + sb::skinVertex, the vertex shader's formula) for car c; smooth:
+// with the drawing's softer crash creases (native/sb_smooth.h), as native/softbody_gl.h uploads them.
+static void skinAll(const sb::Car& c, std::vector<sb::V3>& pos, std::vector<sb::V3>& nrm, const sbs::Params* smooth = nullptr) {
     const sb::Def& d = *c.d;
     std::vector<float> rn((size_t)sb::renderNodeCount(d) * 4);
     sb::renderNodes(c, rn.data());
+    if (smooth) {
+        sbs::Graph g;
+        sbs::Scratch s;
+        if (sbs::graphBuild(g, d)) sbs::smooth(g, c, rn.data(), s, *smooth);
+        sbs::scratchFree(s);
+        sbs::graphFree(g);
+    }
     pos.resize((size_t)d.nVert);
     nrm.resize((size_t)d.nVert);
     for (int i = 0; i < d.nVert; ++i) pos[i] = sb::skinVertex(rn.data(), d.verts[i], &nrm[i]);
 }
 
-static void writePPM(const char* path, const sb::Car& c) {
+static void writePPM(const char* path, const sb::Car& c, bool smooth = false) {
     // side view of the skinned mesh (x right = -Z, y up), lit from the camera's side and above
     const int W = 640, H = 300;
     std::vector<unsigned char> img((size_t)W * H * 3, 40);
     std::vector<float> depth((size_t)W * H, 1e30f);
     const sb::Def& d = *c.d;
     std::vector<sb::V3> pos, nrm;
-    skinAll(c, pos, nrm);
+    const sbs::Params drawn;
+    skinAll(c, pos, nrm, smooth ? &drawn : nullptr);
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
     float cx = (lo.z + hi.z) * 0.5f, cy = (lo.y + hi.y) * 0.5f, scale = 120;
@@ -310,9 +322,10 @@ static void writePPM(const char* path, const sb::Car& c) {
 }
 
 // The mesh along the car (its extent on z, the car facing -z) and checks that it is whole.
-static float meshLength(const sb::Car& c, const char* what, float* front) {
+static float meshLength(const sb::Car& c, const char* what, float* front, bool smooth = false) {
     std::vector<sb::V3> pos, nrm;
-    skinAll(c, pos, nrm);
+    const sbs::Params drawn;
+    skinAll(c, pos, nrm, smooth ? &drawn : nullptr);
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
     float zlo = 1e30f, zhi = -1e30f;
@@ -328,6 +341,74 @@ static float meshLength(const sb::Car& c, const char* what, float* front) {
     CHECK(outside == 0, "%s: the mesh stays within 0.5 m of the nodes (%d vertices outside)", what, outside);
     if (front) *front = zlo;
     return zhi - zlo;
+}
+
+// The creases a crash made, where the drawing's smoothing moves the mesh (over 1 mm): each fold between
+// neighbouring triangles against the same fold on the car at rest, as the physics has the nodes (0) and
+// as drawn (1): the mean change and the share of folds turned over 30 degrees; and how far nodes moved.
+struct Creases { int pairs = 0, nodes = 0; float mean0 = 0, mean1 = 0, sharp0 = 0, sharp1 = 0, moveMean = 0, moveMax = 0; };
+static Creases creases(const sb::Car& c, const sbs::Params& pr) {
+    const sb::Def& d = *c.d;
+    std::vector<sb::V3> p0, n0, p1, n1, pr0, nr0;
+    skinAll(c, p0, n0, nullptr);
+    skinAll(c, p1, n1, &pr);
+    sb::Car rest;
+    sb::carInit(rest, d, sb::v3(0, 0, 0), 0);
+    skinAll(rest, pr0, nr0, nullptr);
+    sb::carFree(rest);
+    auto face = [&](const std::vector<sb::V3>& p, uint32_t t) {
+        sb::V3 a = p[d.idx[t]], b = p[d.idx[t + 1]], e = p[d.idx[t + 2]];
+        sb::V3 cr = sb::cross(b - a, e - a);
+        float l = sb::len(cr);
+        return l > 1e-12f ? cr * (1.0f / l) : sb::v3(0, 0, 0);
+    };
+    auto fold = [](sb::V3 a, sb::V3 b) { return acosf(fmaxf(-1.0f, fminf(1.0f, sb::dot(a, b)))) * 57.29578f; };
+    std::unordered_map<uint64_t, std::pair<int64_t, int64_t>> edges;
+    for (uint32_t t = 0; t + 2 < (uint32_t)d.nIdx; t += 3)
+        for (int k = 0; k < 3; ++k) {
+            uint32_t a = d.idx[t + k], b = d.idx[t + (k + 1) % 3];
+            uint64_t key = a < b ? ((uint64_t)a << 32 | b) : ((uint64_t)b << 32 | a);
+            auto it = edges.find(key);
+            if (it == edges.end()) edges[key] = {(int64_t)t, -1};
+            else if (it->second.second < 0) it->second.second = t;
+        }
+    Creases r;
+    int sharp0 = 0, sharp1 = 0;
+    for (const auto& e : edges) {
+        if (e.second.second < 0) continue;
+        uint32_t ta = (uint32_t)e.second.first, tb = (uint32_t)e.second.second;
+        float moved = 0;
+        for (int k = 0; k < 3; ++k) {
+            moved = fmaxf(moved, sb::len(p1[d.idx[ta + k]] - p0[d.idx[ta + k]]));
+            moved = fmaxf(moved, sb::len(p1[d.idx[tb + k]] - p0[d.idx[tb + k]]));
+        }
+        if (moved < 0.001f) continue;
+        sb::V3 fa0 = face(p0, ta), fb0 = face(p0, tb), fa1 = face(p1, ta), fb1 = face(p1, tb), far = face(pr0, ta), fbr = face(pr0, tb);
+        if (sb::len(fa0) == 0 || sb::len(fb0) == 0 || sb::len(fa1) == 0 || sb::len(fb1) == 0 || sb::len(far) == 0 || sb::len(fbr) == 0) continue;
+        float rest0 = fold(far, fbr), a0 = fabsf(fold(fa0, fb0) - rest0), a1 = fabsf(fold(fa1, fb1) - rest0);
+        r.mean0 += a0, r.mean1 += a1;
+        sharp0 += a0 > 30, sharp1 += a1 > 30;
+        ++r.pairs;
+    }
+    if (r.pairs) {
+        r.mean0 /= r.pairs, r.mean1 /= r.pairs;
+        r.sharp0 = sharp0 / (float)r.pairs, r.sharp1 = sharp1 / (float)r.pairs;
+    }
+    // the nodes as drawn against the physics'
+    std::vector<float> a((size_t)sb::renderNodeCount(d) * 4), b;
+    sb::renderNodes(c, a.data());
+    b = a;
+    sbs::Graph g;
+    sbs::Scratch s;
+    if (sbs::graphBuild(g, d)) sbs::smooth(g, c, b.data(), s, pr);
+    for (int i = 0; i < c.n; ++i) {
+        float m = sb::len(sb::v3(b[4 * i] - a[4 * i], b[4 * i + 1] - a[4 * i + 1], b[4 * i + 2] - a[4 * i + 2]));
+        if (m > 0) ++r.nodes, r.moveMean += m, r.moveMax = fmaxf(r.moveMax, m);
+    }
+    if (r.nodes) r.moveMean /= r.nodes;
+    sbs::scratchFree(s);
+    sbs::graphFree(g);
+    return r;
 }
 
 static void testCollisions(const sb::Def& d);
@@ -459,9 +540,18 @@ static void testReal(const char* path, const char* ppm) {
     for (int i = 0; i < k.n; ++i) k.vz[i] -= 13.9f;
     for (int i = 0; i < d.nWheels; ++i) k.wOmega[i] = k.wSign[i] * 13.9f / d.wheels[i].radius;
     k.handbrake = false;
+    float deepest0 = 1e30f, deepest1 = 1e30f;  // the mesh's front through the impact: as the physics has it, as drawn
+    const sbs::Params drawn;
     for (int fr = 0; fr < 90; ++fr) {
         sb::step(k, tw.w, 1.0f / 30);
         sb::visuals(k);
+        if (k.n && minZ(k) < -24.0f) {
+            std::vector<sb::V3> pos, nrm;
+            skinAll(k, pos, nrm, nullptr);
+            for (const sb::V3& p : pos) deepest0 = fminf(deepest0, p.z);
+            skinAll(k, pos, nrm, &drawn);
+            for (const sb::V3& p : pos) deepest1 = fminf(deepest1, p.z);
+        }
         if (getenv("SB_TRACE") && fr % 6 == 0)
             printf("  t %.2f speed %.2f origin z %.2f gear %d brake %.1f hb %d asleep %d impacts so far %.1f\n", fr / 30.0f, k.speed, k.origin.z, k.gear, k.brake,
                    k.handbrake, k.asleep, k.maxImpact);
@@ -473,6 +563,10 @@ static void testReal(const char* path, const char* ppm) {
     CHECK(k.beamsDeformed > 50, "the front crumples: %d beams", k.beamsDeformed);
     float front = 0, len1 = meshLength(k, "after the crash", &front);
     printf("mesh after the crash: %.3f m long (was %.3f), front at z %.3f\n", len1, len0, front);
+    printf("against the wall: the mesh's front at most z %.3f as the physics has it, %.3f as drawn (smoothed)\n", deepest0, deepest1);
+    // the drawing's softening turns the bumper's binding triangles back towards their rest shape, which swings the
+    // very front a few cm forward (the D-Series' about 5); the physics' own mesh already reaches past the wall face
+    CHECK(deepest0 < 1e29f && deepest1 > deepest0 - 0.08f, "the drawn front stays within 8 cm of the physics' against the wall: %.3f vs %.3f", deepest1, deepest0);
     CHECK(len1 < len0 - 0.05f, "the mesh crumples with the nodes: %.3f -> %.3f m", len0, len1);
     CHECK(front > -25.15f, "the bumper's mesh stops at the wall: front z %.3f", front);
     if (d.nDg) {  // the crash breaks the windshield (cracked) and the headlights; their materials switch
@@ -519,6 +613,43 @@ static void testReal(const char* path, const char* ppm) {
         printf("crash 90 km/h: plastic change %.2f m, deform groups gone:%s, dead %d\n", h.deformation, went90, h.dead);
         CHECK(!h.dead, "survives the 90 km/h crash numerically");
         CHECK(windshield < 0 || h.dgOn[windshield], "the 90 km/h crash cracks the windshield");
+        // the drawing's softer crash creases (native/sb_smooth.h): the folds rounder, the crumple kept
+        if (getenv("SB_SMOOTH_SWEEP")) {
+            const float pulls[2] = {0.6f, 1.0f};
+            const int passes[3] = {2, 4, 8};
+            for (int lc = 0; lc < 2; ++lc)
+                for (float pl : pulls)
+                    for (int ps : passes) {
+                        sbs::Params sp;
+                        sp.pull = pl, sp.passes = ps, sp.local = lc != 0;
+                        Creases q = creases(h, sp);
+                        float fz = 0;
+                        {
+                            std::vector<sb::V3> pos, nrm;
+                            skinAll(h, pos, nrm, &sp);
+                            fz = 1e30f;
+                            for (const sb::V3& p : pos) fz = fminf(fz, p.z);
+                        }
+                        printf("  sweep %s pull %.1f passes %d: %d folds, crash change %.1f -> %.1f deg, over 30 %.1f%% -> %.1f%%, nodes %d moved %.3f m mean %.3f max, front %.3f\n",
+                               lc ? "local " : "global", pl, ps, q.pairs, q.mean0, q.mean1, q.sharp0 * 100, q.sharp1 * 100, q.nodes, q.moveMean, q.moveMax, fz);
+                    }
+        }
+        Creases cr = creases(h, sbs::Params());
+        float f0 = 0, f1 = 0;
+        meshLength(h, "the 90 km/h wreck as the physics has it", &f0);
+        meshLength(h, "the 90 km/h wreck as drawn (smoothed)", &f1, true);
+        printf("crash 90 km/h drawn: %d folds smoothed, crash change %.1f -> %.1f deg, folds turned over 30 deg %.1f%% -> %.1f%%, %d nodes moved %.3f m (most %.3f), front z %.3f -> %.3f\n",
+               cr.pairs, cr.mean0, cr.mean1, cr.sharp0 * 100, cr.sharp1 * 100, cr.nodes, cr.moveMean, cr.moveMax, f0, f1);
+        CHECK(cr.pairs > 100, "the 90 km/h crash's creases are smoothed: %d folds", cr.pairs);
+        CHECK(cr.mean1 < cr.mean0 * 0.85f && cr.sharp1 < cr.sharp0 * 0.8f, "rounder: the crash's folds %.1f -> %.1f deg, %.1f%% -> %.1f%% turned over 30",
+              cr.mean0, cr.mean1, cr.sharp0 * 100, cr.sharp1 * 100);
+        CHECK(fabsf(f1 - f0) < 0.12f, "the crumple kept: the very front %.3f -> %.3f", f0, f1);
+        if (ppm) {
+            std::string base(ppm);
+            if (base.size() > 4 && base.compare(base.size() - 4, 4, ".ppm") == 0) base.resize(base.size() - 4);
+            writePPM((base + "-90.ppm").c_str(), h);
+            writePPM((base + "-90-smooth.ppm").c_str(), h, true);
+        }
         sb::carFree(h);
     }
     if (ppm) writePPM(ppm, k);
