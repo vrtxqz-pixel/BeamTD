@@ -41,7 +41,7 @@ static uint16_t terH(uint32_t c, uint32_t j) {
     return (uint16_t)lroundf((y - kHmin) / kHs);
 }
 
-static std::vector<uint8_t> synthetic() {
+static std::vector<uint8_t> synthetic(bool scl = false) {
     W out;
     out.raw("BMAP", 4);
     out.u32(1);
@@ -87,8 +87,16 @@ static std::vector<uint8_t> synthetic() {
     s = W();
     s.u32(2);
     s.u32(0); s.u32(0); s.f({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}); s.f({-1, 0, -1, 1, 0, 1});
-    s.u32(1); s.u32(0); s.f({0, 0, 1, 3, 0, 1, 0, 0, -1, 0, 0, 0}); s.f({2, 0, -1, 4, 1, 1});
+    s.u32(1); s.u32(scl ? (uint32_t)bmap::kInstCollide : 0u); s.f({0, 0, 1, 3, 0, 1, 0, 0, -1, 0, 0, 0}); s.f({2, 0, -1, 4, 1, 1});
     section(out, "INS1", s);
+    if (scl) {  // shape 1's collision mesh: a quad in its x = 0 plane, the wall z = 0, x 2..4, y 0..1 through instance 1
+        s = W();
+        s.u32(1);
+        s.u32(1); s.u32(2);
+        s.f({0, 0, -1, 0, 0, 1, 0, 1, 1});
+        s.f({0, 0, -1, 0, 1, 1, 0, 1, -1});
+        section(out, "SCL1", s);
+    }
     s = W();
     s.u32(kN); s.f32(kSq); s.f({kOrgX, kHmin, kOrgZ}); s.f32(kHmin); s.f32(kHs);
     for (uint32_t j = 0; j < kN; ++j)
@@ -290,6 +298,68 @@ static void testSynthetic() {
     bmap::release(m);
 }
 
+// Shape collision (SCL1, kInstCollide): instance 1 collides with its shape's mesh through its own
+// matrix (Pepper Valley's 630,000 rocks and bushes), in rays and box queries; damage refused.
+static void testShapeCollision() {
+    char err[160];
+    std::vector<uint8_t> plain = synthetic(), f = synthetic(true);
+    Buf a(plain, plain.size()), b(f, f.size());
+    bmap::Map m0, m;
+    CHECK(bmap::read(a.p, a.n, m0, err, sizeof err) && bmap::read(b.p, b.n, m, err, sizeof err), "both maps read: %s", err);
+    CHECK(m.nInstCol == 1 && m.shapeCol && m.shapeCol[1].nTri == 2 && m.shapeCol[0].nTri == 0 && m.ig.start && m.ig.dims[0] >= 1,
+          "one instance collides through shape 1's 2 triangles, gridded");
+    const float o[3] = {3, 0.9f, -5}, dz[3] = {0, 0, 1};
+    float n[3];
+    float t0 = bmap::ray(m0, o, dz, 100), t = bmap::ray(m, o, dz, 100, n);
+    CHECK(fabsf(t - 5) < 1e-3f && n[2] < -0.99f, "a ray north meets the turned wall at z = 0: %f (normal %f %f %f)", t, n[0], n[1], n[2]);
+    CHECK(t0 > 6, "without SCL1 it goes on to the terrain: %f", t0);
+    const float o2[3] = {5, 0.5f, -5};
+    CHECK(fabsf(bmap::ray(m, o2, dz, 100) - bmap::ray(m0, o2, dz, 100)) < 1e-4f, "beside the wall (x = 5): as without it");
+    bmap::Tri tris[64];
+    const float lo[3] = {2.5f, 0.2f, -0.2f}, hi[3] = {3.5f, 0.8f, 0.2f};
+    int k = bmap::trisInBox(m, lo, hi, tris, 64), k0 = bmap::trisInBox(m0, lo, hi, tris, 64);
+    int wall = 0;
+    for (int i = 0; i < bmap::trisInBox(m, lo, hi, tris, 64); ++i)
+        if (!tris[i].terrain && fabsf(tris[i].v[2]) < 1e-5f && fabsf(tris[i].v[5]) < 1e-5f && fabsf(tris[i].v[8]) < 1e-5f) ++wall;
+    CHECK(wall == 2 && k == k0 + 2, "the box round the wall gets its 2 triangles, in the world, once each (%d, %d vs %d)", wall, k, k0);
+    const float lo3[3] = {-3.5f, 0.2f, -0.2f}, hi3[3] = {-2.5f, 0.8f, 0.2f};
+    CHECK(bmap::trisInBox(m, lo3, hi3, tris, 64) == bmap::trisInBox(m0, lo3, hi3, tris, 64), "a box away from it: as without it");
+    bmap::release(m0);
+    bmap::release(m);
+
+    // refused: an unknown instance flag, a colliding instance whose shape has no SCL1 triangles, an
+    // SCL1 naming a shape that is not there, every truncation of the file
+    auto refusedWith = [&](std::vector<uint8_t> v, const char* what) {
+        Buf c(v, v.size());
+        bmap::Map x;
+        bool ok = bmap::read(c.p, c.n, x, err, sizeof err);
+        bmap::release(x);
+        CHECK(!ok, "refused: %s (%s)", what, ok ? "read" : err);
+    };
+    auto find = [](const std::vector<uint8_t>& v, const char* tag) {
+        for (size_t i = 8; i + 4 <= v.size(); ++i) if (!memcmp(v.data() + i, tag, 4)) return i;
+        return (size_t)0;
+    };
+    size_t ins = find(f, "INS1"), scl = find(f, "SCL1");
+    std::vector<uint8_t> v = f;
+    v[ins + 8 + 4 + 80 + 4] = 2;  // instance 1's flags: 2, not known
+    refusedWith(v, "an instance's flags are not understood");
+    v = plain;
+    v[find(plain, "INS1") + 8 + 4 + 80 + 4] = 1;  // collides, but no SCL1
+    refusedWith(v, "a colliding instance without SCL1 triangles");
+    v = f;
+    v[scl + 8 + 4] = 7;  // SCL1 names shape 7 (of 2)
+    refusedWith(v, "SCL1 names a shape that is not there");
+    int refused = 0;
+    for (size_t len = 0; len < f.size(); ++len) {
+        Buf c(f, len);
+        bmap::Map x;
+        if (!bmap::read(c.p ? c.p : b.p, len, x, err, sizeof err)) ++refused;
+        bmap::release(x);
+    }
+    CHECK(refused == (int)f.size(), "every truncation of the SCL1 map refused (%d of %zu)", refused, f.size());
+}
+
 static void testFile(const char* path) {
     FILE* fp = fopen(path, "rb");
     CHECK(fp != nullptr, "cannot open %s", path);
@@ -355,6 +425,7 @@ static void testFile(const char* path) {
 
 int main(int argc, char** argv) {
     testSynthetic();
+    testShapeCollision();
     if (argc > 1) testFile(argv[1]);
     printf("test_bmap: %d passed, %d failed\n", gPass, gFail);
     return gFail ? 1 : 0;

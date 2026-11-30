@@ -58,11 +58,16 @@ class Collada:
         for g in root.iter(NS + 'geometry'):
             self.geoms[g.get('id')] = g
         self.nodes = {}
+        # every node holding geometry, in file order (the cars' lookup by name keeps the first of a
+        # name): (its name or None, the nearest name up its parents, the names up its parents, world
+        # matrix, instance_geometry elements). A level's shape can hang each detail level's mesh in an
+        # unnamed node under the level's named one (Pepper Valley's caravans: s_motorhome_01_L450).
+        self.geo_nodes = []
         for vs in root.iter(NS + 'visual_scene'):
             for n in vs.findall(NS + 'node'):
                 self._walk(n, np.eye(4))
 
-    def _walk(self, node, parent):
+    def _walk(self, node, parent, up=()):
         m = np.eye(4)
         for ch in node:
             tag = ch.tag.replace(NS, '')
@@ -89,13 +94,23 @@ class Collada:
         insts = node.findall(NS + 'instance_geometry')
         if insts and name not in self.nodes:
             self.nodes[name] = (world, insts)
+        if insts:
+            self.geo_nodes.append((name, name or next((a for a in reversed(up) if a), None), up, world, insts))
         for ch in node.findall(NS + 'node'):
-            self._walk(ch, world)
+            self._walk(ch, world, up + (name,))
 
     def mesh(self, name):
         if name not in self.nodes:
             return None
         world, insts = self.nodes[name]
+        return self._build(name, world, insts)
+
+    def geo_mesh(self, i):
+        """The mesh of geo_nodes[i], named by the nearest name up from it."""
+        name, eff, up, world, insts = self.geo_nodes[i]
+        return self._build(eff or '', world, insts)
+
+    def _build(self, name, world, insts):
         out = Mesh(name)
         tris, nrms, uvs, mats = [], [], [], []
         for inst in insts:

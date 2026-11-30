@@ -11,6 +11,7 @@ import numpy as np
 VERSION = 1
 ETC2 = {0x9274: 8, 0x9275: 8, 0x9279: 16}  # GL_COMPRESSED_RGB8_ETC2, _SRGB8_ETC2, _SRGB8_ALPHA8_ETC2_EAC: bytes a block
 NO_MESH = 0xFFFFFFFF
+INST_COLLIDE = 1  # instance flag: collides with its shape's SCL1 triangles (native/bmap.h kInstCollide)
 VERT = np.dtype([('p', '<f4', 3), ('n', '<i2', 4), ('uv', '<f4', 2)])
 LIMITS = dict(tex=4096, tex_size=8192, levels=14, mat=8192, mesh=65536, vert=1 << 24, idx=3 << 24, sub=4096, shape=65536,
               lod=16, inst=1 << 20, spawn=64, terrain=8192, ter_mat=255, tri=1 << 24, cells=1 << 24)
@@ -167,7 +168,32 @@ def read(data):
     if ni and (inst['shape'] >= len(shapes)).any():
         raise BmapError('an instance names a shape that is not there')
     _finite(inst['m'], 'an instance')
+    if ni and (inst['flags'] & ~np.uint32(INST_COLLIDE)).any():
+        raise BmapError("an instance's flags are not understood")
     out['instances'] = inst
+    # SCL1: the collision meshes of the shapes the INST_COLLIDE instances collide with (shape-local)
+    scl = {}
+    if 'SCL1' in secs:
+        c = Cur(secs['SCL1'], 'SCL1')
+        ns = c.u32()
+        if ns > len(shapes):
+            raise BmapError('SCL1 is damaged')
+        total = 0
+        for _ in range(ns):
+            si, nt = c.u32(), c.u32()
+            if si >= len(shapes) or si in scl or not nt or nt > LIMITS['tri']:
+                raise BmapError('SCL1 is damaged')
+            total += nt
+            if total > LIMITS['tri']:
+                raise BmapError('SCL1 is damaged')
+            t = c.arr('<f4', nt * 9).reshape(nt, 9)
+            _finite(t, 'a collision triangle')
+            scl[si] = t
+    if ni:
+        coll = (inst['flags'] & INST_COLLIDE) != 0
+        if coll.any() and any(int(s) not in scl for s in np.unique(inst['shape'][coll])):
+            raise BmapError('an instance collides with a shape without SCL1 triangles')
+    out['shape_collision'] = scl
     out['terrain'] = None
     if 'TER1' in secs:
         c = Cur(secs['TER1'], 'TER1')
@@ -216,9 +242,12 @@ def read(data):
 def summary(m):
     t = m['terrain']
     lod0 = sum(len(m['meshes'][m['shapes'][s][0][0][1]]['idx']) // 3 for s in m['instances']['shape'] if m['shapes'][s][0][0][1] != NO_MESH)
-    return ('%d textures, %d materials, %d meshes, %d shapes, %d instances, %d triangles at full detail, terrain %s, %d + %d collision triangles, %d spawns'
+    ncol = int(((m['instances']['flags'] & INST_COLLIDE) != 0).sum()) if len(m['instances']) else 0
+    return ('%d textures, %d materials, %d meshes, %d shapes, %d instances, %d triangles at full detail, terrain %s, %d + %d collision triangles, '
+            '%d instances colliding through %d shapes (%d triangles), %d spawns'
             % (len(m['textures']), len(m['materials']), len(m['meshes']), len(m['shapes']), len(m['instances']), lod0,
-               ('%d x %d at %.1f m' % (t['n'], t['n'], t['sq'])) if t else 'none', len(m['collision']['large']), len(m['collision']['tris']), len(m['spawns'])))
+               ('%d x %d at %.1f m' % (t['n'], t['n'], t['sq'])) if t else 'none', len(m['collision']['large']), len(m['collision']['tris']),
+               ncol, len(m['shape_collision']), sum(len(v) for v in m['shape_collision'].values()), len(m['spawns'])))
 
 
 if __name__ == '__main__':

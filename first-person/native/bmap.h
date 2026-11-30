@@ -20,7 +20,10 @@
 //         largest size first: BeamNG's detail sizes in pixels (rock_a400 near, rock_a10 far; 0: any
 //         size); mesh kNoMesh draws nothing (BeamNG's nulldetail)
 //   INS1  u32 count, each u32 shape, u32 flags, 3x4 matrix rows [A | t] (engine = A * local + t),
-//         world box lo[3] hi[3]
+//         world box lo[3] hi[3]; flags kInstCollide: collides with its shape's SCL1 triangles
+//   SCL1  (optional) u32 count, each u32 shape, u32 triangles, triangles * 9 floats (the shape's
+//         collision mesh, shape-local): one copy for every instance of a shape used many times (a
+//         forest's rocks: Pepper Valley's 700,000 would be about 45 million world triangles)
 //   TER1  (optional) u32 n, square, org[3], hmin, hscale, n*n u16 heights [row z][column x]
 //         (y = hmin + h * hscale at org + (x, 0, z) * square), pad, n*n u8 materials, pad, u32
 //         count, each i32 diffuse, i32 detail, diffuse size, detail size, detail strength, detail
@@ -41,6 +44,7 @@ namespace bmap {
 
 const uint32_t kVersion = 1;
 enum : uint32_t { F_GLASS = 1, F_CUTOUT = 2, F_TWO_SIDED = 8, F_DECAL = 16, F_WATER = 32 };
+enum : uint32_t { kInstCollide = 1 };  // instance flags
 const uint32_t kNoMesh = 0xffffffffu;
 const uint32_t kEtc2Srgb = 0x9275, kEtc2SrgbAlpha = 0x9279;  // GL_COMPRESSED_SRGB8_ETC2, ..._ALPHA8_ETC2_EAC
 const uint32_t kEtc2Rgb = 0x9274;  // GL_COMPRESSED_RGB8_ETC2: terrain detail textures, offsets read as stored
@@ -90,6 +94,20 @@ struct Col {
     Grid2 small;  // the file's grid of the small triangles
     Grid2 big;    // the large ones (a 9.8 km ground plane) in coarse cells, built by read()
 };
+// A shape's collision triangles (SCL1, shape-local; 0: none).
+struct ShapeCol { uint32_t nTri = 0; const float* tri = nullptr; };
+// The kInstCollide instances listed in every x/z cell their box touches (list[start[c] ..
+// start[c+1]), c = x + dims[0] * z), those wider than kWideInst in `wide` (tested always); built by
+// read() in one allocation.
+const float kInstCell = 16, kWideInst = 256;
+struct InstGrid {
+    float org[2] = {0, 0}, cell = kInstCell;
+    uint32_t dims[2] = {0, 0};
+    uint32_t nWide = 0;
+    uint32_t* start = nullptr;
+    const uint32_t* list = nullptr;
+    const uint32_t* wide = nullptr;
+};
 
 struct Map {
     float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0}, lowest = 0;
@@ -103,6 +121,9 @@ struct Map {
     const Inst* inst = nullptr;
     Terrain ter;
     Col col;
+    ShapeCol* shapeCol = nullptr;  // allocated, per shape (SCL1)
+    uint32_t nInstCol = 0;         // kInstCollide instances
+    InstGrid ig;
 };
 
 inline void release(Map& m) {
@@ -110,6 +131,8 @@ inline void release(Map& m) {
     free(m.mesh);
     free(m.shape);
     free((void*)m.col.big.start);
+    free(m.shapeCol);
+    free(m.ig.start);
     m = Map();
 }
 
@@ -180,6 +203,104 @@ inline bool buildBig(Col& c) {
     return true;
 }
 
+// The kInstCollide instances' grid (InstGrid), in one allocation: starts, the list, then the wide
+// ones. Cells of kInstCell metres, coarser when a level would need more than 4096 a side.
+inline bool buildInstGrid(Map& m) {
+    InstGrid& g = m.ig;
+    g = InstGrid();
+    if (!m.nInstCol) return true;
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    uint32_t nWide = 0;
+    auto wide = [](const Inst& in) { return in.hi[0] - in.lo[0] > kWideInst || in.hi[2] - in.lo[2] > kWideInst; };
+    for (uint32_t i = 0; i < m.nInst; ++i) {
+        const Inst& in = m.inst[i];
+        if (!(in.flags & kInstCollide)) continue;
+        if (wide(in)) { ++nWide; continue; }
+        lo[0] = fminf(lo[0], in.lo[0]);
+        lo[1] = fminf(lo[1], in.lo[2]);
+        hi[0] = fmaxf(hi[0], in.hi[0]);
+        hi[1] = fmaxf(hi[1], in.hi[2]);
+    }
+    float cell = kInstCell;
+    uint32_t nx = 1, nz = 1;
+    if (lo[0] <= hi[0]) {
+        for (;;) {
+            double fx = ceil((double)(hi[0] - lo[0]) / cell) + 1, fz = ceil((double)(hi[1] - lo[1]) / cell) + 1;
+            if (fx <= 4096 && fz <= 4096) { nx = (uint32_t)fx; nz = (uint32_t)fz; break; }
+            cell *= 2;
+        }
+    } else {
+        lo[0] = lo[1] = 0;
+    }
+    g.org[0] = lo[0];
+    g.org[1] = lo[1];
+    g.cell = cell;
+    auto range = [&](const Inst& in, int* r) {
+        r[0] = (int)floorf((in.lo[0] - g.org[0]) / cell);
+        r[1] = (int)floorf((in.hi[0] - g.org[0]) / cell);
+        r[2] = (int)floorf((in.lo[2] - g.org[1]) / cell);
+        r[3] = (int)floorf((in.hi[2] - g.org[1]) / cell);
+        r[0] = r[0] < 0 ? 0 : (r[0] > (int)nx - 1 ? (int)nx - 1 : r[0]);
+        r[1] = r[1] < r[0] ? r[0] : (r[1] > (int)nx - 1 ? (int)nx - 1 : r[1]);
+        r[2] = r[2] < 0 ? 0 : (r[2] > (int)nz - 1 ? (int)nz - 1 : r[2]);
+        r[3] = r[3] < r[2] ? r[2] : (r[3] > (int)nz - 1 ? (int)nz - 1 : r[3]);
+    };
+    const size_t cells = (size_t)nx * nz;
+    uint64_t pairs = 0;
+    for (uint32_t i = 0; i < m.nInst; ++i) {
+        const Inst& in = m.inst[i];
+        if (!(in.flags & kInstCollide) || wide(in)) continue;
+        int r[4];
+        range(in, r);
+        pairs += (uint64_t)(r[1] - r[0] + 1) * (uint64_t)(r[3] - r[2] + 1);
+    }
+    if (pairs > (1u << 28)) return false;
+    uint32_t* base = (uint32_t*)calloc(cells + 1 + (size_t)pairs + nWide + 1, 4);
+    uint32_t* at = (uint32_t*)malloc(cells * 4 + 4);
+    if (!base || !at) { free(base); free(at); return false; }
+    uint32_t* start = base;
+    uint32_t* list = base + cells + 1;
+    uint32_t* wl = list + pairs;
+    for (uint32_t i = 0; i < m.nInst; ++i) {
+        const Inst& in = m.inst[i];
+        if (!(in.flags & kInstCollide) || wide(in)) continue;
+        int r[4];
+        range(in, r);
+        for (int z = r[2]; z <= r[3]; ++z)
+            for (int x = r[0]; x <= r[1]; ++x) ++start[(size_t)x + (size_t)nx * z + 1];
+    }
+    for (size_t c = 0; c < cells; ++c) start[c + 1] += start[c];
+    memcpy(at, start, cells * 4);
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < m.nInst; ++i) {
+        const Inst& in = m.inst[i];
+        if (!(in.flags & kInstCollide)) continue;
+        if (wide(in)) { wl[w++] = i; continue; }
+        int r[4];
+        range(in, r);
+        for (int z = r[2]; z <= r[3]; ++z)
+            for (int x = r[0]; x <= r[1]; ++x) list[at[(size_t)x + (size_t)nx * z]++] = i;
+    }
+    free(at);
+    g.dims[0] = nx;
+    g.dims[1] = nz;
+    g.start = start;
+    g.list = list;
+    g.wide = wl;
+    g.nWide = w;
+    return true;
+}
+
+// An instance's matrix (rows [A | t]) applied to the three corners of a shape-local triangle.
+inline void xform(const float* a, const float* v, float* out) {
+    for (int k = 0; k < 3; ++k) {
+        const float* p = v + 3 * k;
+        out[3 * k + 0] = a[0] * p[0] + a[1] * p[1] + a[2] * p[2] + a[3];
+        out[3 * k + 1] = a[4] * p[0] + a[5] * p[1] + a[6] * p[2] + a[7];
+        out[3 * k + 2] = a[8] * p[0] + a[9] * p[1] + a[10] * p[2] + a[11];
+    }
+}
+
 // ---- reading -----------------------------------------------------------------------------------
 struct Cur {
     const uint8_t* p;
@@ -219,7 +340,7 @@ inline bool read(const uint8_t* d, size_t n, Map& m, char* err, size_t errLen) {
     memcpy(&ver, d + 4, 4);
     if (ver != kVersion) return bad("unknown .bmap version", (long)ver);
     struct Sec { const uint8_t* p = nullptr; size_t n = 0; bool seen = false; };
-    Sec hdr, tex, mat, msh, shp, ins, ter, col;
+    Sec hdr, tex, mat, msh, shp, ins, ter, col, scl;
     bool end = false;
     size_t at = 8;
     while (!end) {
@@ -232,7 +353,7 @@ inline bool read(const uint8_t* d, size_t n, Map& m, char* err, size_t errLen) {
         if ((len & 3) || len > n - at) return bad("a section runs past the end of the file");
         Sec* s = !strcmp(tag, "HDR1") ? &hdr : !strcmp(tag, "TEX1") ? &tex : !strcmp(tag, "MAT1") ? &mat
                : !strcmp(tag, "MSH1") ? &msh : !strcmp(tag, "SHP1") ? &shp : !strcmp(tag, "INS1") ? &ins
-               : !strcmp(tag, "TER1") ? &ter : !strcmp(tag, "COL1") ? &col : nullptr;
+               : !strcmp(tag, "TER1") ? &ter : !strcmp(tag, "COL1") ? &col : !strcmp(tag, "SCL1") ? &scl : nullptr;
         if (!strcmp(tag, "END1")) end = true;
         else if (s) {
             if (s->seen) return bad("a section is there twice");
@@ -357,6 +478,37 @@ inline bool read(const uint8_t* d, size_t n, Map& m, char* err, size_t errLen) {
         m.nInst = ni;
         for (uint32_t i = 0; i < ni; ++i)
             if (m.inst[i].shape >= m.nShape || !finite3(m.inst[i].m, 18)) return bad("an instance is damaged", (long)i);
+    }
+    {   // instance flags and SCL1: the shapes' collision meshes the kInstCollide instances use
+        uint32_t nCol = 0;
+        for (uint32_t i = 0; i < m.nInst; ++i) {
+            if (m.inst[i].flags & ~(uint32_t)kInstCollide) return bad("an instance's flags are not understood", (long)i);
+            nCol += (m.inst[i].flags & kInstCollide) ? 1 : 0;
+        }
+        m.nInstCol = nCol;
+        m.shapeCol = (ShapeCol*)calloc((size_t)m.nShape + 1, sizeof(ShapeCol));
+        if (!m.shapeCol) return bad("not enough memory");
+        if (scl.seen) {
+            Cur c{scl.p, scl.n, 0, true};
+            uint32_t ns = c.u32();
+            if (!c.ok || ns > m.nShape) return bad("SCL1 is damaged");
+            uint64_t total = 0;
+            for (uint32_t i = 0; i < ns; ++i) {
+                uint32_t si = c.u32(), nt = c.u32();
+                if (!c.ok || si >= m.nShape || m.shapeCol[si].tri || !nt || nt > kMaxTri) return bad("SCL1 is damaged", (long)i);
+                total += nt;
+                if (total > kMaxTri) return bad("SCL1 is damaged");
+                const float* t = (const float*)c.take((size_t)nt * 36);
+                if (!c.ok) return bad("SCL1 runs past its section");
+                if (!finite3(t, (size_t)nt * 9)) return bad("a collision triangle is not a number");
+                m.shapeCol[si].nTri = nt;
+                m.shapeCol[si].tri = t;
+            }
+        }
+        for (uint32_t i = 0; i < m.nInst; ++i)
+            if ((m.inst[i].flags & kInstCollide) && !m.shapeCol[m.inst[i].shape].nTri)
+                return bad("an instance collides with a shape without SCL1 triangles", (long)i);
+        if (!buildInstGrid(m)) return bad("not enough memory");
     }
     if (ter.seen) {  // TER1
         Cur c{ter.p, ter.n, 0, true};
@@ -553,6 +705,27 @@ inline float ray(const Map& m, const float o[3], const float d[3], float maxd, f
     };
     grid(m.col.big);
     grid(m.col.small);
+    if (m.ig.start) {  // the kInstCollide instances: their shape's triangles through their matrix
+        const InstGrid& g = m.ig;
+        auto inst = [&](uint32_t ii) {
+            const Inst& in = m.inst[ii];
+            for (int k = 0; k < 3; ++k)
+                if (in.hi[k] < slo[k] || in.lo[k] > shi[k]) return;
+            const ShapeCol& sc = m.shapeCol[in.shape];
+            float w[9];
+            for (uint32_t j = 0; j < sc.nTri; ++j) {
+                xform(in.m, sc.tri + (size_t)j * 9, w);
+                tri(w);
+            }
+        };
+        for (uint32_t k = 0; k < g.nWide; ++k) inst(g.wide[k]);
+        walkCells(o[0], o[2], d[0], d[2], maxd, g.org[0], g.org[1], g.cell, (int)g.dims[0], (int)g.dims[1], 8192, [&](int cx, int cz, float tin) {
+            if (tin > best) return false;
+            size_t ci = (size_t)cx + (size_t)g.dims[0] * cz;
+            for (uint32_t k = g.start[ci]; k < g.start[ci + 1]; ++k) inst(g.list[k]);
+            return true;
+        });
+    }
     const Terrain& t = m.ter;
     if (t.n) {
         walkCells(o[0], o[2], d[0], d[2], maxd, t.org[0], t.org[2], t.sq, (int)t.n - 1, (int)t.n - 1, 16384, [&](int cx, int cz, float tin) {
@@ -613,6 +786,39 @@ inline int trisInBox(const Map& m, const float lo[3], const float hi[3], Tri* ou
     };
     grid(m.col.big);
     grid(m.col.small);
+    if (m.ig.start) {  // the kInstCollide instances: their shape's triangles through their matrix
+        const InstGrid& g = m.ig;
+        auto inst = [&](uint32_t ii) {
+            const Inst& in = m.inst[ii];
+            for (int k = 0; k < 3; ++k)
+                if (in.hi[k] < lo[k] || in.lo[k] > hi[k]) return;
+            const ShapeCol& sc = m.shapeCol[in.shape];
+            float w[9];
+            for (uint32_t j = 0; j < sc.nTri; ++j) {
+                xform(in.m, sc.tri + (size_t)j * 9, w);
+                if (boxHit(w, lo, hi)) put(w, false);
+            }
+        };
+        for (uint32_t k = 0; k < g.nWide; ++k) inst(g.wide[k]);
+        int nx = (int)g.dims[0], nz = (int)g.dims[1];
+        int x0 = (int)floorf((lo[0] - g.org[0]) / g.cell), x1 = (int)floorf((hi[0] - g.org[0]) / g.cell);
+        int z0 = (int)floorf((lo[2] - g.org[1]) / g.cell), z1 = (int)floorf((hi[2] - g.org[1]) / g.cell);
+        if (x0 < 0) x0 = 0;
+        if (z0 < 0) z0 = 0;
+        if (x1 > nx - 1) x1 = nx - 1;
+        if (z1 > nz - 1) z1 = nz - 1;
+        for (int z = z0; z <= z1; ++z)
+            for (int x = x0; x <= x1; ++x) {
+                size_t ci = (size_t)x + (size_t)nx * z;
+                for (uint32_t k = g.start[ci]; k < g.start[ci + 1]; ++k) {
+                    const Inst& in = m.inst[g.list[k]];
+                    // an instance listed in several cells is taken from the first of them in the box
+                    int ix = (int)floorf((in.lo[0] - g.org[0]) / g.cell), iz = (int)floorf((in.lo[2] - g.org[1]) / g.cell);
+                    if (x != (ix > x0 ? ix : x0) || z != (iz > z0 ? iz : z0)) continue;
+                    inst(g.list[k]);
+                }
+            }
+    }
     const Terrain& t = m.ter;
     if (t.n) {
         int x0 = (int)floorf((lo[0] - t.org[0]) / t.sq), x1 = (int)floorf((hi[0] - t.org[0]) / t.sq);

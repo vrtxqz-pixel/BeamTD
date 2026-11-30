@@ -462,6 +462,63 @@ static void testLevel(const char* path, const char* prefix) {
     H = 240;
 }
 
+// The cell grid (bmap_gl.h buildCells): whole cells off screen or past the draw distance skipped,
+// the same instances drawn as testing every one (20,000 over 3 km, as a forest; a few wider than a
+// cell, as a backdrop or a long road), from several views and draw distances.
+static void testCells() {
+    BmapSpec sp;
+    sp.n = 0;
+    sp.mats = {colourMat(0, 0, 1, 1, 0)};
+    sp.meshes = {quadMesh(0)};
+    sp.shapes = {{1.4142f, {{0, 0}}}};  // drawn at any size: what is drawn is what is seen
+    uint32_t seed = 7;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };
+    for (int i = 0; i < 20000; ++i) sp.inst.push_back(inst(0, -1500 + 3000 * rnd(), 1 + 20 * rnd(), -1500 + 3000 * rnd(), 0.5f + 2 * rnd()));
+    for (int i = 0; i < 4; ++i) {  // 800 m wide, tested on their own
+        bmap::Inst w = inst(0, -1000 + 600 * i, 2, -800 + 500 * i, 400);
+        w.lo[0] -= 399;
+        w.hi[0] += 399;
+        sp.inst.push_back(w);
+    }
+    std::vector<uint8_t> bytes = writeBmap(sp);
+    uint8_t* al = (uint8_t*)aligned_alloc(16, (bytes.size() + 15) & ~(size_t)15);
+    memcpy(al, bytes.data(), bytes.size());
+    bmap::Map m;
+    char err[160] = "";
+    bool ok = bmap::read(al, bytes.size(), m, err, sizeof err);
+    CHECK(ok, "the 20,004-instance map reads: %s", err);
+    if (!ok) { free(al); return; }
+    GBuf gb;
+    gb.make();
+    const float views[4][6] = {{0, 2, 0, 0, 2, -10}, {900, 30, 900, 0, 0, 0}, {-1400, 5, 1200, -1300, 4, 1100}, {0, 400, 0, 10, 0, 10}};
+    const float dists[3] = {250, 1000, 2000};
+    int same = 0, cases = 0, drawn = 0;
+    for (const auto& v : views)
+        for (float dd : dists) {
+            M4 vp = viewProj(v, v + 3, 5000);
+            bmgl::gView = bmgl::View();
+            bmgl::gView.drawDist = dd;
+            gb.clear();
+            bmgl::draw(m, 3, false, vp.m, vp.m, vp.m, nullptr, 20);
+            bmgl::Frustum fr;
+            bmgl::frustumOf(vp.m, fr);
+            float e[3];
+            bmgl::eyeOf(vp.m, e);
+            int want = 0;
+            for (uint32_t i = 0; i < m.nInst; ++i)
+                want += bmgl::boxIn(fr, m.inst[i].lo, m.inst[i].hi) && bmgl::boxDist(e, m.inst[i].lo, m.inst[i].hi) <= dd;
+            ++cases;
+            same += bmgl::gStats.inst == want;
+            drawn += want;
+            if (bmgl::gStats.inst != want) printf("  view (%g %g %g) %g m: drawn %d, every instance tested %d\n", v[0], v[1], v[2], dd, bmgl::gStats.inst, want);
+        }
+    CHECK(same == cases && drawn > 0, "cells: the same instances as testing every one in %d of %d views (%d drawn)", same, cases, drawn);
+    CHECK(glGetError() == GL_NO_ERROR, "no GL error drawing 20,004 instances");
+    bmgl::release(bmgl::gGpu);
+    bmap::release(m);
+    free(al);
+}
+
 int main(int argc, char** argv) {
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (!eglInitialize(dpy, nullptr, nullptr)) { printf("no EGL display\n"); return 2; }
@@ -477,6 +534,7 @@ int main(int argc, char** argv) {
     if (!eglMakeCurrent(dpy, surf, surf, ctx)) { printf("makeCurrent failed\n"); return 2; }
     printf("GL: %s / %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
     testSynthetic();
+    testCells();
     if (argc > 2) testLevel(argv[1], argv[2]);
     printf("test_bmap_gl: %d passed, %d failed\n", passes, failures);
     return failures ? 1 : 0;

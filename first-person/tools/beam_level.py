@@ -28,6 +28,7 @@ from PIL import Image
 
 import beam_jbeam as jb
 import beam_mesh as bm
+import beam_prefab as bp
 import beam_render as br
 
 P = np.array([[-1.0, 0, 0], [0, 0, 1.0], [0, 1.0, 0]])  # BeamNG -> engine, a proper rotation (det +1)
@@ -35,6 +36,7 @@ NS = '{http://www.collada.org/2005/11/COLLADASchema}'
 VERSION = 1
 # material flags (native/bmap.h)
 F_GLASS, F_CUTOUT, F_TWO_SIDED, F_DECAL, F_WATER = 1, 2, 8, 16, 32
+INST_COLLIDE = 1  # instance flag (native/bmap.h kInstCollide): collides with its shape's SCL1 triangles
 NO_MESH = 0xFFFFFFFF  # a detail level that draws nothing (BeamNG's nulldetail)
 GL_ETC2_RGB, GL_ETC2_SRGB, GL_ETC2_SRGB_A = 0x9274, 0x9275, 0x9279  # GL_COMPRESSED_RGB8_ETC2, _SRGB8_ETC2, _SRGB8_ALPHA8_ETC2_EAC
 # terrain textures, one size each so the game holds them as texture arrays (native/bmap_gl.h)
@@ -98,28 +100,91 @@ class Files:
                 return self.index[stem + e]
         return None
 
+    def by_name(self, path, prefer=''):
+        """A file of path's file name anywhere in the roots, the `prefer` folder's first: a later
+        BeamNG moved shared art (Pepper Valley's /art/shapes/garage_and_dealership/Clutter/*.dae are
+        0.21's Utah and Industrial clutter, file for file)."""
+        if not isinstance(path, str) or not path:
+            return None
+        if not hasattr(self, 'names'):
+            self.names = collections.defaultdict(list)
+            for rel in self.index:
+                self.names[rel.rsplit('/', 1)[-1]].append(rel)
+        got = self.names.get(path.replace('\\', '/').rsplit('/', 1)[-1].lower())
+        if not got:
+            return None
+        return self.index[min(got, key=lambda r: (not r.startswith(prefer), r))]
+
 
 class LevelMaterials(bm.Materials):
-    """The cars' material reader with the level's case-insensitive texture paths."""
+    """The cars' material reader with the level's case-insensitive texture paths.
 
-    def __init__(self, dirs, files):
+    Two rules for a level made in a later BeamNG than the player's data (Pepper Valley, made with the
+    official Johnson Valley installed): a material defined twice keeps the definition whose colour
+    maps are there (its own art/shapes/misc backdrop over a copy of West Coast USA's), and a colour
+    map missing where the material names it is taken by its file name from the level's own folders
+    (Pepper Valley ships Johnson Valley's road textures in art/decalroad but names them at
+    levels/johnson_valley/), then from the other roots."""
+
+    def __init__(self, dirs, files, level_prefix=''):
         super().__init__(dirs, [])
         self.files = files
+        self.tex = collections.OrderedDict()
+        self.by_stem = collections.defaultdict(list)
+        for rel in files.index:
+            self.by_stem[os.path.splitext(rel.rsplit('/', 1)[-1])[0]].append(rel)
+        pre = level_prefix.lower()
+        for k in self.by_stem:
+            self.by_stem[k].sort(key=lambda r: (not r.startswith(pre), r))
+        self.found_by_name = set()
+        # every definition of each name, then the one whose colour maps resolve
+        cands = collections.defaultdict(list)
+        for d in dirs:
+            for root, _, names in sorted(os.walk(d)):
+                for nm in sorted(names):
+                    if not nm.endswith('.materials.json'):
+                        continue
+                    try:
+                        data = jb.loads(open(os.path.join(root, nm), encoding='utf-8', errors='replace').read())
+                    except jb.JBeamError:
+                        continue
+                    for k, m in data.items():
+                        if isinstance(m, dict):
+                            m = dict(m, _dir=root)
+                            cands[m.get('mapTo', k)].append(m)
+                            if m.get('mapTo', k) != k:
+                                cands[k].append(m)
+
+        def score(m):
+            maps = [st.get('colorMap') or st.get('baseColorMap') for st in (m.get('Stages') or []) if isinstance(st, dict)]
+            maps = [x for x in maps if isinstance(x, str) and x and not x.startswith('@')]
+            return sum(1 for x in maps if files.find(x, ('.dds', '.png', '.jpg', '.jpeg')))
+        for key, ms in cands.items():
+            if len(ms) > 1:
+                best = max(ms, key=score)  # max keeps the first of equal scores
+                self.mats[key] = best
 
     def texture(self, rel, cap=512, here=None):
         if not rel or not isinstance(rel, str) or rel.startswith('@'):
             return None
         key = (rel, cap, here)
         if key in self.tex:
+            self.tex.move_to_end(key)
             return self.tex[key]
         img, path = None, None
         exts = ('.dds', '.png', '.jpg', '.jpeg')
-        if here:  # a bare name is in the material file's folder
+        if here and not rel.startswith('/'):  # a bare name is in the material file's folder
             for c in [rel] + [os.path.splitext(rel)[0] + e for e in exts + ('.DDS',)]:
                 if os.path.exists(os.path.join(here, c)):
                     path = os.path.join(here, c)
                     break
         path = path or self.files.find(rel, exts)
+        if not path:
+            stem = os.path.splitext(rel.replace('\\', '/').rsplit('/', 1)[-1].lower())[0]
+            got = self.by_stem.get(stem)
+            if got:
+                path = self.files.index[got[0]]
+                self.found_by_name.add(rel)
         if path:
             try:
                 im = Image.open(path).convert('RGBA')
@@ -128,7 +193,10 @@ class LevelMaterials(bm.Materials):
                 img = np.asarray(im, dtype=np.float32) / 255.0
             except Exception:
                 img = None
+        # the most recent only: a level's hundreds of textures as floats would not fit in memory
         self.tex[key] = img
+        while len(self.tex) > 64:
+            self.tex.popitem(last=False)
         return img
 
 
@@ -260,12 +328,25 @@ class Shape:
             for n in vs.findall(NS + 'node'):
                 walk(n, False)
         lods, cols = collections.defaultdict(list), []
-        for nm, under in names:
-            if under:
+        self.dropped = 0
+        # every node holding geometry (an unnamed one counts as its nearest named parent: a detail
+        # level's mesh hung under the level's node), except under "bounds"
+        for gi, (own, nm, up_names, _, _) in enumerate(col.geo_nodes):
+            if any((x or '').lower() == 'bounds' for x in tuple(up_names) + (own,)):
                 continue
-            m = col.mesh(nm)
+            nm = nm or ''
+            m = col.geo_mesh(gi)
             if m is None or not len(m.tris):
                 continue
+            # a corner 100 km out (or not a number) is an exporter's garbage, not a shape: Pepper Valley's
+            # rocks have a few at -2.5e32 m, which would draw as a triangle across the whole sky
+            keep = np.isfinite(m.tris).all((1, 2)) & (np.abs(m.tris) < 1e5).all((1, 2))
+            if not keep.all():
+                self.dropped += int((~keep).sum())
+                m.tris, m.nrms, m.uvs = m.tris[keep], m.nrms[keep], m.uvs[keep]
+                m.mat = [x for x, k in zip(m.mat, keep) if k]
+                if not len(m.tris):
+                    continue
             if yup:  # Collada Y-up -> BeamNG's Z-up
                 fix = np.array([[1.0, 0, 0], [0, 0, -1.0], [0, 1.0, 0]])
                 m.tris, m.nrms = m.tris @ fix.T, m.nrms @ fix.T
@@ -319,9 +400,11 @@ class Out:
         self.mats, self.tex_cap = mats, tex_cap
         self.textures, self.materials, self.mat_ids = [], [], {}
         self.meshes, self.shapes, self.instances = [], [], []
+        self.scl = {}  # shape -> its collision triangles (engine-local), for the INST_COLLIDE instances
         self.col_tris = []
         self.tex_bytes = 0
         self.missing_tex = set()
+        self.untextured = set()  # materials found whose colour map did not load
 
     def texture(self, rgba, size=None, linear=False, opaque=False):
         """ETC2 with every mip level. size: resized to size x size first (the terrain's arrays);
@@ -359,13 +442,15 @@ class Out:
         elif ce:
             rgba, colour, flags = None, tuple(int(v) / 255.0 for v in ce.groups()) + (1.0,), 0
         else:
-            rgba, colour, flags = br.bake(self.mats, name, (1, 1, 1, 1), cap or self.tex_cap)
+            rgba, colour, flags = br.bake(self.mats, name, (1, 1, 1, 1), cap or self.tex_cap, opacity_maps=True)
         f = (F_GLASS if flags & br.FLAG_GLASS else 0) | (F_CUTOUT if flags & br.FLAG_CUTOUT else 0) | (F_TWO_SIDED if flags & br.FLAG_TWO_SIDED else 0)
         f |= extra
         if f & F_DECAL and rgba is not None and rgba[..., 3].min() < 0.5:
             f |= F_CUTOUT  # BeamNG blends a decal road by its alpha (markings, edges): the game keeps its opaque part
         if self.mats.info(name) is None and not ce and not extra & F_WATER:
             self.missing_tex.add(name)
+        elif rgba is None and not ce and not extra & F_WATER:
+            self.untextured.add(name)
         # alpha only means something for glass and cutouts: the rest are stored as plain RGB (a
         # material's alpha of 0 read back black on some ETC2 decoders, Mesa's among them)
         ti = self.texture(rgba, opaque=not f & (F_GLASS | F_CUTOUT)) if rgba is not None else -1
@@ -400,8 +485,8 @@ class Out:
         self.shapes.append((lods, r))
         return len(self.shapes) - 1
 
-    def instance(self, shape, A, t, lo, hi):
-        self.instances.append((shape, A, t, lo, hi))
+    def instance(self, shape, A, t, lo, hi, flags=0):
+        self.instances.append((shape, A, t, lo, hi, flags))
 
 
 def write_bmap(path, out, hdr, terrain, col_grid):
@@ -446,10 +531,16 @@ def write_bmap(path, out, hdr, terrain, col_grid):
             b += struct.pack('<fI', float(size), mi)
     section(b'SHP1', b)
     parts = [struct.pack('<I', len(out.instances))]
-    for shape, A, t, lo_, hi_ in out.instances:
+    for shape, A, t, lo_, hi_, flags in out.instances:
         m = np.concatenate([A, np.asarray(t).reshape(3, 1)], axis=1).astype(np.float32)
-        parts.append(struct.pack('<2I', shape, 0) + m.tobytes() + struct.pack('<6f', *lo_, *hi_))
+        parts.append(struct.pack('<2I', shape, flags) + m.tobytes() + struct.pack('<6f', *lo_, *hi_))
     section(b'INS1', b''.join(parts))
+    if out.scl:
+        parts = [struct.pack('<I', len(out.scl))]
+        for si in sorted(out.scl):
+            t3 = np.asarray(out.scl[si], dtype='<f4').reshape(-1, 9)
+            parts.append(struct.pack('<2I', si, len(t3)) + t3.tobytes())
+        section(b'SCL1', b''.join(parts))
     if terrain is not None:
         n, sq, org, hmin, hscale, h16, layers, ltab = terrain
         b = struct.pack('<If3f2f', n, sq, *org, hmin, hscale) + h16.astype('<u2').tobytes()
@@ -474,30 +565,34 @@ def collision_grid(tris, cell=8.0, big=64.0):
     """World triangles (N,3,3): those wider than `big` metres (Grid Map's 9.8 km ground plane) in a list
     tested always, the rest bucketed by their x/z bounds into cells of `cell` metres.
     Returns (big (B,9), small (N,9), org, cell, dims, start, list)."""
+    tris = np.asarray(tris, dtype=np.float32).reshape(-1, 3, 3)
     if len(tris):
         ext = (tris.max(1) - tris.min(1))[:, [0, 2]].max(1)
         large, tris = tris[ext > big], tris[ext <= big]
     else:
-        large = np.zeros((0, 3, 3))
+        large = np.zeros((0, 3, 3), np.float32)
     if not len(tris):
         return large.reshape(-1, 9).astype(np.float32), np.zeros((0, 9), np.float32), (0.0, 0.0), cell, (1, 1), np.zeros(2, np.uint32), np.zeros(0, np.uint32)
-    lo, hi = tris.min(1), tris.max(1)
+    lo, hi = tris.min(1).astype(np.float64), tris.max(1).astype(np.float64)
     org = (math.floor(lo[:, 0].min() / cell) * cell, math.floor(lo[:, 2].min() / cell) * cell)
     dims = (int(math.ceil((hi[:, 0].max() - org[0]) / cell)) + 1, int(math.ceil((hi[:, 2].max() - org[1]) / cell)) + 1)
     x0 = np.floor((lo[:, 0] - org[0]) / cell).astype(np.int64)
     x1 = np.floor((hi[:, 0] - org[0]) / cell).astype(np.int64)
     z0 = np.floor((lo[:, 2] - org[1]) / cell).astype(np.int64)
     z1 = np.floor((hi[:, 2] - org[1]) / cell).astype(np.int64)
-    pairs = []
-    for i in range(len(tris)):
-        for z in range(z0[i], z1[i] + 1):
-            for x in range(x0[i], x1[i] + 1):
-                pairs.append((x + dims[0] * z, i))
-    pairs = np.array(pairs, dtype=np.int64)
-    pairs = pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
-    counts = np.bincount(pairs[:, 0], minlength=dims[0] * dims[1])
+    # every (cell, triangle) pair, without a Python loop (millions of triangles on a large level)
+    nx, nz = x1 - x0 + 1, z1 - z0 + 1
+    per = nx * nz
+    tri_of = np.repeat(np.arange(len(tris), dtype=np.int64), per)
+    k = np.arange(int(per.sum()), dtype=np.int64) - np.repeat(np.cumsum(per) - per, per)
+    cx = np.repeat(x0, per) + k % np.repeat(nx, per)
+    cz = np.repeat(z0, per) + k // np.repeat(nx, per)
+    key = cx + dims[0] * cz
+    order = np.lexsort((tri_of, key))
+    key, tri_of = key[order], tri_of[order]
+    counts = np.bincount(key, minlength=dims[0] * dims[1])
     start = np.concatenate([[0], np.cumsum(counts)]).astype(np.uint32)
-    return large.reshape(-1, 9).astype(np.float32), tris.reshape(-1, 9).astype(np.float32), org, cell, dims, start, pairs[:, 1].astype(np.uint32)
+    return large.reshape(-1, 9).astype(np.float32), tris.reshape(-1, 9).astype(np.float32), org, cell, dims, start, tri_of.astype(np.uint32)
 
 
 # ---- roads and water ---------------------------------------------------------------------------
@@ -515,6 +610,30 @@ def catmull(pts, step):
             out.append(0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t ** 3))
     out.append(ext[-2])
     return np.array(out)
+
+
+def simplify_strip(E, s, tol):
+    """The samples of a strip (E: (N, 6), its left and right edge points; s: distance along it) to keep
+    so that every dropped one is within tol of the straight line between the kept ones round it, on
+    both edges (Douglas-Peucker): a straight road on level ground needs its ends only, a bend or a
+    bump keeps its 1.5 m samples. Pepper Valley's 5,132 roads: 68 MB of vertices at every sample."""
+    n = len(E)
+    keep = np.zeros(n, bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        i = np.arange(a + 1, b)
+        t = ((s[i] - s[a]) / max(s[b] - s[a], 1e-9))[:, None]
+        lin = E[a] + (E[b] - E[a]) * t
+        err = np.maximum(np.linalg.norm(E[i, :3] - lin[:, :3], axis=1), np.linalg.norm(E[i, 3:] - lin[:, 3:], axis=1))
+        k = int(np.argmax(err))
+        if err[k] > tol:
+            keep[a + 1 + k] = True
+            stack += [(a, a + 1 + k), (a + 1 + k, b)]
+    return np.nonzero(keep)[0]
 
 
 def road_mesh(o, height_at):
@@ -535,8 +654,10 @@ def road_mesh(o, height_at):
         h = height_at(xy)
         return np.where(np.isnan(h), z0, h) + 0.03
     zl, zr = lift(L, pts[:, 2]), lift(R, pts[:, 2])
+    ks = simplify_strip(np.concatenate([L, zl[:, None], R, zr[:, None]], axis=1), s, 0.03)
+    L, R, zl, zr, s = L[ks], R[ks], zl[ks], zr[ks], s[ks]
     tris, uvs = [], []
-    for i in range(len(pts) - 1):
+    for i in range(len(L) - 1):
         a = (L[i, 0], L[i, 1], zl[i]); b = (R[i, 0], R[i, 1], zr[i])
         c = (L[i + 1, 0], L[i + 1, 1], zl[i + 1]); e = (R[i + 1, 0], R[i + 1, 1], zr[i + 1])
         va, vb_, vc, ve = s[i] / tl, s[i] / tl, s[i + 1] / tl, s[i + 1] / tl
@@ -550,6 +671,59 @@ def road_mesh(o, height_at):
     m.nrms[up] *= -1
     m.mat = [o.get('Material') or o.get('material') or ''] * len(m.tris)
     return m
+
+
+def mesh_road(o):
+    """A MeshRoad (BeamNG's solid road: bridges, ramps, invisible walls) along a Catmull-Rom spline
+    through its nodes (x y z, width, depth, up normal): [(Mesh in engine coords, material)] for its
+    top, sides and ends, and bottom. Cars and the player stand on all of it, as in BeamNG."""
+    nodes = np.array([n[:8] for n in o.get('nodes', []) if isinstance(n, list) and len(n) >= 8], dtype=np.float64)
+    if len(nodes) < 2:
+        return []
+    pts = catmull(nodes, 1.5)
+    p = pts[:, :3]
+    w = np.maximum(pts[:, 3], 0.05)[:, None] * 0.5
+    dep = np.maximum(pts[:, 4], 0.0)[:, None]
+    up = pts[:, 5:8].copy()
+    ln = np.linalg.norm(up, axis=1, keepdims=True)
+    up = np.where(ln > 1e-6, up / np.maximum(ln, 1e-9), np.array([0, 0, 1.0]))
+    f = np.gradient(p, axis=0)
+    f /= np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-9)
+    side = np.cross(f, up)
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-9)
+    TL, TR = p - side * w, p + side * w
+    BL, BR = TL - up * dep, TR - up * dep
+    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
+    tl = float(o.get('textureLength', 5) or 5)
+    v = s / tl
+    faces = {'top': [], 'side': [], 'bottom': []}
+
+    def quad(kind, a, b, c, d, n0, n1, uv):
+        # a b c d round the quad; n0 the normal at a, d; n1 at b, c (along the road)
+        faces[kind].append(((a, b, c), (n0, n1, n1), (uv[0], uv[1], uv[2])))
+        faces[kind].append(((a, c, d), (n0, n1, n0), (uv[0], uv[2], uv[3])))
+    for i in range(len(p) - 1):
+        j = i + 1
+        quad('top', TL[i], TR[i], TR[j], TL[j], up[i], up[j], ((0, v[i]), (1, v[i]), (1, v[j]), (0, v[j])))
+        if dep[i, 0] > 1e-3 or dep[j, 0] > 1e-3:
+            quad('side', TR[i], BR[i], BR[j], TR[j], side[i], side[j], ((v[i], 0), (v[i], 1), (v[j], 1), (v[j], 0)))
+            quad('side', TL[j], BL[j], BL[i], TL[i], -side[j], -side[i], ((v[j], 0), (v[j], 1), (v[i], 1), (v[i], 0)))
+            quad('bottom', BL[i], BL[j], BR[j], BR[i], -up[i], -up[j], ((0, v[i]), (0, v[j]), (1, v[j]), (1, v[i])))
+    if dep[0, 0] > 1e-3:
+        quad('side', TL[0], TR[0], BR[0], BL[0], -f[0], -f[0], ((0, 0), (1, 0), (1, 1), (0, 1)))
+    if dep[-1, 0] > 1e-3:
+        quad('side', TR[-1], TL[-1], BL[-1], BR[-1], f[-1], f[-1], ((0, 0), (1, 0), (1, 1), (0, 1)))
+    out = []
+    for kind, key in (('top', 'topMaterial'), ('side', 'sideMaterial'), ('bottom', 'bottomMaterial')):
+        if not faces[kind]:
+            continue
+        m = bm.Mesh('meshroad_' + kind)
+        m.tris = np.array([t for t, _, _ in faces[kind]], dtype=np.float64)
+        m.nrms = np.array([n for _, n, _ in faces[kind]], dtype=np.float64)
+        m.uvs = np.array([u for _, _, u in faces[kind]], dtype=np.float64)
+        m.mat = [str(o.get(key) or '')] * len(m.tris)
+        out.append((to_engine_mesh(m), m.mat[0]))
+    return out
 
 
 def quad_mesh(corners, mat, uv_scale=0.1):
@@ -581,6 +755,9 @@ def main():
     ap.add_argument('--tex-cap', type=int, default=512)
     ap.add_argument('--mod', help='also write a map mod folder here')
     ap.add_argument('--mod-id')
+    ap.add_argument('--mod-name', help="the mod's name in the game (default: BeamNG <level>)")
+    ap.add_argument('--mod-author', help='who made the level (default: BeamNG (converted))')
+    ap.add_argument('--mod-description', help="what the level is and where it came from")
     a = ap.parse_args()
     t0 = time.time()
 
@@ -592,12 +769,17 @@ def main():
     if not level:
         raise SystemExit('levels/%s not found in the roots' % a.level)
     objs = read_objects(level)
+    objs, pstats = bp.expand(objs, files.find)
     by_class = collections.Counter(o.get('class') for o in objs)
     step('%d objects: %s' % (len(objs), ', '.join('%s %d' % kv for kv in by_class.most_common(8))))
+    if pstats:
+        step('prefabs: %s' % ', '.join('%s %d' % kv for kv in sorted(pstats.items())))
     mat_dirs = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(level, '**', '*.materials.json'), recursive=True)})
-    mats = LevelMaterials([level] + [r for r in a.root[1:]], files)
+    mats = LevelMaterials([level] + [r for r in a.root[1:]], files, 'levels/%s/' % os.path.basename(level))
     out = Out(mats, a.tex_cap)
-    rep = {'level': a.level, 'objects': dict(by_class), 'skipped': collections.Counter(), 'missing_shapes': collections.Counter()}
+    rep = {'level': a.level, 'objects': dict(by_class), 'prefabs': dict(pstats), 'skipped': collections.Counter(),
+           'missing_shapes': collections.Counter(), 'missing_shape_instances': collections.Counter(),
+           'garbage_triangles_dropped': {}, 'shapes_found_by_file_name': {}}
 
     # terrain
     terrain, height_at, ter_lo, ter_hi = None, (lambda xy: np.full(len(xy), np.nan)), None, None
@@ -645,20 +827,33 @@ def main():
                         tmats.setdefault(str(m.get('internalName', k)).lower(), m)
         for nm in names:
             tm = tmats.get(nm.lower(), {})
+            # BeamNG 0.21's terrain materials name a diffuse and a detail map; later ones (PBR, v1.5) a
+            # base colour tiled every baseColorBaseTexSize metres and grey-centred detail and macro
+            # overlays added to it (base + (detail - 0.5) * 2 * strength): the same two layers the game
+            # draws (the macro overlay is not drawn)
+            v15 = not tm.get('diffuseMap') and bool(tm.get('baseColorBaseTex'))
             diff = mats.texture(tm.get('diffuseMap') or tm.get('baseColorBaseTex'), 512)
-            det = mats.texture(tm.get('detailMap'), 512)
+            det = mats.texture(tm.get('detailMap') or tm.get('baseColorDetailTex'), 512)
             # one size each kind: the game holds them as two texture arrays (bmap_gl.h)
             di = out.texture(np.ascontiguousarray(diff[::-1]), TER_DIFFUSE) if diff is not None else -1
             de = out.texture(np.ascontiguousarray(det[::-1]), TER_DETAIL, linear=True) if det is not None else -1
             avg = diff.reshape(-1, 4).mean(0) if diff is not None else np.array([0.5, 0.5, 0.5, 1.0])
 
-            def num(k, d):
+            def num(k, d, i=0):
                 v = tm.get(k)
+                if isinstance(v, list):
+                    v = v[i] if len(v) > i else None
                 try:
                     v = float(v)
                 except (TypeError, ValueError):
                     return d
                 return v if v > 0 else d
+            if v15:
+                # detailDistances: [start fade in, near, far, end fade out]; BeamNG samples detail to 250 m
+                lt.append((di, de, num('baseColorBaseTexSize', TER_DEFAULTS[0]), num('baseColorDetailTexSize', TER_DEFAULTS[1]),
+                           num('baseColorDetailStrength', TER_DEFAULTS[2]), min(num('detailDistances', 60.0, 3), 250.0),
+                           float(avg[0]), float(avg[1]), float(avg[2]), 1.0))
+                continue
             lt.append((di, de, num('diffuseSize', TER_DEFAULTS[0]), num('detailSize', TER_DEFAULTS[1]),
                        num('detailStrength', TER_DEFAULTS[2]), num('detailDistance', TER_DEFAULTS[3]),
                        float(avg[0]), float(avg[1]), float(avg[2]), 1.0))
@@ -675,6 +870,10 @@ def main():
         key = (name or '').lower()
         if key not in shapes:
             path = files.find(name or '')
+            if not path:
+                path = files.by_name(name or '', 'levels/%s/' % os.path.basename(level).lower())
+                if path:
+                    rep['shapes_found_by_file_name'][name] = os.path.relpath(path, os.path.dirname(os.path.dirname(os.path.dirname(path))))
             s = Shape(path) if path and path.lower().endswith('.dae') else None
             if s is None or not s.ok:
                 rep['missing_shapes'][name] += 1
@@ -682,33 +881,76 @@ def main():
             else:
                 lods = [(size, out.mesh(m) if m is not None else NO_MESH) for size, m in s.lods]
                 shapes[key] = (out.shape(lods), s)
+                if s.dropped:
+                    rep['garbage_triangles_dropped'][name] = s.dropped
         return shapes[key]
     col = []
     placed = []
+    hidden = collections.Counter()
+    # hidden objects (and everything in a hidden group) are not drawn until a script shows them:
+    # Pepper Valley's drag-strip lights and timing boards
+    hidden_groups = {o.get('name') for o in objs if o.get('class') == 'SimGroup' and o.get('hidden') in (True, 1, '1', 'true') and o.get('name')}
+    parent = {o.get('name'): o.get('__parent') for o in objs if o.get('class') == 'SimGroup' and o.get('name')}
+
+    def in_hidden(o):
+        p, seen = o.get('__parent'), 0
+        while p and seen < 64:
+            if p in hidden_groups:
+                return True
+            p, seen = parent.get(p), seen + 1
+        return False
     for o in objs:
         if o.get('class') == 'TSStatic':
             sc = o.get('scale', [1, 1, 1])
+            if o.get('hidden') in (True, 1, '1', 'true') or in_hidden(o):
+                hidden['hidden (not drawn)'] += 1
+                continue
+            if o.get('isRenderEnabled') in (False, 0, '0', 'false'):
+                hidden['isRenderEnabled false (drawn: every object of some levels says so)'] += 1
             placed.append((o.get('shapeName'), o.get('position', [0, 0, 0]), o.get('rotationMatrix'),
-                           np.array(sc if isinstance(sc, list) else [sc] * 3, dtype=np.float64), str(o.get('collisionType', 'Collision Mesh'))))
+                           np.array(sc if isinstance(sc, list) else [sc] * 3, dtype=np.float64), str(o.get('collisionType', 'Collision Mesh')), False))
     forest, unknown = read_forest(level)
     for sf, pos, rm, sc, collide in forest:
-        placed.append((sf, pos, rm, np.array([float(sc)] * 3), 'Collision Mesh' if collide else 'None'))
+        placed.append((sf, pos, rm, np.array([float(sc)] * 3), 'Collision Mesh' if collide else 'None', True))
     rep['forest_items'] = len(forest)
     rep['forest_unknown_types'] = dict(unknown)
+    rep['tsstatic_flags'] = dict(hidden)
     lowest = 1e30
-    for name, pos, rm, sc, coltype in placed:
+    inst_col = 0
+    # how often each shape stands with its collision mesh: a shape used more than once (a forest's
+    # rocks, a level's barriers and posts) collides through its instances (SCL1), one used once is
+    # written out as world triangles (COL1)
+    uses = collections.Counter(str(nm or '').lower() for nm, _, _, _, ct, _ in placed if not ct.lower().startswith(('visible', 'none')))
+    for name, pos, rm, sc, coltype, is_forest in placed:
+        pv = np.array(pos if isinstance(pos, list) and len(pos) == 3 else [0, 0, 0], dtype=np.float64)
+        if not np.isfinite(pv).all() or np.abs(pv).max() > 1e6:
+            # Pepper Valley's forest has 21 items at z = -2.5e32 m: nowhere anyone could see them
+            rep['skipped']['placed more than 1000 km out'] += 1
+            continue
         got = shape_of(name)
         if got is None:
+            rep['missing_shape_instances'][str(name)] += 1
             continue
         si, s = got
         A = P @ rot3(rm) @ np.diag(sc) @ P.T
         t = e3(np.array(pos, dtype=np.float64))
         corners = np.array([[x, y, z] for x in (s.lo[0], s.hi[0]) for y in (s.lo[1], s.hi[1]) for z in (s.lo[2], s.hi[2])])
         wc = corners @ A.T + t
-        out.instance(si, A, t, wc.min(0), wc.max(0))
         cm = s.col if not coltype.lower().startswith('visible') else s.lods[0][1]
-        if coltype.lower() != 'none' and cm is not None and len(cm.tris):
-            col.append(cm.tris @ A.T + t)
+        collides = coltype.lower() != 'none' and cm is not None and len(cm.tris)
+        if collides and cm is s.col and (is_forest or uses[str(name or '').lower()] > 1):
+            # each shape's collision mesh once, each instance tested through its own matrix (Pepper
+            # Valley's forest alone: about 45 million triangles if every item's were written out)
+            out.scl.setdefault(si, cm.tris)
+            out.instance(si, A, t, wc.min(0), wc.max(0), INST_COLLIDE)
+            inst_col += 1
+            continue
+        out.instance(si, A, t, wc.min(0), wc.max(0))
+        if collides:
+            col.append((cm.tris @ A.T + t).astype(np.float32))
+    rep['instances_colliding_by_shape'] = inst_col
+    step('collision: %d instances through their shape (%d shapes, %d triangles), %d triangles written out' % (
+        inst_col, len(out.scl), sum(len(v) for v in out.scl.values()), sum(len(c) for c in col)))
     step('placed %d instances of %d shapes (%d missing: %s)' % (len(out.instances), sum(1 for v in shapes.values() if v), len(rep['missing_shapes']),
                                                                  ', '.join(str(k) for k in list(rep['missing_shapes'])[:4])))
     # decal roads and water
@@ -728,6 +970,29 @@ def main():
         out.instance(si, np.eye(3), np.zeros(3), lo_, hi_)
         nroads += 1
     rep['roads'] = nroads
+    # mesh roads: solid on every face (as in BeamNG), drawn where their material shows (Pepper Valley:
+    # 54 of 97 are road_invisible, ramps and walls only the cars feel)
+    nmr, nmr_inv = 0, 0
+    for o in objs:
+        if o.get('class') != 'MeshRoad' or o.get('hidden') in (True, 1, '1', 'true') or in_hidden(o):
+            continue
+        parts = mesh_road(o)
+        if not parts:
+            continue
+        drawn = []
+        for m, mname in parts:
+            col.append(m.tris.astype(np.float32))
+            if mname and 'invisible' not in mname.lower() and mats.info(mname) is not None:
+                drawn.append(m)
+        nmr += 1
+        if not drawn:
+            nmr_inv += 1
+            continue
+        mm = merge(drawn)
+        mi = out.mesh(mm)
+        si = out.shape([(0, mi)])
+        out.instance(si, np.eye(3), np.zeros(3), mm.tris.reshape(-1, 3).min(0), mm.tris.reshape(-1, 3).max(0))
+    rep['mesh_roads'] = {'built': nmr, 'collision only': nmr_inv}
     nwater = 0
     for o in objs:
         c = o.get('class')
@@ -751,14 +1016,16 @@ def main():
         out.instance(si, np.eye(3), np.zeros(3), m.tris.reshape(-1, 3).min(0), m.tris.reshape(-1, 3).max(0))
         nwater += 1
     rep['water'] = nwater
-    step('roads %d (skipped %s), water %d' % (nroads, dict(rep['skipped']), nwater))
+    step('roads %d (skipped %s), mesh roads %s, water %d' % (nroads, dict(rep['skipped']), rep['mesh_roads'], nwater))
 
     # spawns, bounds, collision
     spawns = []
     for o in objs:
         if o.get('class') == 'SpawnSphere':
             R = rot3(o.get('rotationMatrix'))
-            fwd = P @ (R @ np.array([0, 1.0, 0]))  # BeamNG +y forward
+            # A car's front is its -y; BeamNG's player spawn (lua/ge/spawn.lua) turns the spawn's rotation by
+            # 180 degrees twice, so the car faces the sphere's -y (Pepper Valley: 16 of 20 spawns open that way).
+            fwd = P @ (R @ np.array([0, -1.0, 0]))
             yaw = math.atan2(-fwd[0], -fwd[2])
             spawns.append((str(o.get('name') or 'spawn'), tuple(e3(np.array(o.get('position', [0, 0, 0]), dtype=np.float64))), yaw))
     info = {}
@@ -776,7 +1043,8 @@ def main():
     lo_, hi_ = allb
     if ter_lo is not None:
         lo_, hi_ = np.minimum(lo_, ter_lo), np.maximum(hi_, ter_hi)
-    lowest = float(min(ter_lo[1] if ter_lo is not None else 1e30, tris[..., 1].min() if len(tris) else 1e30))
+    inst_lo = min((float(i[3][1]) for i in out.instances if i[5] & INST_COLLIDE), default=1e30)
+    lowest = float(min(ter_lo[1] if ter_lo is not None else 1e30, tris[..., 1].min() if len(tris) else 1e30, inst_lo))
     step('collision: %d triangles (%d large, always tested), the rest in %d x %d cells of %.0f m' % (len(tris), len(grid[0]), grid[4][0], grid[4][1], grid[3]))
     write_bmap(a.out, out, (tuple(lo_), tuple(hi_), lowest, spawns, default), terrain, grid)
     size = os.path.getsize(a.out)
@@ -785,9 +1053,11 @@ def main():
                 'meshes': len(out.meshes), 'shapes': len(out.shapes), 'instances': len(out.instances), 'triangles_lod0': tri_lod0,
                 'collision_triangles': int(len(tris)), 'spawns': [(s[0], [round(v, 2) for v in s[1]]) for s in spawns],
                 'default_spawn': spawns[default][0], 'bounds': [[round(v, 1) for v in lo_], [round(v, 1) for v in hi_]],
-                'materials_unknown': sorted(out.missing_tex), 'seconds': round(time.time() - t0, 1)})
+                'materials_unknown': sorted(out.missing_tex), 'materials_untextured': sorted(out.untextured),
+                'textures_found_by_file_name': sorted(mats.found_by_name), 'seconds': round(time.time() - t0, 1)})
     rep['skipped'] = dict(rep['skipped'])
     rep['missing_shapes'] = dict(rep['missing_shapes'])
+    rep['missing_shape_instances'] = dict(rep['missing_shape_instances'])
     step('%s: %.1f MB (textures %d, %.1f MB; meshes %d; instances %d; %d triangles at full detail)' % (
         a.out, size / 1e6, len(out.textures), out.tex_bytes / 1e6, len(out.meshes), len(out.instances), tri_lod0))
     if a.report:
@@ -836,8 +1106,9 @@ def write_mod(a, level, info, spawn, objs, step):
         im.save(os.path.join(mod, 'preview.jpg'), quality=85)
     title = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', os.path.basename(level)).replace('_', ' ').title()
     mid = a.mod_id or ('beamng-' + re.sub(r'[^a-z0-9-]', '-', os.path.basename(level).lower()))[:32]
-    m = {'format': 1, 'id': mid, 'name': ('BeamNG ' + title)[:40], 'version': '1.0.0', 'author': 'BeamNG (converted)', 'type': 'map',
-         'description': ("BeamNG.drive's %s as BeamNG's own models: terrain, buildings, roads and props drawn as meshes, "
+    m = {'format': 1, 'id': mid, 'name': (a.mod_name or 'BeamNG ' + title)[:40], 'version': '1.0.0', 'author': (a.mod_author or 'BeamNG (converted)')[:64],
+         'type': 'map',
+         'description': (a.mod_description or "BeamNG.drive's %s as BeamNG's own models: terrain, buildings, roads and props drawn as meshes, "
                          "not voxels, and indestructible. Converted from the player's own BeamNG data." % title)[:300],
          'tags': ['BeamNG', 'Test'], 'requires': {'game': 40},
          'map': {'scene': 'map/scene.bin', 'mesh': 'map/level.bmap', 'category': 'test'}}

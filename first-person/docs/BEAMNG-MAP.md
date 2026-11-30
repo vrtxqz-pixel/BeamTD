@@ -1,4 +1,4 @@
-# BeamNG maps (v78)
+# BeamNG maps (v78, v81)
 
 A BeamNG.drive level in the game as BeamNG's own models, not voxels: its buildings, props, trees,
 terrain, roads and water drawn as meshes with BeamNG's detail levels and a draw distance, solid for
@@ -38,8 +38,53 @@ game will. The mod's scene (`map/scene.bin`) is near-empty: the level's spawn, i
 one 10 cm voxel 3 m under the ground at the spawn, because the engine's scene needs a shape
 (`convert-map` refuses a scene with none); the BeamNG map hides it and nothing stands on it.
 
-`make apk-assets BUNDLED_MODS="russian-town-winter.tdmod beamng-gridmap.tdmod"` ships it in the APK;
-the game installs bundled mods one after the other on first start (`kBundledMods`, `fp_shim.cpp`).
+`make apk-assets BUNDLED_MODS="russian-town-winter.tdmod beamng-gridmap.tdmod beamng-peppervalley.tdmod"`
+ships them in the APK; the game installs bundled mods one after the other on first start
+(`kBundledMods`, `fp_shim.cpp`).
+
+## A large level: Pepper Valley (v81)
+
+RLS Pepper Valley 2.21 by Raceless ([BeamNG repository](https://www.beamng.com/resources/rls-pepper-valley.31372/),
+1.4 GB) is Johnson Valley's desert with new roads and areas. Its ZIP holds the level, but many of its
+shapes and materials live in the game's other levels and `gameengine.zip`'s `art/`: each of those is
+one more `--root`, searched in order (a file none holds is reported under `missing_shapes`):
+
+```sh
+unzip rls_peppervalley_release.zip -d /tmp/levels/pv
+unzip gamedata/gameengine.zip 'art/*' -d /tmp/roots/ge   # and each level ZIP into its own root:
+# hirochi_raceway driver_training Industrial west_coast_usa Utah automation_test_track jungle_rock_island
+python3 tools/beam_level.py --root /tmp/levels/pv --root /tmp/roots/ge --root /tmp/roots/hirochi ... \
+    --level peppervalley -o pv.bmap --report pv.json --mod pv-mod --mod-id beamng-peppervalley \
+    --mod-name "Pepper Valley (Johnson Valley)" --mod-author "Raceless (RLS), from BeamNG" \
+    --mod-description "..."
+python3 tools/tdmod_pack.py pack pv-mod -o beamng-peppervalley.tdmod
+```
+
+What it needed beyond Grid Map:
+
+- **Prefabs** (`tools/beam_prefab.py`): 249 `.prefab` / `.prefab.json` files, 2,030 objects, placed
+  by the Prefab's position, rotation and scale (see the module's notes on the two formats' origins).
+- **PBR terrain materials** (BeamNG 1.5 on): a base colour tiled every `baseColorBaseTexSize`
+  metres with grey-centred detail and macro maps, beside 0.21's diffuse and detail.
+- **Opacity maps** (BeamNG 1.5 materials): a cutout's or glass's alpha is its first stage's
+  `opacityMap`, not its colour map's alpha (19 of Pepper Valley's: the trees' leaves, fences, road
+  lines, logos; without it they drew as solid cards). Only the maps' converter reads them
+  (`tools/beam_render.py`, `opacity_maps`); the cars keep their colour maps' alpha.
+- **Forest collision by shape** (`SCL1`, `native/bmap.h`): 694,963 forest items. Each shape's
+  collision mesh is written once and each instance tested through its own matrix, from a grid of
+  cells (written out per instance, the rocks alone would be about 45 million triangles).
+- **Mesh roads**: solid on every face as in BeamNG, drawn where their material shows. Decal roads
+  keep only the samples a bend or bump needs (within 3 cm, Douglas-Peucker): every sample of the 5,132
+  roads would be 68 MB of vertices.
+- Items placed more than 1,000 km out (21 forest items at z = -2.5e32) are skipped.
+
+Result: 249.2 MB (`kMaxMesh` is 256 MiB), packed to a 135.7 MB `.tdmod`; 223 textures, 203
+materials, 6,209 meshes in 5,489 shapes, 725,430 instances (632,289 colliding through 243 shapes), a
+4096 x 4096 terrain at 0.75 m, 20 spawns; 90 s and 3.3 GB of memory to convert. 42 shapes (378
+instances: cones, drag-strip trees, garage props) exist only in newer BeamNG versions than the data
+used and are missing. Installing it peaks at 378 MB (Grid Map 45 MB) and takes 238 MB of storage; the
+desktop engine peaks at 1.31 GB with it loaded. At the 1 km draw distance from the garage spawn: 7,422
+instances, 248,379 triangles, 312 draws and 124 terrain chunks a frame.
 
 ## In the game
 
@@ -87,10 +132,15 @@ make test SB_CAR=hatch.sbc BMAP_MOD=gridmap-mod   # adds the real level to the m
   played with a finger, and the player's way in: the installed mod announced as the menu does
   (`FpModWeather`), its level loaded by the engine and the map with it, kept on a restart, gone when
   another map starts.
+- `make bigmap-test SB_CAR=hatch.sbc BMAP_BIG_MOD=pv-mod` (also in `render-test`) runs
+  `tools/harness/rh_beammap_big.py` on a large level from its default spawn: drawn at 250 m to 2 km
+  (each farther distance drawing more), stood on, a forest rock found near the spawn solid to the
+  engine's rays through its shape's collision mesh, the car settling, driving and braking, VeryLow.
 
 ## Limits
 
 Run only in the desktop harness so far, not on a phone: the GPU memory and frame time of a whole
-BeamNG level on a phone are unmeasured. Multiplayer does not send the map: every player needs the
+BeamNG level on a phone are unmeasured (Pepper Valley's are the largest yet). The installer refuses a
+map file over 256 MiB. Multiplayer does not send the map: every player needs the
 same mod. BeamNG's decals other than roads, its lights, particles, ground cover and triggers are not
 converted.

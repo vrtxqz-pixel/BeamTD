@@ -73,13 +73,16 @@ def _switch_on(v):
     return bool(v) if isinstance(v, (bool, int, float)) else False
 
 
-def bake(materials, name, paint, cap):
+def bake(materials, name, paint, cap, opacity_maps=False):
     """One material's stages as beam_mesh.shade layers them, over the whole texture: (rgba (H,W,4)
     float or None for a plain colour, colour rgba, flags). Rows are bottom first (GL's order, and
     Collada's v up). FLAG_TWO_SIDED is BeamNG's doubleSided: BeamNG culls every other material's back
-    faces (a window's outer and inner glass are two one-sided layers), and so does the game."""
+    faces (a window's outer and inner glass are two one-sided layers), and so does the game.
+    opacity_maps (the maps, tools/beam_level.py): a BeamNG 1.5 material's first-stage opacityMap is its
+    glass's or cutout's alpha (Pepper Valley's leaves, fences, road lines); the cars keep their colour
+    maps' alpha."""
     two = _two_sided(materials, name)
-    rgba, colour, flags = _bake(materials, name, paint, cap)
+    rgba, colour, flags = _bake(materials, name, paint, cap, opacity_maps)
     return rgba, colour, flags | two
 
 
@@ -89,7 +92,7 @@ def _two_sided(materials, name):
     return FLAG_TWO_SIDED if _switch_on((materials.mats.get(name) or {}).get('doubleSided')) else 0
 
 
-def _bake(materials, name, paint, cap):
+def _bake(materials, name, paint, cap, opacity_maps=False):
     info = materials.info(name)
     raw = materials.mats.get(name) or {}
     if info is None:
@@ -104,6 +107,8 @@ def _bake(materials, name, paint, cap):
         img = materials.texture(cm, cap, raw.get('_dir')) if named else None
         imgs.append(img)
         lost.append(named and img is None)  # a texture of another vehicle, or made by the game at run time
+    om = stages[0].get('opacityMap') if opacity_maps and stages and (glass or cutout) else None
+    op = materials.texture(om, cap, raw.get('_dir')) if isinstance(om, str) and om and not om.endswith('null.dds') else None
     pv = np.array(paint[:3], dtype=np.float32)
 
     def stage_colour(st, i):
@@ -113,7 +118,7 @@ def _bake(materials, name, paint, cap):
             dcv = dcv * 0.3  # a missing map: a dark neutral, not the white under it
         return dcv * (pv if st.get('instanceDiffuse') else 1.0)
 
-    sizes = [im.shape[:2] for im in imgs if im is not None]
+    sizes = [im.shape[:2] for im in imgs if im is not None] + ([op.shape[:2]] if op is not None else [])
     lamp = lamp_colour(name)
     if not sizes and lamp is not None:
         return None, lamp, FLAG_GLASS if lamp[3] < 1.0 else 0
@@ -127,18 +132,21 @@ def _bake(materials, name, paint, cap):
     out = np.ones((h, w, 3), dtype=np.float32) * 0.6
     alpha = np.ones((h, w), dtype=np.float32)
     pm = np.zeros((h, w), dtype=np.float32)
+    opa = _resize(op, w, h)[..., 0].copy() if op is not None else None  # its first channel
     for i, st in enumerate(stages):
         idf = 1.0 if st.get('instanceDiffuse') else 0.0
         if imgs[i] is None:
             if i == 0:
                 out[:] = stage_colour(st, i)
                 pm[:] = idf
+                if opa is not None:
+                    alpha = opa
             continue
         c = _resize(imgs[i], w, h).copy()
         c[..., :3] *= stage_colour(st, i)
         if idf:
             c[..., 3] = np.clip(c[..., 3] * 2.0, 0.0, 1.0)  # the paint layer's mask tops out at 0.5
-        a = c[..., 3]
+        a = opa if i == 0 and opa is not None else c[..., 3]
         if i == 0:
             out = c[..., :3].copy()
             alpha = a.copy() if (glass or cutout) else np.ones_like(a)
