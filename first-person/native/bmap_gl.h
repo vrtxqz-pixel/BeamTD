@@ -50,11 +50,21 @@ struct Gpu {
     uint32_t* idxBase;  // per mesh: its first index in ibo
     GLuint* tex;        // per texture (0: a terrain texture, in the arrays)
     float* rows;        // per frame: the visible instances' rows, by bucket
-    int* key;           // per frame: each visible instance's bucket (mesh * 2 + mirrored), or -1
-    int* order;         // per frame: instances by bucket
+    int* key;           // per frame: each visible instance's bucket (mesh * 2 + mirrored)
+    int* order;         // per frame: the visible instances
     int* count;         // per bucket
     int* first;
     bool* mirrored;     // per instance: its matrix turns the winding over
+    // the instances by the x/z cell of their box's centre, with each cell's box round them, so a
+    // cell off screen or past the draw distance is skipped whole (Pepper Valley: 722,000 instances,
+    // its forest's rocks and bushes); those wider than kWideCell are tested one by one
+    int cellN[2];
+    float cellOrg[2], cellSize;
+    int* cellStart;     // per cell: its first in cellList (cells + 1)
+    int* cellList;
+    float* cellBox;     // per cell: lo[3], hi[3]
+    int nWide;
+    int* wide;
     // terrain
     GLuint tVao, tVbo, tIbo, tHeight, tLayer, tDiff, tDet;
     int tFirst[kLods], tCount[kLods];
@@ -480,6 +490,66 @@ inline bool uploadTerrain(Gpu& g, const bmap::Map& m) {
 
 inline void release(Gpu& g);
 
+const float kWideCell = 256;  // m: an instance wider than this is tested on its own (a backdrop, a long road)
+
+// The instances by the x/z cell of their box's centre (cells of 64 m or more, at most 256 a side).
+inline bool buildCells(Gpu& g, const bmap::Map& m) {
+    const int n = (int)m.nInst;
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    int nWide = 0;
+    auto wide = [](const bmap::Inst& in) { return in.hi[0] - in.lo[0] > kWideCell || in.hi[2] - in.lo[2] > kWideCell; };
+    for (int i = 0; i < n; ++i) {
+        const bmap::Inst& in = m.inst[i];
+        if (wide(in)) { ++nWide; continue; }
+        float cx = 0.5f * (in.lo[0] + in.hi[0]), cz = 0.5f * (in.lo[2] + in.hi[2]);
+        lo[0] = fminf(lo[0], cx); lo[1] = fminf(lo[1], cz);
+        hi[0] = fmaxf(hi[0], cx); hi[1] = fmaxf(hi[1], cz);
+    }
+    if (lo[0] > hi[0]) lo[0] = lo[1] = hi[0] = hi[1] = 0;
+    float cell = fmaxf(64.0f, fmaxf(hi[0] - lo[0], hi[1] - lo[1]) / 255.0f);
+    g.cellSize = cell;
+    g.cellOrg[0] = lo[0];
+    g.cellOrg[1] = lo[1];
+    g.cellN[0] = (int)((hi[0] - lo[0]) / cell) + 1;
+    g.cellN[1] = (int)((hi[1] - lo[1]) / cell) + 1;
+    const int cells = g.cellN[0] * g.cellN[1];
+    g.cellStart = (int*)calloc((size_t)cells + 1, sizeof(int));
+    g.cellList = (int*)malloc(sizeof(int) * ((size_t)n + 1));
+    g.cellBox = (float*)malloc(sizeof(float) * 6 * (size_t)cells);
+    g.wide = (int*)malloc(sizeof(int) * ((size_t)nWide + 1));
+    int* at = (int*)malloc(sizeof(int) * ((size_t)cells + 1));
+    if (!g.cellStart || !g.cellList || !g.cellBox || !g.wide || !at) { free(at); return false; }
+    auto cellOf = [&](const bmap::Inst& in) {
+        int x = (int)((0.5f * (in.lo[0] + in.hi[0]) - g.cellOrg[0]) / cell), z = (int)((0.5f * (in.lo[2] + in.hi[2]) - g.cellOrg[1]) / cell);
+        x = x < 0 ? 0 : (x >= g.cellN[0] ? g.cellN[0] - 1 : x);
+        z = z < 0 ? 0 : (z >= g.cellN[1] ? g.cellN[1] - 1 : z);
+        return x + g.cellN[0] * z;
+    };
+    for (int c = 0; c < cells; ++c) {
+        float* b = g.cellBox + 6 * c;
+        b[0] = b[1] = b[2] = 1e30f;
+        b[3] = b[4] = b[5] = -1e30f;
+    }
+    for (int i = 0; i < n; ++i)
+        if (!wide(m.inst[i])) ++g.cellStart[cellOf(m.inst[i]) + 1];
+    for (int c = 0; c < cells; ++c) g.cellStart[c + 1] += g.cellStart[c];
+    memcpy(at, g.cellStart, sizeof(int) * (size_t)cells);
+    g.nWide = 0;
+    for (int i = 0; i < n; ++i) {
+        const bmap::Inst& in = m.inst[i];
+        if (wide(in)) { g.wide[g.nWide++] = i; continue; }
+        int c = cellOf(in);
+        g.cellList[at[c]++] = i;
+        float* b = g.cellBox + 6 * c;
+        for (int k = 0; k < 3; ++k) {
+            b[k] = fminf(b[k], in.lo[k]);
+            b[3 + k] = fmaxf(b[3 + k], in.hi[k]);
+        }
+    }
+    free(at);
+    return true;
+}
+
 inline bool upload(Gpu& g, const bmap::Map& m) {
     double t0 = clock() / (double)CLOCKS_PER_SEC;
     g.map = &m;
@@ -494,6 +564,7 @@ inline bool upload(Gpu& g, const bmap::Map& m) {
     g.first = (int*)calloc(2 * (size_t)m.nMesh + 1, sizeof(int));
     g.mirrored = (bool*)calloc(m.nInst + 1, 1);
     if (!g.idxBase || !g.tex || !g.rows || !g.key || !g.order || !g.count || !g.first || !g.mirrored) return false;
+    if (!buildCells(g, m)) return false;
     for (uint32_t i = 0; i < m.nInst; ++i) {
         const float* a = m.inst[i].m;  // rows [A | t]
         float det = a[0] * (a[5] * a[10] - a[6] * a[9]) - a[1] * (a[4] * a[10] - a[6] * a[8]) + a[2] * (a[4] * a[9] - a[5] * a[8]);
@@ -569,6 +640,7 @@ inline void release(Gpu& g) {
     GLuint tx[4] = {g.tHeight, g.tLayer, g.tDiff, g.tDet != g.tDiff ? g.tDet : 0};
     glDeleteTextures(4, tx);
     free(g.idxBase); free(g.tex); free(g.rows); free(g.key); free(g.order); free(g.count); free(g.first); free(g.mirrored); free(g.chunkY);
+    free(g.cellStart); free(g.cellList); free(g.cellBox); free(g.wide);
     g = Gpu();
 }
 
@@ -685,34 +757,41 @@ inline void drawTerrain(Gpu& g, const bmap::Map& m, const Prog& pr, const Frustu
         }
 }
 
-// Visible instances into buckets by (mesh, mirrored); their rows uploaded in bucket order.
+// Visible instances into buckets by (mesh, mirrored); their rows uploaded in bucket order. Whole
+// cells off screen or past the draw distance are skipped before their instances are looked at.
 inline int gather(Gpu& g, const bmap::Map& m, const Frustum& fr, const float* eye, float pixelScale) {
     const int nb = 2 * (int)m.nMesh;
     memset(g.count, 0, sizeof(int) * (size_t)nb);
     int n = 0;
     const float far2 = gView.drawDist;
-    for (uint32_t i = 0; i < m.nInst; ++i) {
+    auto one = [&](uint32_t i) {
         const bmap::Inst& in = m.inst[i];
-        g.key[i] = -1;
-        if (!boxIn(fr, in.lo, in.hi)) continue;
-        if (boxDist(eye, in.lo, in.hi) > far2) continue;
+        if (!boxIn(fr, in.lo, in.hi)) return;
+        if (boxDist(eye, in.lo, in.hi) > far2) return;
         const bmap::Shape& s = m.shape[in.shape];
         const float* a = in.m;
         float sc = fmaxf(fmaxf(a[0] * a[0] + a[4] * a[4] + a[8] * a[8], a[1] * a[1] + a[5] * a[5] + a[9] * a[9]), a[2] * a[2] + a[6] * a[6] + a[10] * a[10]);
         float dx = a[3] - eye[0], dy = a[7] - eye[1], dz = a[11] - eye[2];
         float dist = fmaxf(sqrtf(dx * dx + dy * dy + dz * dz), 0.01f);
         uint32_t mi = lodFor(s, s.r * sqrtf(sc) / dist * pixelScale);
-        if (mi == bmap::kNoMesh) continue;
+        if (mi == bmap::kNoMesh) return;
         g.key[i] = (int)mi * 2 + (g.mirrored[i] ? 1 : 0);
         ++g.count[g.key[i]];
-        ++n;
+        g.order[n++] = (int)i;
+    };
+    for (int k = 0; k < g.nWide; ++k) one((uint32_t)g.wide[k]);
+    const int cells = g.cellN[0] * g.cellN[1];
+    for (int c = 0; c < cells; ++c) {
+        if (g.cellStart[c] == g.cellStart[c + 1]) continue;
+        const float* b = g.cellBox + 6 * c;
+        if (!boxIn(fr, b, b + 3) || boxDist(eye, b, b + 3) > far2) continue;
+        for (int k = g.cellStart[c]; k < g.cellStart[c + 1]; ++k) one((uint32_t)g.cellList[k]);
     }
     int at = 0;
     for (int b = 0; b < nb; ++b) { g.first[b] = at; at += g.count[b]; }
     for (int b = 0; b < nb; ++b) g.count[b] = 0;
-    for (uint32_t i = 0; i < m.nInst; ++i) {
-        int b = g.key[i];
-        if (b < 0) continue;
+    for (int v = 0; v < n; ++v) {
+        int i = g.order[v], b = g.key[i];
         int slot = g.first[b] + g.count[b]++;
         memcpy(g.rows + 12 * (size_t)slot, m.inst[i].m, 48);
     }

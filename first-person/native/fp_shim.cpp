@@ -3647,7 +3647,7 @@ bool modStart(void* (*fn)(void*), char* arg, int state, int libN) {
 // normal installer the first time the game sees each build of them. A marker
 // (files/mods/.bundled-<id>-<size>) keeps a mod the player deleted deleted.
 AAssetManager* gAssetMgr;
-const char* const kBundledMods[] = {"russian-town-winter", "beamng-gridmap"};
+const char* const kBundledMods[] = {"russian-town-winter", "beamng-gridmap", "beamng-peppervalley"};
 
 void bundledMarker(const char* files, const char* id, long size, char* out, size_t n) {
     snprintf(out, n, "%s/mods/.bundled-%s-%ld", files, id, size);

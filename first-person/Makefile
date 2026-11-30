@@ -15,6 +15,9 @@ SB_CAR ?=
 # real level, on the desktop and in the engine; empty: the synthetic map and level only.
 BMAP_MOD ?=
 BMAP := $(if $(BMAP_MOD),$(BMAP_MOD)/map/level.bmap)
+# BMAP_BIG_MOD: a large BeamNG level's map mod (Pepper Valley, docs/BEAMNG-MAP.md; never in git) for the
+# engine run from its own spawn (rh_beammap_big.py); empty: skipped.
+BMAP_BIG_MOD ?=
 PACKAGE ?= com.breakdown.zylxdev
 TC := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
 CXXFLAGS := -std=c++17 -O2 -fPIC -shared -fno-exceptions -fno-rtti -nostdlib++ \
@@ -194,6 +197,10 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# draw distance) and on the mesh renderer, stood on, SB_CAR settling and driving on it, Pause > Map
 	# played with a finger, the map loading with its level as the menu starts it. No BMAP_MOD: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/beammap "$(BMAP_MOD)" "$(SB_CAR)"
+	# BMAP_BIG_MOD in the engine: a large level (Pepper Valley, Johnson Valley's desert) from its own spawn,
+	# drawn at 250 m to 2 km through the cell grid, stood on, a forest rock solid to rays through its
+	# shape (SCL1), SB_CAR driving on it, VeryLow. No BMAP_BIG_MOD: skipped.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap_big.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/bigmap "$(BMAP_BIG_MOD)" "$(SB_CAR)"
 
 .PHONY: all clean test engine-test entity-trace maps-test apk-assets render-test
 # APK assets: assets/ plus the map mods that ship inside the game (installed on
@@ -304,3 +311,15 @@ obey-test:
 	$(if $(wildcard $(OBEY_DATA)),python3 tools/obey_compare.py --data $(OBEY_DATA) $(OUT)/obey_cli $(OBEY_DATA_SCENES) $(RULE_MAPS)/rule-builtin-paths.zip)
 
 .PHONY: obey-test
+
+# The large-map engine run alone (rh_beammap_big.py; render-test runs it too): the harness, then the map.
+bigmap-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
+	mkdir -p $(OUT)/harness $(OUT)/rh
+	python3 tools/harness/gen_bionic.py $(APK_DIR)/lib/x86_64/libTeardownPerfTest_Recompile.so $(TC)/llvm-readelf $(OUT)/harness $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
+	python3 tools/harness/gen_glfwd.py $(TC)/llvm-readelf $(OUT)/rh $(APK_DIR)/lib/x86_64/libTeardownPerfTest_Recompile.so $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
+	c++ -std=c++17 -O1 -Wall -Wextra -rdynamic -I$(OUT)/rh -o $(OUT)/rh/render_run tools/harness/render_run.cpp $(OUT)/rh/glfwd.S -ldl -lm
+	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp 3 1 100 assets
+	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q0 0 1 100 assets
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap_big.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/bigmap "$(BMAP_BIG_MOD)" "$(SB_CAR)"
+
+.PHONY: bigmap-test

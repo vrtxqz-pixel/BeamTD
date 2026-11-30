@@ -8,6 +8,7 @@ plane and a spawn. It is converted (with --mod), read back, damaged, and packed 
 Converted levels given (BeamNG's data: never in git) are read and their numbers checked too."""
 import io
 import json
+import re
 import math
 import os
 import random
@@ -124,7 +125,7 @@ def write_level(root):
         {'class': 'DecalRoad', 'Material': 'road_mat', 'nodes': [[-10, 0, 0, 4], [0, 0, 0, 4], [10, 0, 0, 4]]},
         {'class': 'DecalRoad', 'Material': 'road_invisible', 'nodes': [[-10, 4, 0, 4], [10, 4, 0, 4]]},
         {'class': 'WaterPlane', 'position': [0, 0, 5]},
-        {'class': 'SpawnSphere', 'name': 'spawn_test', 'position': [1, 2, 13], 'rotationMatrix': [1, 0, 0, 0, 1, 0, 0, 0, 1]},
+        {'class': 'SpawnSphere', 'name': 'spawn_test', 'position': [1, 2, 13], 'rotationMatrix': [0, 1, 0, -1, 0, 0, 0, 0, 1]},
     ]
     with open(os.path.join(lv, 'main', 'MissionGroup', 'items.level.json'), 'w') as f:
         for o in objs:
@@ -197,7 +198,8 @@ def test_level(tmp):
                     kinds.setdefault(bit, []).append(t)
     road = np.concatenate(kinds.get(F_DECAL, [np.zeros((0, 3, 3))]))
     water = np.concatenate(kinds.get(F_WATER, [np.zeros((0, 3, 3))]))
-    check(len(road) > 4 and (tri_normals(road)[:, 1] > 0).all(), 'the road: %d triangles, all facing up (drawn from above)' % len(road))
+    # straight on an even slope: every dropped sample within 3 cm, so the strip keeps its two ends
+    check(len(road) == 2 and (tri_normals(road)[:, 1] > 0).all(), 'the road: %d triangles (straight on an even slope: its ends), all facing up' % len(road))
     check(len(water) == 2 and (tri_normals(water)[:, 1] > 0).all() and np.allclose(water[..., 1], 5.0, atol=1e-3),
           'the water: a plane at BeamNG z 5, facing up')
     t = m['terrain']
@@ -219,6 +221,8 @@ def test_level(tmp):
     sp = m['spawns']
     check(len(sp) == 1 and sp[0][0] == 'spawn_test' and np.allclose([sp[0][1][0], sp[0][1][2]], [-1, 2], atol=1e-3),
           'the spawn: spawn_test at engine x -1, z 2 (%s)' % (sp and str((sp[0][0], np.round(sp[0][1], 2).tolist()))))
+    # turned +90 degrees about z, its -y (a car's front, as BeamNG spawns it) is BeamNG +x: engine -x, yaw +90
+    check(sp and abs(sp[0][2] - math.pi / 2) < 1e-3, 'the spawn faces its -y as BeamNG spawns a car: yaw %.3f (1.571)' % (sp and sp[0][2]))
     return data, mod
 
 
@@ -322,6 +326,148 @@ def test_converted(path):
     check(ok, "every shape's detail levels largest first")
 
 
+# ---- a level made with a later BeamNG (Pepper Valley's features) ------------------------------------
+R90 = [0, 1, 0, -1, 0, 0, 0, 0, 1]  # rotationMatrix (columns): +90 degrees about z, x -> y
+
+
+def nest_unnamed(xml, names):
+    """Each named node's geometry moved into an unnamed child node (a detail level's mesh hung under
+    the level's named node, as Pepper Valley's caravans)."""
+    for nm in names:
+        xml = re.sub(r'(<node id="n\d+" name="%s">)(<instance_geometry.*?</instance_geometry>)(</node>)' % nm, r'\1<node>\2</node>\3', xml)
+    return xml
+
+
+def write_level2(root):
+    lv = os.path.join(root, 'levels', 'PrefabLevel')
+    art = os.path.join(lv, 'art')
+    for d in ('main/MissionGroup', 'art/prefabs', 'art/forest', 'art/a', 'art/b', 'forest'):
+        os.makedirs(os.path.join(lv, d))
+    box = cube((-0.5, -0.5, 0), (0.5, 0.5, 1))
+    open(os.path.join(art, 'box.dae'), 'w').write(dae([('box_a100', box, 'box_mat'), ('Colmesh-1', box, 'box_mat')]))
+    open(os.path.join(art, 'rock.dae'), 'w').write(nest_unnamed(dae([
+        ('rock_a100', box, 'box_mat'), ('rock_a20', box[:2], 'box_mat'), ('colmesh_rock-1', box, 'box_mat')]), ['rock_a100', 'rock_a20']))
+    open(os.path.join(art, 'matbox.dae'), 'w').write(dae([('matbox_a100', box, 'dup_mat')]))
+    open(os.path.join(art, 'namebox.dae'), 'w').write(dae([('namebox_a100', box, 'byname_mat')]))
+    for name, rgb in (('box', (200, 60, 40)), ('road', (40, 40, 40)), ('byname.color', (10, 200, 10)), ('sand', (220, 200, 150)),
+                      ('sanddetail', (128, 128, 128))):
+        Image.new('RGBA', (8, 8), rgb + (255,)).save(os.path.join(art, name + '.png'))
+    mats = {
+        'box_mat': {'name': 'box_mat', 'class': 'Material', 'Stages': [{'colorMap': 'levels/prefablevel/art/box.png'}]},
+        'road_mat': {'name': 'road_mat', 'class': 'Material', 'Stages': [{'colorMap': 'levels/prefablevel/art/road.png'}]},
+        # named where the level's later BeamNG had it, shipped by the level in its own folder
+        'byname_mat': {'name': 'byname_mat', 'class': 'Material', 'version': 1.5, 'Stages': [{'baseColorMap': '/levels/somewhere_else/art/byname.color.png'}]},
+        'Sand': {'name': 'Sand', 'internalName': 'Sand', 'class': 'TerrainMaterial', 'baseColorBaseTex': 'levels/prefablevel/art/sand.png',
+                 'baseColorBaseTexSize': 16, 'baseColorDetailTex': 'levels/prefablevel/art/sanddetail.png', 'baseColorDetailTexSize': 2,
+                 'baseColorDetailStrength': [0.5, 0.2], 'detailDistances': [0, 0, 30, 60]},
+    }
+    json.dump(mats, open(os.path.join(art, 'main.materials.json'), 'w'))
+    # the same material twice: the copy whose colour map is there wins over the first in folder order
+    json.dump({'dup_mat': {'name': 'dup_mat', 'class': 'Material', 'Stages': [{'colorMap': 'levels/prefablevel/art/nothere.png'}]}},
+              open(os.path.join(art, 'a', 'main.materials.json'), 'w'))
+    json.dump({'dup_mat': {'name': 'dup_mat', 'class': 'Material', 'Stages': [{'colorMap': 'levels/prefablevel/art/box.png'}]}},
+              open(os.path.join(art, 'b', 'main.materials.json'), 'w'))
+    # v9 terrain (one material map), heights by maxHeight
+    h = np.full((N, N), 32768, dtype='<u2')
+    open(os.path.join(lv, 't9.ter'), 'wb').write(bytes([9]) + struct.pack('<I', N) + h.tobytes() + bytes(N * N) + struct.pack('<I', 1) + bytes([4]) + b'Sand')
+    # prefabs: a .prefab's objects relative to the prefab (its groupPosition is not applied), a
+    # .prefab.json's in the level's space round its groupPosition
+    open(os.path.join(art, 'prefabs', 'p_box.prefab'), 'w').write(
+        '//--- OBJECT WRITE BEGIN ---\n$ThisPrefab = new SimGroup() {\n   canSave = "1";\n   groupPosition = "100 100 100";\n\n'
+        '   new TSStatic() {\n      shapeName = "levels/prefablevel/art/box.dae";\n      collisionType = "Collision Mesh";\n'
+        '      position = "1 0 0";\n      scale = "1 1 1";\n      rotationMatrix = "1 0 0 0 1 0 0 0 1";\n      isRenderEnabled = "false";\n   };\n};\n'
+        '//--- OBJECT WRITE END ---\n')
+    with open(os.path.join(art, 'prefabs', 'p_box.prefab.json'), 'w') as f:
+        f.write(json.dumps({'name': 'SimGroup_1', 'class': 'SimGroup', 'groupPosition': '50 50 10'}) + '\n')
+        f.write(json.dumps({'class': 'TSStatic', '__parent': 'SimGroup_1', 'position': [51, 50, 10], 'rotationMatrix': [1, 0, 0, 0, 1, 0, 0, 0, 1],
+                            'shapeName': 'levels/prefablevel/art/box.dae', 'isRenderEnabled': False}) + '\n')
+    json.dump({'rock_item': {'name': 'rock_item', 'internalName': 'rock_item', 'class': 'TSForestItemData', 'shapeFile': 'levels/prefablevel/art/rock.dae'}},
+              open(os.path.join(art, 'forest', 'managedItemData.json'), 'w'))
+    with open(os.path.join(lv, 'forest', 'rock.forest4.json'), 'w') as f:
+        for it in ({'type': 'rock_item', 'pos': [0, 10, 8], 'rotationMatrix': [1, 0, 0, 0, 1, 0, 0, 0, 1], 'scale': 1},
+                   {'type': 'rock_item', 'pos': [3, 10, 8], 'scale': 2},
+                   {'type': 'rock_item', 'pos': [0, 0, -2.5e32], 'scale': 1}):  # an exporter's garbage
+            f.write(json.dumps(it) + '\n')
+    objs = [
+        {'class': 'TerrainBlock', 'name': 'theTerrain', 'terrainFile': 'levels/prefablevel/t9.ter', 'squareSize': SQ, 'position': list(TPOS), 'maxHeight': 100},
+        {'class': 'Prefab', 'filename': '/levels/prefablevel/art/prefabs/p_box.prefab', 'position': [20, 0, 10], 'rotationMatrix': R90},
+        {'class': 'Prefab', 'filename': '/levels/prefablevel/art/prefabs/p_box.prefab.json', 'position': [-20, 0, 10]},
+        {'class': 'TSStatic', 'shapeName': 'levels/prefablevel/art/box.dae', 'position': [30, 30, 10], 'hidden': True},
+        {'class': 'SimGroup', 'name': 'HiddenGroup', 'hidden': True},
+        {'class': 'TSStatic', '__parent': 'HiddenGroup', 'shapeName': 'levels/prefablevel/art/box.dae', 'position': [32, 30, 10]},
+        {'class': 'TSStatic', 'shapeName': 'levels/prefablevel/art/matbox.dae', 'position': [-30, 30, 10]},
+        {'class': 'TSStatic', 'shapeName': '/art/shapes/moved/namebox.dae', 'position': [-32, 30, 10]},
+        {'class': 'MeshRoad', 'topMaterial': 'road_mat', 'sideMaterial': 'road_mat', 'bottomMaterial': 'road_mat',
+         'nodes': [[-10, -10, 12, 4, 1, 0, 0, 1], [10, -10, 12, 4, 1, 0, 0, 1]]},
+        {'class': 'MeshRoad', 'topMaterial': 'road_invisible', 'sideMaterial': 'road_invisible', 'bottomMaterial': 'road_invisible',
+         'nodes': [[-10, -14, 12, 4, 1, 0, 0, 1], [10, -14, 12, 4, 1, 0, 0, 1]]},
+        {'class': 'DecalRoad', 'Material': 'road_mat', 'nodes': [[-12, -12, 0, 2], [-4, -11, 0, 2], [3, -6, 0, 2], [6, 2, 0, 2]]},  # a bend on the terrain
+        {'class': 'SpawnSphere', 'name': 'spawn_test', 'position': [1, 2, 13]},
+    ]
+    with open(os.path.join(lv, 'main', 'MissionGroup', 'items.level.json'), 'w') as f:
+        for o in objs:
+            f.write(json.dumps(o) + '\n')
+    return root
+
+
+def has_box(boxes, lo, hi):
+    return any(np.allclose(b[0], lo, atol=1e-3) and np.allclose(b[1], hi, atol=1e-3) for b in boxes)
+
+
+def test_level2(tmp):
+    root = write_level2(os.path.join(tmp, 'beamng2'))
+    out = os.path.join(tmp, 'test2.bmap')
+    cmd = [sys.executable, os.path.join(HERE, 'beam_level.py'), '--root', root, '--level', 'prefablevel', '-o', out, '--report', out + '.json']
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    check(r.returncode == 0, 'a later BeamNG level converts (rc %d)%s' % (r.returncode, '' if not r.returncode else ':\n' + (r.stdout + r.stderr)[-1500:]))
+    if r.returncode:
+        return
+    m = BR.read(open(out, 'rb').read())
+    rep = json.load(open(out + '.json'))
+    inst = m['instances']
+    boxes = [(list(lo), list(hi)) for lo, hi in zip(inst['lo'], inst['hi'])]
+    check(rep['prefabs'].get('prefabs (.prefab)') == 1 and rep['prefabs'].get('prefabs (.prefab.json)') == 1, 'both prefab files read: %s' % rep['prefabs'])
+    check(has_box(boxes, [-20.5, 10, 0.5], [-19.5, 11, 1.5]), '.prefab: its box 1 m along the prefab turned 90 degrees, BeamNG (20, 1, 10)')
+    check(has_box(boxes, [18.5, 10, -0.5], [19.5, 11, 0.5]), '.prefab.json: its box 1 m from the group position, BeamNG (-19, 0, 10)')
+    hidden_at = [b for b in boxes if abs(b[0][2] - 29.5) < 1e-3 and (abs(b[0][0] + 30.5) < 1e-3 or abs(b[0][0] + 32.5) < 1e-3)]
+    check(not hidden_at and rep['tsstatic_flags'].get('hidden (not drawn)') == 2,
+          'a hidden object and one in a hidden group are not drawn: %s %s' % (rep['tsstatic_flags'], hidden_at))
+    check(rep['skipped'].get('placed more than 1000 km out') == 1, 'a forest item at -2.5e32 m is left out: %s' % rep['skipped'])
+    rock = [s for s in m['shapes'] if [round(sz) for sz, _ in s[0]] == [100, 20]]
+    check(len(rock) == 1, "rock.dae's detail levels from the unnamed nodes under rock_a100 and rock_a20: %s" % [[round(sz) for sz, _ in s[0]] for s in m['shapes']])
+    coll = (inst['flags'] & BR.INST_COLLIDE) != 0
+    check(int(coll.sum()) == 4 and len(m['shape_collision']) == 2 and all(len(t) == 12 for t in m['shape_collision'].values()),
+          'shape collision: the 2 rocks and the 2 boxes used twice, 2 shapes of 12 triangles (%d, %s)' % (
+              int(coll.sum()), {k: len(v) for k, v in m['shape_collision'].items()}))
+    big = [i for i in np.nonzero(coll)[0] if np.allclose(inst['hi'][i] - inst['lo'][i], [2, 2, 2], atol=1e-3)]
+    check(len(big) == 1 and np.allclose(inst['lo'][big[0]], [-4, 8, 9], atol=1e-3), 'the rock scaled 2 at BeamNG (3, 10, 8): %s' % [inst['lo'][i].tolist() for i in big])
+    check(rep['mesh_roads'] == {'built': 2, 'collision only': 1}, 'mesh roads: 2 built, the invisible one collision only: %s' % rep['mesh_roads'])
+    t = m['collision']['tris'].reshape(-1, 3, 3)
+    top = t[(np.abs(t[..., 1] - 12) < 1e-3).all(1)]
+    zc = top[..., 2].mean(1)
+    check(((zc > -12) & (zc < -8)).any() and ((zc > -16) & (zc < -12)).any(), 'both mesh roads are solid on top at 12 m (the invisible one too)')
+    check('dup_mat' not in rep['materials_untextured'] and 'byname_mat' not in rep['materials_untextured'],
+          'textured: the copy of dup_mat whose map is there, byname_mat by its file name (%s)' % rep['materials_untextured'])
+    check('/levels/somewhere_else/art/byname.color.png' in rep['textures_found_by_file_name'], 'a colour map found by its file name is reported')
+    check(rep['shapes_found_by_file_name'].get('/art/shapes/moved/namebox.dae', '').endswith('namebox.dae') and has_box(boxes, [31.5, 10, 29.5], [32.5, 11, 30.5]),
+          'a shape found by its file name: %s' % rep['shapes_found_by_file_name'])
+    tm = m['terrain']['materials'] if m['terrain'] else None
+    check(tm is not None and len(tm) == 1 and tm['detail'][0] >= 0 and np.allclose(tm['v'][0][:4], [16, 2, 0.5, 60], atol=1e-4),
+          'a PBR terrain material: base every 16 m, detail every 2 m at strength 0.5 to 60 m: %s' % (tm['v'][0][:4].tolist() if tm is not None and len(tm) else None))
+    check(m['terrain'] is not None and abs(m['terrain']['hmin'] - (TPOS[2] + 50.0)) < 0.01, 'v9 terrain: heights by maxHeight (%.3f m)' % (m['terrain']['hmin'] if m['terrain'] else -1))
+    # the bend keeps its samples (simplified within 3 cm, the curve is not), draped on the level ground
+    fl = m['materials']['flags']
+    bend = []
+    for me in m['meshes']:
+        p, idx = me['v']['p'], me['idx']
+        for mat, first, count in me['subs']:
+            if fl[mat] & F_DECAL:
+                bend.append(p[idx[first:first + count]].reshape(-1, 3, 3))
+    bend = np.concatenate(bend) if bend else np.zeros((0, 3, 3))
+    check(len(bend) > 12 and np.abs(bend[..., 1] - (TPOS[2] + 50.0 + 0.03)).max() < 0.01,
+          'a bend keeps its samples: %d triangles, all 3 cm over the ground' % len(bend))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         got = test_level(tmp)
@@ -329,6 +475,7 @@ def main():
             data, mod = got
             test_damage(data)
             test_mod(mod, data)
+        test_level2(tmp)
     for p in sys.argv[1:]:
         test_converted(p)
     print('test_beam_level: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))

@@ -6,7 +6,7 @@
 #include "bmapview.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v80"
+FP_BUILD = "v81"
 
 function init()
 	villageColorSync()

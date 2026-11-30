@@ -892,18 +892,20 @@ static void testMap(const sb::Def& d, float settleTol) {
     float settled = g.sunk(gc);
     gc.handbrake = false;
     gc.throttle = 1;
-    float deepest = 0;
-    for (int fr = 0; fr < 180; ++fr) {
+    float deepest = 0, away = 0, secs = 0;
+    // Until 20 m out (at most 6 s): a real level's spawn can face a wall further on (Pepper Valley's garage
+    // spawn: 27 m), and a crumpled node pressed under a wall's or a boulder's bulge reads as sunk.
+    for (int fr = 0; fr < 180 && away <= 20; ++fr) {
         g.frame(gc, 1.0f / 30);
         deepest = fmaxf(deepest, g.sunk(gc));
+        away = sqrtf((gc.origin.x - sp.pos[0]) * (gc.origin.x - sp.pos[0]) + (gc.origin.z - sp.pos[2]) * (gc.origin.z - sp.pos[2]));
+        secs = (fr + 1) / 30.0f;
         if (getenv("SB_MAPTRACE") && fr % 15 == 0)
             printf("  t %.1f: origin %.2f %.2f %.2f fwd %.2f %.2f %.2f speed %.2f gear %d rpm %.0f contact %d%d%d%d\n", fr / 30.0f, gc.origin.x, gc.origin.y,
                    gc.origin.z, gc.fwd.x, gc.fwd.y, gc.fwd.z, gc.speed, gc.gear, gc.rpm, gc.wContact[0], gc.wContact[1], gc.wContact[2], gc.wContact[3]);
     }
-    printf("%s on %s from %s: up %.2f, settled (sunk %.3f), 6 s of throttle: %.1f km/h, %.1f m away, deepest %.3f m; per frame gather %.3f ms, step %.3f ms\n",
-           d.name, file, sp.name, gc.up.y, settled, gc.speed * 3.6f, sqrtf((gc.origin.x - sp.pos[0]) * (gc.origin.x - sp.pos[0]) + (gc.origin.z - sp.pos[2]) * (gc.origin.z - sp.pos[2])),
-           deepest, g.gatherS * 1e3 / g.frames, g.stepS * 1e3 / g.frames);
-    float away = sqrtf((gc.origin.x - sp.pos[0]) * (gc.origin.x - sp.pos[0]) + (gc.origin.z - sp.pos[2]) * (gc.origin.z - sp.pos[2]));
+    printf("%s on %s from %s: up %.2f, settled (sunk %.3f), %.1f s of throttle: %.1f km/h, %.1f m away, deepest %.3f m; per frame gather %.3f ms, step %.3f ms\n",
+           d.name, file, sp.name, gc.up.y, settled, secs, gc.speed * 3.6f, away, deepest, g.gatherS * 1e3 / g.frames, g.stepS * 1e3 / g.frames);
     CHECK(!gc.dead && fabsf(gc.speed) > 5 && away > 20, "%s: drives on %s (%.2f m/s, %.1f m)", d.name, file, gc.speed, away);
     CHECK(deepest < 0.05f, "%s: never under %s's surface (%.3f)", d.name, file, deepest);
     sb::carFree(gc);
