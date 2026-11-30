@@ -134,6 +134,30 @@ Converted cars and BeamNG's data are never kept in git.
   (`combustionEngine.lua`: rpm 25/s rising, 15/s falling; load 20/s; `filters.lua`'s implicit
   smoother, `sba::smooth`). The physics itself is unchanged.
 
+## Paint reflections and softer crash creases (v79, drawing only)
+
+- **Reflections** (`material()` in `native/softbody_gl.h`, Graphics Low and up). The engine reflects by
+  the G-buffer's material: reflectivity, plus its Fresnel term `exp2(-8.66 cos) (1 - r) (0.1 + 0.9 shininess)`,
+  the sky cubemap blurred by roughness. The converter gives paint reflectivity 0.25 (shininess 0.7): a
+  quarter mirror head-on, and since cars are not in the engine's voxel shadow volume, every reflection ray
+  saw the sky, so a car mirrored the bright sky (below the horizon: the fog's colour) all over. Paint now
+  reflects 0.05 head-on, a clear coat's (the Fresnel term still brightens grazing angles), and a pixel whose
+  reflection leaves below the horizon keeps a quarter of its reflectivity and a third of its shininess
+  (`smoothstep(-0.35, 0, r.y)`, from the camera's position the shim takes from the view-projection matrix,
+  `eyeFromVp`). The glass's own material (`kGlassMat`) is not touched; nothing changes on Graphics VeryLow.
+- **Softer crash creases** (`native/sb_smooth.h`, called by `carNodes` before the nodes go to the GPU).
+  In a hard crash neighbouring nodes end up far apart and the mesh bound to them creases and spikes.
+  Each node whose beams have bent for good (its beams' rest lengths changed by 0.5 % to 5 % and more, or
+  broken) is pulled, two passes, 60 % of the way towards where its rest shape puts it among its unbroken
+  beam neighbours: their centre now plus its rest offset turned the way those neighbours turned (the
+  rotation nearest their rest-to-now covariance, leaning on the car's when they are all in one plane).
+  At most 6 cm a pass. Nodes whose beams never bent (suspension travel, steering, driving), the wheel
+  hubs and the wheels' pseudo-nodes are never moved; torn parts (fewer than 3 unbroken beams) are left
+  alone; the physics keeps its own nodes (collisions, glass triggers and sounds are unchanged).
+  Measured on the 90 km/h wall crash (`test_softbody`): crash-made folds turned over 30 degrees 3.7 ->
+  2.1 % (Covet), 4.8 -> 3.0 % (Pessima), 2.1 -> 1.2 % (D-Series); the very front can be drawn a few cm
+  further forward than the physics' nodes (the D-Series' bumper about 5 cm against a wall, 10 cm after).
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the

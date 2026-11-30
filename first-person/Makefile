@@ -60,12 +60,20 @@ test: all
 	# on a synthetic BeamNG map and, with BMAP_MOD, from the real level's spawn
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody tools/test_softbody.cpp
 	$(if $(BMAP),BMAP_FILE="$(BMAP)") $(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
+	# softer crash creases for drawing (native/sb_smooth.h): spikes relaxed, dents kept, nothing unbent or a hub
+	# moved, tears left open; under ASan/UBSan (SB_CAR above: a real car's 90 km/h wreck, the front at the wall)
+	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_sb_smooth tools/test_sb_smooth.cpp
+	$(OUT)/test/test_sb_smooth
 	# the soft-body cars' sounds (native/sb_audio.h): engine bands pitched and crossfaded, load, one-shots, pan,
 	# the limiter, the fade when frames stop, the decoder thread; under the address and undefined-behaviour sanitizers
 	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_sb_audio tools/test_sb_audio.cpp -lpthread
 	$(OUT)/test/test_sb_audio
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_snow tools/test_snow.cpp
 	$(OUT)/test/test_snow
+	# the engine's normal-smoothing shader fixed as it compiles (native/shader_fix.h): the line across the
+	# ground 4 m ahead; checked against the phone engine's own shader text
+	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_shader_fix tools/test_shader_fix.cpp
+	$(OUT)/test/test_shader_fix $(OUT)/lib/arm64-v8a/libTeardownCore.so
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_mods tools/test_mods.cpp -lz
 	$(OUT)/test/test_mods
 	# BeamNG maps: the game's reader and queries (native/bmap.h) on a synthetic map, truncated and damaged,
@@ -174,6 +182,10 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# from, sunset and night, off restores every float, a level loaded with it on, the CPU path, the
 	# panel played with a finger
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_sky.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/sky
+	# the line across the ground 4 m ahead (native/shader_fix.h): the Test level at Graphics Low with ray tracing,
+	# its own sky at two pitches and a sunset; the shader fixed as it compiles, no row stepping across the frame
+	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q1 1 1 100 assets
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_groundline.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp_q1 $(RH)/rh/groundline
 	# SB_CAR in the engine: refused where the level is inside it, spawned, settles, drives, brakes, steers,
 	# dented by a blast; again on the mesh renderer (Graphics VeryLow). No SB_CAR: skipped.
 	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q0 0 1 100 assets

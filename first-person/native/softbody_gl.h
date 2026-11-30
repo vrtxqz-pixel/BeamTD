@@ -14,6 +14,8 @@
 // frame's above the last frame's (motion vectors); the vertex shader does sb::skinVertex.
 #pragma once
 
+#include "sb_smooth.h"
+
 namespace sbgl {
 
 const int kMaxDefs = 24, kMaxCarsGl = 3, kNodeW = 1024;
@@ -22,6 +24,8 @@ struct DefGl {
     bool ready, failed;
     GLuint vao, vbo, ibo;
     GLuint tex[256];
+    sbs::Graph graph;  // the nodes' beam neighbours, for the softer crash creases (native/sb_smooth.h)
+    bool graphTried;
 };
 struct CarGl {
     GLuint nodes;
@@ -30,6 +34,7 @@ struct CarGl {
     float* prev;  // the last drawn frame's
     unsigned frame;
     bool primed;
+    sbs::Scratch smooth;
 };
 DefGl gDef[kMaxDefs];
 CarGl gCar[kMaxCarsGl];
@@ -40,7 +45,7 @@ int gDrawn, gTris;  // the last frame's (harness)
 
 struct Prog {
     GLuint p;
-    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint;
+    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye;
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
 };
 Prog gDeferred, gForward;
@@ -58,6 +63,7 @@ uniform mat4 uVp, uStableVp, uOldStableVp;
 out vec3 vNormal;
 out vec2 vUv;
 out vec4 vCur, vOld;
+out vec3 vWorld;
 vec3 node(uint i, int prev) {
     int k = int(i);
     return texelFetch(uNodes, ivec2(k % uNodeW, k / uNodeW + prev * uNodeRows), 0).xyz;
@@ -77,6 +83,7 @@ void main() {
     vec3 q = bend(1, n1);
     vNormal = n;
     vUv = aUv;
+    vWorld = p;
     vCur = uStableVp * vec4(p, 1.0);
     vOld = uOldStableVp * vec4(q, 1.0);
     gl_Position = uVp * vec4(p, 1.0);
@@ -87,14 +94,21 @@ void main() {
 // than the trim around it. Glass (flag 1) is see-through by its opacity (alpha): the deferred pass
 // keeps that share of its pixels, a pattern that moves every frame, written to the albedo and material
 // only (drawSlot) so the engine's TAA blends them with what is behind; the forward pass blends it.
+// Reflections (deferred only, glass left as it is): the paint's clear coat reflects kPaintReflect
+// head-on (the engine's Fresnel adds the rest towards grazing angles), not the converter's 0.25. A car
+// is not in the engine's voxel shadow volume, so its reflection rays never meet the ground: one that
+// leaves below the horizon would show the sky or the fog's colour, so it is mostly turned off.
 #define SB_MATERIAL_GLSL R"(
 in vec3 vNormal;
 in vec2 vUv;
 in vec4 vCur, vOld;
+in vec3 vWorld;
 uniform sampler2D uTex;
 uniform int uHasTex, uFlags, uFrame;
 uniform vec4 uColour, uBase, uPaint;
+uniform vec3 uEye;
 const vec4 kGlassMat = vec4(0.6, 1.0, 0.0, 0.0);
+const float kPaintReflect = 0.05;
 void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
     vec4 c = uHasTex != 0 ? texture(uTex, vUv) * vec4(pow(uColour.rgb, vec3(2.2)), uColour.a)
                           : vec4(pow(uColour.rgb, vec3(2.2)), uColour.a);
@@ -103,9 +117,13 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
     mat = uBase;
     alpha = 1.0;
     if ((uFlags & 1) != 0) { alpha = clamp(c.a, 0.0, 1.0); mat = kGlassMat; }
-    else if ((uFlags & 4) != 0) mat = mix(uBase, uPaint, c.a);
+    else if ((uFlags & 4) != 0) mat = mix(uBase, vec4(min(uPaint.r, kPaintReflect), uPaint.gba), c.a);
     n = normalize(vNormal);
     if (!gl_FrontFacing) n = -n;
+    if ((uFlags & 1) == 0) {
+        vec3 r = reflect(normalize(vWorld - uEye), n);
+        mat.rg *= mix(vec2(0.25, 0.35), vec2(1.0), smoothstep(-0.35, 0.0, r.y));
+    }
 }
 // interleaved gradient noise, its pattern moved every frame
 float dither() {
@@ -209,6 +227,7 @@ inline bool makeProg(Prog& pr, const char* fs) {
     pr.colour = glGetUniformLocation(p, "uColour");
     pr.base = glGetUniformLocation(p, "uBase");
     pr.paint = glGetUniformLocation(p, "uPaint");
+    pr.eye = glGetUniformLocation(p, "uEye");
     pr.ambient = glGetUniformLocation(p, "uAmbient");
     pr.lightColor = glGetUniformLocation(p, "uLightColor");
     pr.lightDir = glGetUniformLocation(p, "uLightDir");
@@ -280,7 +299,7 @@ inline bool defReady(int di, const sb::Def& d) {
 }
 
 // Car slot ci's nodes for this frame (once a frame; the last frame's kept for motion vectors).
-inline bool carNodes(int ci, const sb::Car& c, unsigned frame) {
+inline bool carNodes(int ci, const sb::Car& c, unsigned frame, const sbs::Graph* graph) {
     CarGl& g = gCar[ci];
     const int count = sb::renderNodeCount(*c.d);
     const int rows = (count + kNodeW - 1) / kNodeW;
@@ -288,6 +307,7 @@ inline bool carNodes(int ci, const sb::Car& c, unsigned frame) {
         if (g.nodes) glDeleteTextures(1, &g.nodes);
         free(g.cur);
         free(g.prev);
+        sbs::scratchFree(g.smooth);
         g = CarGl();
         g.cur = (float*)calloc((size_t)kNodeW * rows * 4, sizeof(float));
         g.prev = (float*)calloc((size_t)kNodeW * rows * 4, sizeof(float));
@@ -307,6 +327,7 @@ inline bool carNodes(int ci, const sb::Car& c, unsigned frame) {
     g.prev = g.cur;
     g.cur = t;
     sb::renderNodes(c, g.cur);
+    if (graph) sbs::smooth(*graph, c, g.cur, g.smooth);  // drawing only: the physics keeps its nodes
     if (!g.primed) memcpy(g.prev, g.cur, (size_t)kNodeW * rows * 4 * sizeof(float));
     g.primed = true;
     g.frame = frame;
@@ -322,6 +343,7 @@ inline void release(int ci) {
     if (g.nodes && gNDead < kMaxCarsGl) gDead[gNDead++] = g.nodes;
     free(g.cur);
     free(g.prev);
+    sbs::scratchFree(g.smooth);
     g = CarGl();
 }
 
@@ -580,6 +602,30 @@ struct Frame {
     bool forward;
     Saved saved;
 };
+// The camera's position from a view-projection matrix (column-major): the point it sends to
+// x = y = w = 0. The engine's TAA jitter only shears x and y by w, so the jittered matrix gives the same.
+inline double det3(const double a[3][3]) {
+    return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+           a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+}
+inline bool eyeFromVp(const float* m, float* eye) {
+    const int row[3] = {0, 1, 3};
+    double a[3][3], b[3];
+    for (int i = 0; i < 3; ++i) {
+        for (int c = 0; c < 3; ++c) a[i][c] = m[c * 4 + row[i]];
+        b[i] = -(double)m[12 + row[i]];
+    }
+    const double det = det3(a);
+    if (!(det > 1e-12 || det < -1e-12)) return false;
+    for (int k = 0; k < 3; ++k) {
+        double t[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int c = 0; c < 3; ++c) t[i][c] = c == k ? b[i] : a[i][c];
+        eye[k] = (float)(det3(t) / det);
+    }
+    return true;
+}
+
 inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, const float* old, const float* light, unsigned frame) {
     gDrawn = 0;
     gTris = 0;
@@ -593,6 +639,8 @@ inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, 
     glUniformMatrix4fv(f.pr->vp, 1, GL_FALSE, vp);
     glUniformMatrix4fv(f.pr->stableVp, 1, GL_FALSE, stable);
     glUniformMatrix4fv(f.pr->oldStableVp, 1, GL_FALSE, old);
+    float eye[3];
+    if (eyeFromVp(stable, eye)) glUniform3fv(f.pr->eye, 1, eye);
     glUniform1i(f.pr->frame, (GLint)(frame & 0x7fffffff));
     if (forward && light) {
         glUniform3fv(f.pr->ambient, 1, light);
@@ -606,7 +654,13 @@ inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, 
 }
 // Car slot ci (model di): its nodes uploaded once a frame, drawn when its node box may be on screen.
 inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& c) {
-    if (ci < 0 || ci >= kMaxCarsGl || !defReady(di, d) || !carNodes(ci, c, f.frame)) return;
+    if (ci < 0 || ci >= kMaxCarsGl || !defReady(di, d)) return;
+    DefGl& dg = gDef[di];
+    if (!dg.graphTried) {
+        dg.graphTried = true;
+        if (!sbs::graphBuild(dg.graph, d)) LOG("soft-body car %s: no softer crash creases (no reference nodes or out of memory)", d.name);
+    }
+    if (!carNodes(ci, c, f.frame, dg.graph.ok ? &dg.graph : nullptr)) return;
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
     const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};

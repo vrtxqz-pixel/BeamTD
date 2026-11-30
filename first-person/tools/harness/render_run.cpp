@@ -147,13 +147,76 @@ static void (*rTexImage2D)(unsigned, int, int, int, int, int, unsigned, unsigned
 static void (*rFramebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
 static void (*rBindTexture)(unsigned, unsigned);
 static void (*rActiveTexture)(unsigned);
+static unsigned gPassFb;   // RH_PASS_DUMP: the framebuffer the traced frame's last draws went to
+static int gPassDraws, gPassSeq;
+static void passDump(unsigned fb);
 static void tBindFramebuffer(unsigned target, unsigned fb) {
     if (tracing()) {
         auto c = gFbColor.find(fb);
         TexInfo t = c != gFbColor.end() && gTex.count(c->second) ? gTex[c->second] : TexInfo{0, 0, 0};
         printf("gltrace bindfb 0x%x %u  colour tex %u %dx%d fmt 0x%x\n", target, fb, c != gFbColor.end() ? c->second : 0, t.w, t.h, t.fmt);
+        if (target != 0x8CA8 /*READ*/ && fb != gPassFb) {
+            if (gPassDraws) passDump(gPassFb);
+            gPassFb = fb;
+            gPassDraws = 0;
+        }
     }
     rBindFramebuffer(target, fb);
+}
+// RH_PASS_DUMP=<dir> with RH_GLTRACE: each framebuffer's colour target (attachment 0) in the traced frame
+// when its draws are done (another framebuffer bound), as a tone-mapped PPM: pass<seq>_fb<fb>_prog<p>.ppm
+static void passDump(unsigned fb) {
+    const char* dir = getenv("RH_PASS_DUMP");
+    if (!dir) return;
+    int w = gW, h = gH;
+    auto c = gFbColor.find(fb);
+    if (fb && c != gFbColor.end() && gTex.count(c->second)) w = gTex[c->second].w, h = gTex[c->second].h;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+    typedef void (*ReadPixels)(int, int, int, int, unsigned, unsigned, void*);
+    typedef void (*GetInt)(unsigned, int*);
+    ReadPixels rp = (ReadPixels)fwd("glReadPixels");
+    GetInt gi = (GetInt)fwd("glGetIntegerv");
+    int oldRead = 0;
+    gi(0x8CAA /*READ_FRAMEBUFFER_BINDING*/, &oldRead);
+    rBindFramebuffer(0x8CA8, fb);
+    typedef void (*ReadBuffer)(unsigned);
+    ReadBuffer rb = (ReadBuffer)fwd("glReadBuffer");
+    // RH_PASS_ATTACH=<n>: n colour attachments of each framebuffer (the G-buffer has five)
+    int nAttach = fb && getenv("RH_PASS_ATTACH") ? atoi(getenv("RH_PASS_ATTACH")) : 1;
+    float* px = (float*)malloc((size_t)w * h * 16);
+    for (int at = 0; at < nAttach && at < 8; ++at) {
+    if (fb) rb(0x8CE0 + at);
+    if (at) {  // the G-buffer's other targets are 8-bit: read as bytes (GLES refuses FLOAT for them)
+        unsigned char* b8 = (unsigned char*)malloc((size_t)w * h * 4);
+        rp(0, 0, w, h, 0x1908 /*RGBA*/, 0x1401 /*UNSIGNED_BYTE*/, b8);
+        for (size_t i = 0; i < (size_t)w * h * 4; ++i) px[i] = b8[i] / 255.0f;
+        free(b8);
+    } else {
+        rp(0, 0, w, h, 0x1908 /*RGBA*/, 0x1406 /*FLOAT*/, px);
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/pass%03d_fb%u_prog%u%s%d.ppm", dir, gPassSeq, fb, gCurProg, at ? "_at" : "", at);
+    if (!at) snprintf(path, sizeof path, "%s/pass%03d_fb%u_prog%u.ppm", dir, gPassSeq, fb, gCurProg);
+    if (FILE* f = fopen(path, "wb")) {
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (int y = h - 1; y >= 0; --y)
+            for (int x = 0; x < w; ++x) {
+                const float* p = px + ((size_t)y * w + x) * 4;
+                for (int k = 0; k < 3; ++k) {
+                    float v = p[k] > 0 ? p[k] : 0;
+                    if (at) v = v > 1 ? 1 : v;  // G-buffer data (normal, material, motion): as stored
+                    else v = powf(v / (1.0f + v), 1.0f / 2.2f);
+                    fputc((int)(v * 255.0f + 0.5f), f);
+                }
+            }
+        fclose(f);
+        printf("gltrace passdump %s %dx%d\n", path, w, h);
+    }
+    }
+    if (fb) rb(0x8CE0);
+    ++gPassSeq;
+    rBindFramebuffer(0x8CA8, (unsigned)oldRead);
+    free(px);
 }
 static void tViewport(int x, int y, int w, int h) { if (tracing()) printf("gltrace viewport %d %d %d %d\n", x, y, w, h); rViewport(x, y, w, h); }
 static void tUseProgram(unsigned p) {
@@ -177,10 +240,42 @@ static void tBlitFramebuffer(int a, int b, int c, int d, int e, int f, int g, in
     if (tracing()) printf("gltrace blit %d %d %d %d -> %d %d %d %d mask 0x%x filter 0x%x\n", a, b, c, d, e, f, g, h, mask, filter);
     rBlitFramebuffer(a, b, c, d, e, f, g, h, mask, filter);
 }
+// RH_SHADER_PATCH=<file>: pairs of lines (find, then replace; "\n" in either is a newline) applied to every
+// shader the engine compiles, to look inside a pass (a value written out instead of its light).
+static std::vector<std::pair<std::string, std::string>> gShaderPatch;
+static void shaderPatchLoad() {
+    static bool loaded = false;
+    if (loaded) return;
+    loaded = true;
+    const char* p = getenv("RH_SHADER_PATCH");
+    FILE* f = p ? fopen(p, "r") : nullptr;
+    if (!f) return;
+    char a[4096], b[4096];
+    auto unesc = [](const char* s) {
+        std::string o;
+        for (; *s && *s != '\n'; ++s)
+            if (s[0] == '\\' && s[1] == 'n') { o += '\n'; ++s; } else o += *s;
+        return o;
+    };
+    while (fgets(a, sizeof a, f) && fgets(b, sizeof b, f)) gShaderPatch.push_back({unesc(a), unesc(b)});
+    fclose(f);
+    printf("render_run: %zu shader patches\n", gShaderPatch.size());
+}
 static void tShaderSource(unsigned s, int n, const char* const* str, const int* len) {
     std::string src;
     for (int i = 0; i < n; ++i) src += len && len[i] >= 0 ? std::string(str[i], len[i]) : std::string(str[i]);
+    shaderPatchLoad();
+    for (auto& pt : gShaderPatch)
+        for (size_t at = src.find(pt.first); !pt.first.empty() && at != std::string::npos; at = src.find(pt.first, at + pt.second.size())) {
+            src.replace(at, pt.first.size(), pt.second);
+            printf("render_run: shader %u patched: %.60s\n", s, pt.first.c_str());
+        }
     gShaderSrc[s] = src;
+    if (!gShaderPatch.empty()) {
+        const char* one = src.c_str();
+        rShaderSource(s, 1, &one, nullptr);
+        return;
+    }
     rShaderSource(s, n, str, len);
 }
 static void tAttachShader(unsigned p, unsigned s) { gProgShaders[p].push_back(s); rAttachShader(p, s); }
@@ -203,7 +298,65 @@ static void tBindTexture(unsigned target, unsigned tex) {
     rBindTexture(target, tex);
 }
 static void tActiveTexture(unsigned unit) { gActiveUnit = (unit - 0x84C0) & 31; rActiveTexture(unit); }
-static void traceDraw(const char* what, int n) { if (tracing()) printf("gltrace %s %d (program %u)\n", what, n, gCurProg); }
+// The traced frame's uniform values by name (glGetUniformLocation remembered), and texture parameters.
+static std::map<std::pair<unsigned, int>, std::string> gUniName;
+static int (*rGetUniformLocation)(unsigned, const char*);
+static void (*rUniform1f)(int, float);
+static void (*rUniform1i)(int, int);
+static void (*rUniform3f)(int, float, float, float);
+static void (*rUniform3fv)(int, int, const float*);
+static void (*rUniform4fv)(int, int, const float*);
+static void (*rTexParameteri)(unsigned, unsigned, int);
+static int tGetUniformLocation(unsigned p, const char* n) {
+    int l = rGetUniformLocation(p, n);
+    if (l >= 0) gUniName[{p, l}] = n;
+    return l;
+}
+static const char* uniName(int l) {
+    auto it = gUniName.find({gCurProg, l});
+    return it == gUniName.end() ? "?" : it->second.c_str();
+}
+static void tUniform1f(int l, float a) { if (tracing()) printf("gltrace uniform %s = %g\n", uniName(l), a); rUniform1f(l, a); }
+static void tUniform1i(int l, int a) { if (tracing()) printf("gltrace uniform %s = %d\n", uniName(l), a); rUniform1i(l, a); }
+static void tUniform3f(int l, float a, float b, float c) {
+    if (tracing()) printf("gltrace uniform %s = %g %g %g\n", uniName(l), a, b, c);
+    rUniform3f(l, a, b, c);
+}
+static void tUniform3fv(int l, int n, const float* v) {
+    if (tracing() && n > 0) printf("gltrace uniform %s = %g %g %g%s\n", uniName(l), v[0], v[1], v[2], n > 1 ? " ..." : "");
+    rUniform3fv(l, n, v);
+}
+static void tUniform4fv(int l, int n, const float* v) {
+    if (tracing() && n > 0) printf("gltrace uniform %s = %g %g %g %g%s\n", uniName(l), v[0], v[1], v[2], v[3], n > 1 ? " ..." : "");
+    rUniform4fv(l, n, v);
+}
+static void tTexParameteri(unsigned t, unsigned p, int v) {
+    if (tracing() || gFrame < 3) printf("gltrace texparam target 0x%x tex %u pname 0x%x = 0x%x\n", t, gBoundTex2D[gActiveUnit], p, v);
+    rTexParameteri(t, p, v);
+}
+// RH_GLTRACE also logs every 3D texture upload (the shadow volume), whatever the frame.
+static void (*rTexImage3D)(unsigned, int, int, int, int, int, int, unsigned, unsigned, const void*);
+static void (*rTexSubImage3D)(unsigned, int, int, int, int, int, int, int, unsigned, unsigned, const void*);
+static void tTexImage3D(unsigned t, int l, int fmt, int w, int h, int d, int b, unsigned f, unsigned ty, const void* p) {
+    if (gTraceFrame >= 0) printf("gltrace teximage3d frame %d target 0x%x level %d fmt 0x%x %dx%dx%d data %s\n", gFrame, t, l, fmt, w, h, d, p ? "yes" : "null");
+    rTexImage3D(t, l, fmt, w, h, d, b, f, ty, p);
+}
+static void tTexSubImage3D(unsigned t, int l, int x, int y, int z, int w, int h, int d, unsigned f, unsigned ty, const void* p) {
+    if (gTraceFrame >= 0) {
+        long nz = 0;
+        if (p && ty == 0x1401 && f == 0x8D94 /*RED_INTEGER*/)
+            for (long i = 0; i < (long)w * h * d; ++i) nz += ((const unsigned char*)p)[i] != 0;
+        printf("gltrace texsubimage3d frame %d level %d at %d %d %d size %dx%dx%d fmt 0x%x type 0x%x nonzero %ld\n", gFrame, l, x, y, z, w, h, d, f, ty, nz);
+    }
+    rTexSubImage3D(t, l, x, y, z, w, h, d, f, ty, p);
+}
+static void tBindFramebuffer(unsigned target, unsigned fb);
+static void passDump(unsigned fb);
+static void traceDraw(const char* what, int n) {
+    if (!tracing()) return;
+    printf("gltrace %s %d (program %u)\n", what, n, gCurProg);
+    ++gPassDraws;
+}
 
 extern "C" __attribute__((visibility("default"))) bool _ZN6Window6createEiiiPKc(char* self, int, int, int, const char*) {
     char* native = (char*)calloc(1, 0x30);
@@ -610,6 +763,15 @@ int main(int argc, char** argv) {
         {"glFramebufferTexture2D", (void*)tFramebufferTexture2D, (void**)&rFramebufferTexture2D},
         {"glBindTexture", (void*)tBindTexture, (void**)&rBindTexture},
         {"glActiveTexture", (void*)tActiveTexture, (void**)&rActiveTexture},
+        {"glGetUniformLocation", (void*)tGetUniformLocation, (void**)&rGetUniformLocation},
+        {"glUniform1f", (void*)tUniform1f, (void**)&rUniform1f},
+        {"glUniform1i", (void*)tUniform1i, (void**)&rUniform1i},
+        {"glUniform3f", (void*)tUniform3f, (void**)&rUniform3f},
+        {"glUniform3fv", (void*)tUniform3fv, (void**)&rUniform3fv},
+        {"glUniform4fv", (void*)tUniform4fv, (void**)&rUniform4fv},
+        {"glTexParameteri", (void*)tTexParameteri, (void**)&rTexParameteri},
+        {"glTexImage3D", (void*)tTexImage3D, (void**)&rTexImage3D},
+        {"glTexSubImage3D", (void*)tTexSubImage3D, (void**)&rTexSubImage3D},
     };
     for (auto& c : counted)
         for (int i = 0; i < kGlFwdCount; ++i)

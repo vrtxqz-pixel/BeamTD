@@ -212,7 +212,47 @@ int main() {
     px(gb, 0, x, y, p);
     CHECK(near3(p, 255, 0, 0, 3), "paint albedo (linear red): %d %d %d", p[0], p[1], p[2]);
     px(gb, 2, x, y, p);
-    CHECK(near3(p, 64, 179, 89, 3) && p[3] < 3, "paint material = the paint's (reflectivity, shininess, metallic, emissive): %d %d %d %d", p[0], p[1], p[2], p[3]);
+    CHECK(near3(p, 13, 179, 89, 3) && p[3] < 3, "paint material: the clear coat's reflectivity 0.05 (not the converter's 0.25), the paint's shininess and metallic: %d %d %d %d", p[0], p[1], p[2], p[3]);
+    {   // a reflection that leaves below the horizon (the panel's lower edge, seen from above) is mostly turned off
+        auto expect = [](float wx, float wy, float wz, float* r, float* g) {
+            float l = sqrtf(wx * wx + wy * wy + wz * wz), ry = wy / l;  // the panel faces +z: reflect keeps y
+            float t = fminf(fmaxf((ry + 0.35f) / 0.35f, 0.0f), 1.0f), s = t * t * (3 - 2 * t);
+            *r = 0.05f * (0.25f + 0.75f * s) * 255;
+            *g = 0.7f * (0.35f + 0.65f * s) * 255;
+        };
+        unsigned char lo[4], hi[4];
+        float rLo, gLo, rHi, gHi;
+        win(vp, -0.2f, -0.95f, -5, &x, &y);
+        px(gb, 2, x, y, lo);
+        expect(-0.2f, -0.95f, -5, &rLo, &gLo);
+        win(vp, -0.2f, 0.95f, -5, &x, &y);
+        px(gb, 2, x, y, hi);
+        expect(-0.2f, 0.95f, -5, &rHi, &gHi);
+        CHECK(fabsf(hi[0] - rHi) <= 3 && fabsf(hi[1] - gHi) <= 3, "reflecting above the horizon: kept %d %d (expected %.0f %.0f)", hi[0], hi[1], rHi, gHi);
+        CHECK(fabsf(lo[0] - rLo) <= 3 && fabsf(lo[1] - gLo) <= 3 && lo[0] < hi[0] && lo[1] < hi[1] - 40,
+              "reflecting below the horizon: reflectivity and shininess turned down %d %d (expected %.0f %.0f)", lo[0], lo[1], rLo, gLo);
+        CHECK(lo[2] == hi[2], "metallic unchanged: %d %d", lo[2], hi[2]);
+    }
+    {   // the camera's position from the engine's matrices: rotated, moved and TAA-jittered
+        float pr[16], view[16] = {}, m[16];
+        perspective(pr, 1.2f, 2.2f, 0.05f, 2000.0f);
+        pr[8] += 0.0007f; pr[9] -= 0.0011f;  // jitter
+        const float yaw = 0.7f, ex = -11.2f, ey = 1.7f, ez = 116.4f;
+        const float cy = cosf(yaw), sy = sinf(yaw);
+        view[0] = cy; view[2] = -sy; view[5] = 1; view[8] = sy; view[10] = cy; view[15] = 1;  // rotation about y
+        view[12] = -(cy * ex + sy * ez); view[13] = -ey; view[14] = -(-sy * ex + cy * ez);
+        for (int c2 = 0; c2 < 4; ++c2)
+            for (int r = 0; r < 4; ++r) {
+                float s = 0;
+                for (int k = 0; k < 4; ++k) s += pr[k * 4 + r] * view[c2 * 4 + k];
+                m[c2 * 4 + r] = s;
+            }
+        float e[3] = {};
+        bool ok = sbgl::eyeFromVp(m, e);
+        CHECK(ok && fabsf(e[0] - ex) < 0.01f && fabsf(e[1] - ey) < 0.01f && fabsf(e[2] - ez) < 0.01f,
+              "the camera's position from its matrix: %.3f %.3f %.3f (it is at %.1f %.1f %.1f)", e[0], e[1], e[2], ex, ey, ez);
+    }
+    win(vp, -0.6f, 0.0f, -5, &x, &y);
     px(gb, 3, x, y, p);
     CHECK(near3(p, 128, 128, 255, 2), "normal towards the camera: %d %d %d", p[0], p[1], p[2]);
     px(gb, 4, x, y, p);
