@@ -18,7 +18,9 @@ never goes into git or the skill ZIP. Read (BeamNG 0.21):
   *.materials.json           Materials (as the cars, tools/beam_mesh.py) and TerrainMaterials
 A .dae's meshes are its detail levels: the trailing number of a mesh node is the size in pixels from
 which it is drawn (rock_a400 near, rock_a10 far); Colmesh-* is the collision mesh (TSStatic
-collisionType "Visible Mesh" collides with the visible mesh instead).
+collisionType "Visible Mesh" collides with the visible mesh instead). The level's AI road network
+(BeamNG's lua/ge/map.lua: decal roads of drivability above 0, map.json's waypoint segments) goes into
+NAV1 for the game's minimap.
 
 Coordinates are the cars' (tools/beam_convert.py to_engine): engine = (-x, z, y) of BeamNG's."""
 import argparse, collections, glob, json, math, os, re, shutil, struct, subprocess, sys, time, xml.etree.ElementTree as ET
@@ -511,7 +513,8 @@ class Out:
         self.instances.append((shape, A, t, lo, hi, flags))
 
 
-def write_bmap(path, out, hdr, terrain, col_grid):
+def write_bmap(path, out, hdr, terrain, col_grid, nav=None):
+    """nav: NAV1's payload (nav_section), written last before END1 so the rest is as without it."""
     sec = []
 
     def section(tag, payload):
@@ -578,6 +581,8 @@ def write_bmap(path, out, hdr, terrain, col_grid):
     b += struct.pack('<I', len(tris)) + tris.astype('<f4').tobytes() + struct.pack('<3f2I', org2[0], org2[1], cell, dims[0], dims[1])
     b += start.astype('<u4').tobytes() + lst.astype('<u4').tobytes()
     section(b'COL1', b)
+    if nav is not None:
+        section(b'NAV1', nav)
     section(b'END1', b'')
     with open(path, 'wb') as f:
         f.write(b'BMAP' + struct.pack('<I', VERSION) + b''.join(sec))
@@ -618,11 +623,15 @@ def collision_grid(tris, cell=8.0, big=64.0):
 
 
 # ---- roads and water ---------------------------------------------------------------------------
-def catmull(pts, step):
-    """Points along a Catmull-Rom spline through pts (N, k), about `step` apart (by the first 3 columns)."""
+def catmull(pts, step, closed=False):
+    """Points along a Catmull-Rom spline through pts (N, k), about `step` apart (by the first 3 columns);
+    closed: on round to the first point again (a looped road)."""
     if len(pts) < 2:
         return pts
-    ext = np.concatenate([pts[:1] * 2 - pts[1:2], pts, pts[-1:] * 2 - pts[-2:-1]])
+    if closed:
+        ext = np.concatenate([pts[-1:], pts, pts[:2]])
+    else:
+        ext = np.concatenate([pts[:1] * 2 - pts[1:2], pts, pts[-1:] * 2 - pts[-2:-1]])
     out = []
     for i in range(1, len(ext) - 2):
         p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
@@ -765,6 +774,150 @@ def to_engine_mesh_keep(m):
     for arr in (m.tris, m.nrms, m.uvs):
         arr[flip, 1], arr[flip, 2] = arr[flip, 2].copy(), arr[flip, 1].copy()
     return m
+
+
+# ---- the road network (NAV1) ---------------------------------------------------------------------
+# BeamNG's AI road network, which its Navigation app draws as the minimap, as lua/ge/map.lua builds it
+# (loadJsonDecalMap): every DecalRoad of scenetree.findClassObjects with drivability above 0, hidden ones
+# and road_invisible AI paths too (map.lua looks at neither), and the level's map.json segments between
+# BeamNGWaypoints. No other class (MeshRoads included) is part of it.
+def _num(v, default):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _on(v):
+    return v in (True, 1, '1', 'true', 'True')
+
+
+def nav_decimate(pts):
+    """map.lua's nodes along a DecalRoad's subdivided edges pts (rows of BeamNG x y z width, at least 2):
+    an edge kept once it is a width (two radii) from the last kept one, then Douglas-Peucker within
+    max(0.0065 r^2, 0.04) squared metres, walked as map.lua walks it. Returns the kept rows."""
+    sq = (pts[:, 3] * 0.5) ** 2
+    keep = [0]
+    for i in range(1, len(pts) - 1):
+        d = pts[i, :3] - pts[keep[-1], :3]
+        if d @ d >= 4 * min(sq[keep[-1]], sq[i]):
+            keep.append(i)
+    keep.append(len(pts) - 1)
+    p, s2 = pts[keep], sq[keep]
+    out, stack, s, e = [0], [], 0, len(p) - 1
+    while e is not None:
+        if e - s > 1:
+            ab = p[s, :3] - p[e, :3]
+            an = p[s, :3] - p[s + 1:e, :3]
+            t = np.clip((an @ ab) / (ab @ ab + 1e-30), 0.0, 1.0)
+            d2 = ((an - t[:, None] * ab) ** 2).sum(1)
+            k = int(np.argmax(d2))
+            if d2[k] > max(0.0065 * s2[s + 1 + k], 0.04):
+                stack.append(e)
+                e = s + 1 + k
+                continue
+        out.append(e)
+        s = e
+        e = stack.pop() if stack else None
+    return p[out]
+
+
+def nav_names(text):
+    """map.json's node list as a string ("wp_1-wp_5, wp_9"): the names, a range taking the first one's prefix."""
+    names = []
+    for part in text.split(','):
+        ends = part.split('-')
+        if len(ends) == 1:
+            names.append(ends[0].strip())
+        elif len(ends) == 2:
+            pre, a, b = re.search(r'\D+', ends[0]), re.search(r'\d+', ends[0]), re.search(r'\d+', ends[1])
+            if pre and a and b:
+                names += ['%s%d' % (pre.group().strip(), k) for k in range(int(a.group()), int(b.group()) + 1)]
+    return names
+
+
+def nav_roads(objs, level):
+    """The level's road network: ([(drivability, rows of engine x, z, radius)], counts). A gated road
+    keeps its own drivability, as BeamNG 0.36 does (it marks it private for routing); 0.22's map.lua set
+    it to 0.001, which would draw 454 of Pepper Valley's 486 roads (a 0.3x level) as dirt tracks. A road
+    hiddenInNavi (BeamNG 0.3x: kept for the AI, not shown on the navigation map) is left out."""
+    roads, st = [], collections.Counter()
+    for o in objs:
+        if o.get('class') != 'DecalRoad':
+            continue
+        # absent: BeamNG's default -1 (levels write 0 and 1 but never -1): the tyre marks, lines and dirt
+        drv = _num(o.get('drivability'), -1.0)
+        if not drv > 0:
+            continue
+        if _on(o.get('hiddenInNavi')):
+            st['skipped: hiddenInNavi'] += 1
+            continue
+        nodes = np.array([n[:4] for n in o.get('nodes', []) if isinstance(n, list) and len(n) >= 4
+                          and all(isinstance(v, (int, float)) for v in n[:4])], dtype=np.float64).reshape(-1, 4)
+        if len(nodes) < 2:
+            st['skipped: under 2 nodes'] += 1
+            continue
+        if not np.isfinite(nodes).all() or np.abs(nodes[:, :3]).max() > 1e6:
+            st['skipped: more than 1000 km out'] += 1
+            continue
+        looped = _on(o.get('looped')) and len(nodes) > 2
+        if o.get('useSubdivisions', True) in (False, 0, '0', 'false', 'False'):
+            rows = np.concatenate([nodes, nodes[:1]]) if looped else nodes  # its own nodes, as map.lua takes them unsubdivided
+        else:
+            # the default: map.lua follows the road's subdivided spline (its edges), here as it is drawn
+            rows = nav_decimate(catmull(nodes, 1.5, closed=looped))
+        roads.append((drv, np.stack([-rows[:, 0], rows[:, 1], np.maximum(rows[:, 3], 0.0) * 0.5], axis=1)))
+        st['decal roads'] += 1
+        st['gated (private; drivability kept)'] += _on(o.get('gatedRoad'))
+        st['looped (closed)'] += looped
+    wps = {}
+    for o in objs:
+        pos, name = o.get('position', [0, 0, 0]), o.get('name')
+        if o.get('class') != 'BeamNGWaypoint' or not isinstance(name, str) or name in wps or _on(o.get('excludeFromMap')):
+            continue
+        if not (isinstance(pos, list) and len(pos) == 3 and all(abs(_num(v, 1e30)) < 1e6 for v in pos)):
+            continue
+        sc = o.get('scale', [1, 1, 1])
+        sc = sc if isinstance(sc, list) and sc else [sc]
+        wps[name] = (-float(pos[0]), float(pos[1]), max(0.0, max(_num(v, 1.0) for v in sc)))  # getSceneWaypointRadius
+    mj = os.path.join(level, 'map.json')
+    data = {}
+    if os.path.exists(mj):
+        try:
+            data = jb.loads(open(mj, encoding='utf-8', errors='replace').read())
+        except (jb.JBeamError, ValueError, RecursionError):
+            st['map.json unreadable'] += 1
+    segs = data.get('segments') if isinstance(data, dict) else None
+    for v in segs.values() if isinstance(segs, dict) else []:
+        if not isinstance(v, dict):
+            continue
+        if _on(v.get('hiddenInNavi')):
+            st['skipped: hiddenInNavi'] += 1
+            continue
+        names = nav_names(v['nodes']) if isinstance(v.get('nodes'), str) else v.get('nodes')
+        pts = []
+        for nm in names if isinstance(names, list) else []:
+            if not isinstance(nm, str) or nm not in wps:
+                break  # map.lua: "waypoint not found", the rest of the segment is dropped
+            pts.append(wps[nm])
+        if len(pts) < 2:
+            st['skipped: map.json segment without 2 waypoints'] += 1
+            continue
+        roads.append((max(0.0, _num(v.get('drivability'), 1.0)), np.array(pts)))
+        st['map.json segments'] += 1
+        st['gated (private; drivability kept)'] += _on(v.get('gatedRoad'))
+    for drv, _ in roads:
+        st['drivability <= 0.1' if drv <= 0.1 else ('drivability 0.1-0.9' if drv < 0.9 else 'drivability >= 0.9')] += 1
+    return roads, st
+
+
+def nav_section(roads):
+    """NAV1's payload (native/bmap.h): u32 roads, each u32 nodes, f32 drivability, nodes * (x, z, radius) f32."""
+    parts = [struct.pack('<I', len(roads))]
+    for drv, rows in roads:
+        parts.append(struct.pack('<If', len(rows), drv) + np.ascontiguousarray(rows, dtype='<f4').tobytes())
+    return b''.join(parts)
 
 
 # ---- main ----------------------------------------------------------------------------------------
@@ -1044,6 +1197,10 @@ def main():
         nwater += 1
     rep['water'] = nwater
     step('roads %d (skipped %s), mesh roads %s, water %d' % (nroads, dict(rep['skipped']), rep['mesh_roads'], nwater))
+    nav, nst = nav_roads(objs, level)
+    rep['nav'] = dict(nst, roads=len(nav), nodes=int(sum(len(r) for _, r in nav)))
+    step('navigation roads (NAV1, the minimap): %d roads, %d nodes (%s)' % (
+        rep['nav']['roads'], rep['nav']['nodes'], ', '.join('%s %d' % kv for kv in sorted(nst.items()))))
 
     # spawns, bounds, collision
     spawns = []
@@ -1073,7 +1230,7 @@ def main():
     inst_lo = min((float(i[3][1]) for i in out.instances if i[5] & INST_COLLIDE), default=1e30)
     lowest = float(min(ter_lo[1] if ter_lo is not None else 1e30, tris[..., 1].min() if len(tris) else 1e30, inst_lo))
     step('collision: %d triangles (%d large, always tested), the rest in %d x %d cells of %.0f m' % (len(tris), len(grid[0]), grid[4][0], grid[4][1], grid[3]))
-    write_bmap(a.out, out, (tuple(lo_), tuple(hi_), lowest, spawns, default), terrain, grid)
+    write_bmap(a.out, out, (tuple(lo_), tuple(hi_), lowest, spawns, default), terrain, grid, nav_section(nav))
     size = os.path.getsize(a.out)
     tri_lod0 = sum(len(out.meshes[out.shapes[i[0]][0][0][1]][1]) // 3 for i in out.instances if out.shapes[i[0]][0][0][1] != NO_MESH)
     rep.update({'bytes': size, 'textures': len(out.textures), 'texture_bytes': out.tex_bytes, 'materials': len(out.materials),

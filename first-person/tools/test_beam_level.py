@@ -134,8 +134,8 @@ def write_level(root):
 
 
 # ---- tests ---------------------------------------------------------------------------------------
-def convert(root, out, mod=None):
-    cmd = [sys.executable, os.path.join(HERE, 'beam_level.py'), '--root', root, '--level', 'testlevel', '-o', out, '--report', out + '.json']
+def convert(root, out, mod=None, level='testlevel'):
+    cmd = [sys.executable, os.path.join(HERE, 'beam_level.py'), '--root', root, '--level', level, '-o', out, '--report', out + '.json']
     if mod:
         cmd += ['--mod', mod, '--mod-id', 'test-beam-level']
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -315,8 +315,9 @@ def test_mod(mod, data):
 
 def test_converted(path):
     """A converted BeamNG level: read with the game's checks, every instance's shape there, spawns in
-    its bounds, the collision grid's lists in range."""
-    m = BR.read(open(path, 'rb').read())
+    its bounds, the collision grid's lists in range; its road network (NAV1) when it has one."""
+    data = open(path, 'rb').read()
+    m = BR.read(data)
     inst = m['instances']
     lo, hi = np.array(m['lo']), np.array(m['hi'])
     check(len(inst) > 0 and (inst['shape'] < len(m['shapes'])).all(), '%s: %s' % (os.path.basename(path), BR.summary(m)))
@@ -324,6 +325,15 @@ def test_converted(path):
     check(m['spawns'] and inside, '%d spawns inside its bounds' % len(m['spawns']))
     ok = all(sizes == sorted(sizes, reverse=True) for sizes in ([sz for sz, _ in s[0]] for s in m['shapes']))
     check(ok, "every shape's detail levels largest first")
+    tags = [t for t, _, _ in sections(data)]
+    if 'NAV1' not in tags:
+        print('%s: no NAV1 (converted before v84)' % os.path.basename(path))
+        return
+    roads = read_nav(data)
+    nodes = np.concatenate([r for _, r in roads]) if roads else np.zeros((0, 3))
+    ok = tags[-2:] == ['NAV1', 'END1'] and all(len(r) >= 2 and d >= 0 for d, r in roads) and np.isfinite(nodes).all() and (nodes[:, 2] >= 0).all()
+    check(ok and len(roads) > 0, 'NAV1 before END1: %d roads, %d nodes, radius %.2f..%.2f m' % (
+        len(roads), len(nodes), nodes[:, 2].min() if len(nodes) else 0, nodes[:, 2].max() if len(nodes) else 0))
 
 
 # ---- a level made with a later BeamNG (Pepper Valley's features) ------------------------------------
@@ -530,6 +540,153 @@ def test_decal_overlay(tmp):
     check(f & BLV.F_GLASS and tuple(base) == BLV.GLOSSY, 'a window (glass by its name) stays glossy')
 
 
+# ---- v84: the road network for the minimap (NAV1), as BeamNG's lua/ge/map.lua builds it ------------
+def sections(data):
+    """[(tag, payload offset, length)] of a .bmap in file order, END1 last."""
+    out, at = [], 8
+    while at + 8 <= len(data):
+        tag, ln = data[at:at + 4].decode('latin-1'), struct.unpack_from('<I', data, at + 4)[0]
+        out.append((tag, at + 8, ln))
+        at += 8 + ln
+        if tag == 'END1':
+            break
+    return out
+
+
+def read_nav(data):
+    """NAV1's roads: [(drivability, (nodes, 3) engine x, z, radius)], or None without it."""
+    got = [s for s in sections(data) if s[0] == 'NAV1']
+    if not got:
+        return None
+    _, at, ln = got[0]
+    roads, p = [], at + 4
+    for _ in range(struct.unpack_from('<I', data, at)[0]):
+        k, drv = struct.unpack_from('<If', data, p)
+        roads.append((drv, np.frombuffer(data, '<f4', k * 3, p + 8).reshape(k, 3).astype(np.float64)))
+        p += 8 + 12 * k
+    return roads if p == at + ln else None
+
+
+NAV_LOOP = [[100, 0, 0, 4], [140, 0, 0, 4], [140, 40, 0, 4], [100, 40, 0, 4]]
+NAV_CURVE = [[0, 100, 0, 4], [40, 100, 0, 4], [40, 140, 0, 4], [0, 140, 0, 4]]
+
+
+def write_level_nav(root):
+    """A level with each kind of road map.lua meets (BeamNG y tells them apart): drawn, invisible, hidden,
+    gated, curved, looped, decals that are not roads, a mesh road, waypoints joined by map.json."""
+    lv = os.path.join(root, 'levels', 'NavLevel')
+    art = os.path.join(lv, 'art')
+    os.makedirs(os.path.join(lv, 'main', 'MissionGroup'))
+    os.makedirs(art)
+    Image.new('RGBA', (8, 8), (40, 40, 40, 255)).save(os.path.join(art, 'road.png'))
+    json.dump({'road_mat': {'name': 'road_mat', 'mapTo': 'road_mat', 'class': 'Material', 'Stages': [{'colorMap': 'levels/navlevel/art/road.png'}, {}, {}, {}]}},
+              open(os.path.join(art, 'main.materials.json'), 'w'))
+    road = lambda y, **kw: dict({'class': 'DecalRoad', 'Material': 'road_mat', 'nodes': [[-10, y, 0, 4], [10, y, 0, 4]]}, **kw)  # noqa: E731
+    objs = [
+        {'class': 'SimGroup', 'name': 'layouts', 'hidden': True},
+        road(0, drivability=1, useSubdivisions=False, nodes=[[-10, 0, 0, 8], [0, 0, 0, 8], [10, 5, 0, 6]]),  # its own nodes
+        road(20),                                    # no drivability: BeamNG's -1, a decal (tyre marks, lines)
+        road(30, drivability=0),                     # 0: not a road
+        road(40, drivability=0.5, Material='road_invisible'),  # an AI path: a road, not drawn
+        road(50, drivability=1, hidden=True),        # hidden: still a road to map.lua
+        road(60, drivability=0.8, __parent='layouts'),  # in a hidden group: the same
+        road(70, drivability=1, gatedRoad=True, Material='road_invisible'),  # private: its drivability kept
+        road(90, drivability=1, hiddenInNavi=True),  # BeamNG 0.3x: not on the navigation map
+        {'class': 'DecalRoad', 'Material': 'road_invisible', 'drivability': 1, 'nodes': NAV_CURVE},  # subdivided (the default)
+        {'class': 'DecalRoad', 'Material': 'road_invisible', 'drivability': 1, 'looped': True, 'nodes': NAV_LOOP},
+        {'class': 'DecalRoad', 'Material': 'road_invisible', 'drivability': 1, 'nodes': [[0, 200, 0, 4]]},  # one node
+        {'class': 'MeshRoad', 'topMaterial': 'road_mat', 'drivability': 1, 'nodes': [[-10, 80, 0, 4, 1, 0, 0, 1], [10, 80, 0, 4, 1, 0, 0, 1]]},
+        {'class': 'BeamNGWaypoint', 'name': 'wp_1', 'position': [200, 0, 0], 'scale': [3, 3, 3]},
+        {'class': 'BeamNGWaypoint', 'name': 'wp_2', 'position': [200, 50, 0], 'scale': [2, 5, 2]},
+        {'class': 'BeamNGWaypoint', 'name': 'wp_3', 'position': [250, 50, 0]},
+        {'class': 'BeamNGWaypoint', 'name': 'wp_x', 'position': [300, 0, 0], 'excludeFromMap': True},
+        {'class': 'SpawnSphere', 'name': 'spawn', 'position': [0, 0, 1]},
+    ]
+    with open(os.path.join(lv, 'main', 'MissionGroup', 'items.level.json'), 'w') as f:
+        for o in objs:
+            f.write(json.dumps(o) + '\n')
+    json.dump({'segments': {'a': {'nodes': ['wp_1', 'wp_2', 'wp_3'], 'drivability': 0.5}, 'b': {'nodes': ['wp_3', 'wp_1']},
+                            'c': {'nodes': ['wp_2', 'wp_x', 'wp_1']},  # wp_x is excluded: the segment stops there
+                            'd': {'nodes': 'wp_1-wp_3', 'gatedRoad': True}}},
+              open(os.path.join(lv, 'map.json'), 'w'))
+    return root
+
+
+def poly_dist(p, rows):
+    """Distance from point p (x, z) to the polyline through rows' x, z."""
+    a, b = rows[:-1, :2], rows[1:, :2]
+    ab = b - a
+    t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
+    return float(np.linalg.norm(a + ab * t[:, None] - p, axis=1).min())
+
+
+def test_nav(tmp):
+    root = write_level_nav(os.path.join(tmp, 'beamng-nav'))
+    out = os.path.join(tmp, 'nav.bmap')
+    rc, log = convert(root, out, level='navlevel')
+    check(rc == 0, 'the road network level converts (rc %d)%s' % (rc, '' if rc == 0 else ':\n' + log[-1500:]))
+    if rc:
+        return
+    data = open(out, 'rb').read()
+    rep = json.load(open(out + '.json'))
+    tags = [t for t, _, _ in sections(data)]
+    check(tags[-2:] == ['NAV1', 'END1'], 'NAV1 is written last, before END1: %s' % tags)
+    try:
+        BR.read(data)
+        ok = True
+    except BR.BmapError as e:
+        ok = str(e)
+    check(ok is True, "the game's checks read the map with NAV1 (%s)" % ok)
+    roads = read_nav(data) or []
+    check('navigation roads (NAV1' in log and rep['nav']['roads'] == len(roads) == 10 and rep['nav']['nodes'] == sum(len(r) for _, r in roads)
+          and rep['nav']['decal roads'] == 7 and rep['nav']['map.json segments'] == 3,
+          'NAV1: 7 decal roads and 3 map.json segments, logged and reported: %s' % rep['nav'])
+    at = lambda bx, by: [(d, r) for d, r in roads if poly_dist(np.array([-bx, by]), r) < 0.5]  # noqa: E731 (BeamNG x, y)
+    main = at(0, 0)
+    check(len(main) == 1 and main[0][0] == 1.0 and np.allclose(main[0][1], [[10, 0, 4], [0, 0, 4], [-10, 5, 3]]),
+          'a road told not to subdivide: its nodes, BeamNG (x, y) at engine (-x, y), radius half its width: %s' % (main and main[0][1].tolist()))
+    check(not at(0, 20) and not at(0, 30) and not at(0, 80) and not at(0, 90) and not at(0, 200),
+          'not roads: a decal without drivability (BeamNG -1) or at 0, a mesh road, hiddenInNavi, a one-node road')
+    got = [(round(d, 3), len(r)) for d, r in at(0, 40) + at(0, 50) + at(0, 60) + at(0, 70)]
+    check(got == [(0.5, 2), (1.0, 2), (0.8, 2), (1.0, 2)],
+          'roads all the same: road_invisible (0.5), hidden, in a hidden group (0.8), gated (its drivability kept): %s' % got)
+    starting = lambda bx, by: [r for _, r in roads if np.allclose(r[0, :2], [-bx, by], atol=1e-3)]  # noqa: E731
+    cur = starting(0, 100)
+    if cur:
+        r = cur[0]
+        far = max(poly_dist(np.array([-x, y]), r) for x, y, _, _ in NAV_CURVE)
+        # its right side bulges to BeamNG x 45 between (40, 100) and (40, 140), as the drawn road does
+        check(len(r) > 6 and np.allclose(r[-1], [0, 140, 2]) and np.allclose(r[:, 2], 2) and far < 0.5 and poly_dist(np.array([-45.0, 120.0]), r) < 0.5,
+              'a curved road (subdivided, the default) follows its spline: %d nodes, ends kept, its corners within %.2f m' % (len(r), far))
+    else:
+        check(False, 'the curved road is there')
+    loop = starting(100, 0)
+    if loop:
+        r = loop[0]
+        length = np.linalg.norm(np.diff(r[:, :2], axis=0), axis=1).sum()
+        far = max(poly_dist(np.array([-x, y]), r) for x, y, _, _ in NAV_LOOP)
+        check(np.allclose(r[0], r[-1]) and length > 150 and far < 0.5 and poly_dist(np.array([-95.0, 20.0]), r) < 0.5,
+              'a looped road closes: back to its start, %.0f m round, its closing side there' % length)
+    else:
+        check(False, 'the looped road is there')
+    wp = sorted((round(d, 3), r.tolist()) for d, r in roads if r[0, 0] <= -199)
+    want = sorted([(0.5, [[-200, 0, 3], [-200, 50, 5], [-250, 50, 1]]), (1.0, [[-200, 0, 3], [-200, 50, 5], [-250, 50, 1]]),
+                   (1.0, [[-250, 50, 1], [-200, 0, 3]])])
+    check(wp == want, 'map.json: waypoints joined (radius: their largest scale), a range as a string, gated kept, a segment '
+          'stopped at an excluded waypoint: %s' % wp)
+    check(rep['roads'] == 4 and rep['skipped'] == {'DecalRoad (road_invisible)': 5, 'DecalRoad hidden': 2},
+          'what is drawn is as before: %d roads, skipped %s' % (rep['roads'], rep['skipped']))
+    # a map without NAV1 (as before v84) reads as one with it, less the roads
+    secs = sections(data)
+    nav = [s for s in secs if s[0] == 'NAV1'][0]
+    stripped = data[:nav[1] - 8] + data[nav[1] + nav[2]:]
+    try:
+        a, b = BR.summary(BR.read(stripped)), BR.summary(BR.read(data))
+    except BR.BmapError as e:
+        a, b = str(e), None
+    check(a == b and read_nav(stripped) is None, 'without NAV1 the same map otherwise (%s)' % a)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         got = test_level(tmp)
@@ -540,6 +697,7 @@ def main():
         test_level2(tmp)
         test_opacity_map(tmp)
         test_decal_overlay(tmp)
+        test_nav(tmp)
     for p in sys.argv[1:]:
         test_converted(p)
     print('test_beam_level: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))

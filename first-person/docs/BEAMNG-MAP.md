@@ -133,6 +133,27 @@ chunks a frame.
   physics cannot change it. That also means the engine's own bodies (debris, props, bombs, the
   engine's vehicles) do not meet it and fall through it.
 
+## Roads for the minimap (NAV1, v84)
+
+The converter also writes the level's AI road network, which BeamNG's Navigation app draws as its
+minimap, as the map's last section, `NAV1` (format in `native/bmap.h`). Every byte before it is as
+without it, and a map without it loads as before. It follows BeamNG's `lua/ge/map.lua`:
+
+- **Which roads**: every `DecalRoad` whose `drivability` is above 0, hidden ones and `road_invisible`
+  AI paths included (map.lua checks neither), plus the level's `map.json` segments between
+  `BeamNGWaypoint`s (radius: the waypoint's largest scale). A road without `drivability` has BeamNG's
+  default -1: tyre marks, lines and dirt are not roads. Mesh roads and other classes are not part of it.
+- **Nodes**: by default a road follows its subdivided spline as map.lua does (points kept a road width
+  apart, then Douglas-Peucker within 0.2 m or more), or its own nodes when `useSubdivisions` is false;
+  looped roads close. Each node stores engine x and z and a radius of half the road's width.
+- **Drivability**: each road's own value, which the app colours (0.1 or less brown, below 0.9 olive, else
+  light grey). Gated roads keep it, as BeamNG 0.36 does; 0.22's map.lua made them 0.001, which would
+  draw 454 of Pepper Valley's 486 roads brown. Roads marked `hiddenInNavi` are left out.
+
+`bmap::navSegments(map, x, z, r, out, max)` returns the links within r of a point (x0, z0, x1, z1,
+radius, drivability); `bmap::hasNav(map)` says whether the map has the section. Grid Map: 37 roads,
+652 nodes (8 KB). Pepper Valley: 486 roads, 7,938 nodes (99 KB; 254.8 MB in all, 13.6 MB under the limit).
+
 ## Testing
 
 ```sh
@@ -140,11 +161,12 @@ make test SB_CAR=hatch.sbc BMAP_MOD=gridmap-mod   # adds the real level to the m
 ```
 
 - `tools/test_bmap.cpp` (ASan/UBSan): the reader and queries on a synthetic map (terrain heights,
-  holes, rays from every side, triangles in a box), every truncation and random damage; with
-  `BMAP_MOD`, the real level's spawns standing on something and the queries' cost.
+  holes, rays from every side, triangles in a box, road links near a point), every truncation and
+  random damage; with `BMAP_MOD`, the real level's spawns standing on something and the queries' cost.
 - `tools/test_beam_level.py`: the converter on a small synthetic BeamNG level (detail levels and a
   nulldetail, a collision mesh, a turned and scaled shape, a v8 terrain, a road, water, a spawn), the
-  reader refusing damage, and its map mod validated (game 40) and refused when wrong.
+  reader refusing damage, and its map mod validated (game 40) and refused when wrong; and a level with
+  each kind of road map.lua meets, for NAV1.
 - `tools/test_bmap_gl.cpp` (headless Mesa): detail levels by distance, the draw distance, mirrored
   instances, glass, the terrain's materials, GL state put back.
 - `tools/test_softbody.cpp`: a car on a synthetic map and, with `BMAP_MOD`, at the real level's spawn.
