@@ -421,7 +421,7 @@ static void testLevel(const char* path, const char* prefix) {
     const bmap::Spawn& s = m.spawn[m.defSpawn];
     float fx = -sinf(s.yaw), fz = -cosf(s.yaw);
     struct ViewDef { const char* name; float eye[3], at[3]; float dist, detail; };
-    const ViewDef views[] = {
+    ViewDef views[] = {
         {"spawn", {s.pos[0], s.pos[1] + 1.7f, s.pos[2]}, {s.pos[0] + fx * 50, s.pos[1] + 0.5f, s.pos[2] + fz * 50}, 1000, 1},
         {"above", {s.pos[0] - fx * 60, s.pos[1] + 45, s.pos[2] - fz * 60}, {s.pos[0] + fx * 60, s.pos[1], s.pos[2] + fz * 60}, 1000, 1},
         {"far-1000m", {s.pos[0], s.pos[1] + 30, s.pos[2]}, {s.pos[0] - fx * 400, s.pos[1] + 5, s.pos[2] - fz * 400}, 1000, 1},
@@ -429,6 +429,11 @@ static void testLevel(const char* path, const char* prefix) {
         {"above-detail-0.25", {s.pos[0] - fx * 60, s.pos[1] + 45, s.pos[2] - fz * 60}, {s.pos[0] + fx * 60, s.pos[1], s.pos[2] + fz * 60}, 1000, 0.25f},
         {"above-detail-4", {s.pos[0] - fx * 60, s.pos[1] + 45, s.pos[2] - fz * 60}, {s.pos[0] + fx * 60, s.pos[1], s.pos[2] + fz * 60}, 1000, 4},
     };
+    // BMGL_EYE / BMGL_AT ("x y z"): the first view from there instead, to look at any part of a level
+    if (getenv("BMGL_EYE") && getenv("BMGL_AT")) {
+        sscanf(getenv("BMGL_EYE"), "%f %f %f", &views[0].eye[0], &views[0].eye[1], &views[0].eye[2]);
+        sscanf(getenv("BMGL_AT"), "%f %f %f", &views[0].at[0], &views[0].at[1], &views[0].at[2]);
+    }
     int instAt[6] = {}, trisAt[6] = {};
     for (int i = 0; i < 6; ++i) {
         const ViewDef& v = views[i];

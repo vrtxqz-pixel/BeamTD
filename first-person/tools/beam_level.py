@@ -44,6 +44,12 @@ TER_DIFFUSE, TER_DETAIL = 256, 512
 # Torque's TerrainMaterial defaults (diffuseSize, detailSize, detailStrength, detailDistance)
 TER_DEFAULTS = (500.0, 5.0, 1.0, 50.0)
 COLOR_EFFECT = re.compile(r'^ColorEffectR(\d+)G(\d+)B(\d+)', re.I)  # a Collada exporter's plain colour
+# Materials of BeamNG versions newer than the player's data, or whose textures moved there, drawn with an
+# older equivalent instead of grey when the level asks for them and finds nothing (Pepper Valley: its sheds,
+# sponsor boards, barriers, concrete).
+SUBSTITUTES = {'m_metal_wall_corrugate': 'corrugated_modern', 'sponsorboards': 'sponsors', 'm_gm_concrete_plain': 'concrete_plain',
+               'barrier_plastic': 'hr_plasticbarrier', 'm_billboardsigns_dealers': 'billboards', 'industrial_trim': 'trim_industrial',
+               'm_plastic_trim': 'm_plastic_trim_01', 'm_metal_trim_01': 'ind_metal_trim'}
 PLAIN, GLOSSY = (0.02, 0.2, 0.0, 0.0), (0.6, 1.0, 0.0, 0.0)  # G-buffer material (reflectivity, shininess, metal, emissive)
 
 
@@ -405,6 +411,7 @@ class Out:
         self.tex_bytes = 0
         self.missing_tex = set()
         self.untextured = set()  # materials found whose colour map did not load
+        self.substituted = set()  # SUBSTITUTES used
 
     def texture(self, rgba, size=None, linear=False, opaque=False):
         """ETC2 with every mip level. size: resized to size x size first (the terrain's arrays);
@@ -443,6 +450,15 @@ class Out:
             rgba, colour, flags = None, tuple(int(v) / 255.0 for v in ce.groups()) + (1.0,), 0
         else:
             rgba, colour, flags = br.bake(self.mats, name, (1, 1, 1, 1), cap or self.tex_cap, opacity_maps=True)
+            sub = SUBSTITUTES.get(name)
+            if rgba is None and sub and self.mats.info(sub) is not None:
+                srgba, scolour, sflags = br.bake(self.mats, sub, (1, 1, 1, 1), cap or self.tex_cap, opacity_maps=True)
+                if srgba is not None:
+                    # an unknown material's faces stay two-sided (no holes); a found one keeps its own sides
+                    two = flags & br.FLAG_TWO_SIDED if self.mats.info(name) is not None else br.FLAG_TWO_SIDED
+                    rgba, colour, flags = srgba, scolour, (sflags & ~br.FLAG_TWO_SIDED) | two
+                    self.substituted.add('%s -> %s' % (name, sub))
+                    ce = True  # drawn: neither unknown nor untextured
         f = (F_GLASS if flags & br.FLAG_GLASS else 0) | (F_CUTOUT if flags & br.FLAG_CUTOUT else 0) | (F_TWO_SIDED if flags & br.FLAG_TWO_SIDED else 0)
         f |= extra
         if f & F_DECAL and rgba is not None and rgba[..., 3].min() < 0.5:
@@ -961,6 +977,11 @@ def main():
         if not mname or 'invisible' in mname.lower() or mats.info(mname) is None:
             rep['skipped']['DecalRoad (%s)' % (mname or 'no material')] += 1
             continue
+        # hidden: a layout the level's scripts show (Pepper Valley's 55, among them a race track's 26 BlankWhite
+        # guides: 75,000 m2 drawn as plain grey bands across the desert)
+        if o.get('hidden') in (True, 1, '1', 'true') or in_hidden(o):
+            rep['skipped']['DecalRoad hidden'] += 1
+            continue
         m = road_mesh(o, height_at)
         if m is None:
             continue
@@ -1054,6 +1075,8 @@ def main():
                 'collision_triangles': int(len(tris)), 'spawns': [(s[0], [round(v, 2) for v in s[1]]) for s in spawns],
                 'default_spawn': spawns[default][0], 'bounds': [[round(v, 1) for v in lo_], [round(v, 1) for v in hi_]],
                 'materials_unknown': sorted(out.missing_tex), 'materials_untextured': sorted(out.untextured),
+                'materials_substituted': sorted(out.substituted),
+                'material_names': [k[0] for k, _ in sorted(out.mat_ids.items(), key=lambda kv: kv[1])],
                 'textures_found_by_file_name': sorted(mats.found_by_name), 'seconds': round(time.time() - t0, 1)})
     rep['skipped'] = dict(rep['skipped'])
     rep['missing_shapes'] = dict(rep['missing_shapes'])

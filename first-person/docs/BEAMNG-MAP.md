@@ -77,14 +77,24 @@ What it needed beyond Grid Map:
   keep only the samples a bend or bump needs (within 3 cm, Douglas-Peucker): every sample of the 5,132
   roads would be 68 MB of vertices.
 - Items placed more than 1,000 km out (21 forest items at z = -2.5e32) are skipped.
+- **Hidden decal roads** (v82) are skipped like hidden objects: layouts a level's scripts show. Pepper
+  Valley has 55, among them a race track's 26 `BlankWhite` guides that drew as 75,000 m^2 of plain grey
+  bands across the desert.
+- **Substitutes** (v82, `SUBSTITUTES` in `tools/beam_level.py`): a material of a newer BeamNG than the
+  player's data (or whose textures moved there) is drawn with an older equivalent when the level finds
+  nothing for it: Pepper Valley's corrugated sheds (`corrugated_modern`), sponsor boards (Hirochi's
+  `sponsors`), concrete, plastic barriers (Hirochi's), dealer billboards and two trims; the report lists
+  them (`materials_substituted`) and every material's name by index (`material_names`).
 
-Result: 249.2 MB (`kMaxMesh` is 256 MiB), packed to a 135.7 MB `.tdmod`; 223 textures, 203
-materials, 6,209 meshes in 5,489 shapes, 725,430 instances (632,289 colliding through 243 shapes), a
-4096 x 4096 terrain at 0.75 m, 20 spawns; 90 s and 3.3 GB of memory to convert. 42 shapes (378
+Result (v82): 254.7 MB (`kMaxMesh` is 256 MiB), packed to a 139.3 MB `.tdmod`; 231 textures, 202
+materials, 6,162 meshes in 5,442 shapes, 725,383 instances (632,289 colliding through 243 shapes), 5,085
+roads, a 4096 x 4096 terrain at 0.75 m, 20 spawns; 100 s and 3.3 GB of memory to convert. 42 shapes (378
 instances: cones, drag-strip trees, garage props) exist only in newer BeamNG versions than the data
-used and are missing. Installing it peaks at 378 MB (Grid Map 45 MB) and takes 238 MB of storage; the
-desktop engine peaks at 1.31 GB with it loaded. At the 1 km draw distance from the garage spawn: 7,422
-instances, 248,379 triangles, 312 draws and 124 terrain chunks a frame.
+used and are missing; what still draws without a texture (4,000 m^2 besides the water) is mostly the
+power lines and light fittings, which BeamNG colours per vertex (not read). Installing it peaks at 386 MB
+(Grid Map 45 MB) and takes 243 MB of storage; the desktop engine peaks at 1.37 GB with it loaded. At the 1
+km draw distance from the garage spawn (v81): 7,422 instances, 248,379 triangles, 312 draws and 124 terrain
+chunks a frame.
 
 ## In the game
 
