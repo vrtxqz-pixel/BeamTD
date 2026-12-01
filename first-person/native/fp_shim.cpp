@@ -1272,6 +1272,33 @@ double gChatTapAt;
 float gDriveRect[4];
 double gDriveRectAt = -1;
 bool gDriveTap;
+// The driving HUD's controls (hud.lua driveHud: steering, pedals, handbrake, horn, engine, camera) in
+// window pixels, set by Lua every frame they are drawn; their fingers are ours, like the DRIVE button's.
+enum { HUD_LEFT, HUD_RIGHT, HUD_GAS, HUD_BRAKE, HUD_HBRAKE, HUD_HORN, HUD_ENGINE, HUD_CAMERA, kHudCtls };
+const char* const kHudCtlNames[kHudCtls] = {"left", "right", "gas", "brake", "handbrake", "horn", "engine", "camera"};
+const int BTN_HUD0 = 20;
+struct HudCtl { float r[4]; double at = -1; };
+HudCtl gHudCtl[kHudCtls];
+bool gHudTap[kHudCtls];  // pressed since the car last looked (the engine and camera buttons)
+bool hudShown(int i) { return gHudCtl[i].at >= 0 && nowSec() - gHudCtl[i].at < 0.3; }
+bool hudHeld(int i) { return hudShown(i) && gRouter.held(BTN_HUD0 + i); }
+// The HUD draws the pedals: the engine's own buttons (JUMP, CROUCH, >>) are hidden and do nothing in a car.
+bool hudDriving() { return hudShown(HUD_GAS); }
+bool hudTap(int i) { bool t = gHudTap[i] && hudShown(i); gHudTap[i] = false; return t; }
+float steerInput() {
+    return (gRouter.held(BTN_RIGHT) || hudHeld(HUD_RIGHT) ? 1.0f : 0.0f) - (gRouter.held(BTN_LEFT) || hudHeld(HUD_LEFT) ? 1.0f : 0.0f);
+}
+// Chase camera distance (the HUD's camera button): normal, far, close.
+const float kChaseScale[3] = {1.0f, 1.45f, 0.7f};
+int gChaseMode;
+// What the driving HUD shows (FpDriveInfo); rpm < 0 where it is not known (the engine's own cars).
+struct DriveInfo {
+    float kmh = 0, rpm = -1, maxRpm = 0, redRpm = 0, health = 100;
+    char gear[4] = "";
+    bool engine = true, engineCtl = false, burning = false, handbrake = false;
+    float zone[4] = {};  // body damage 0..1: front left, front right, rear left, rear right
+    int wheel[4] = {};   // 0 sound, 1 damaged, 2 broken: front left, front right, rear left, rear right
+};
 // The HUD's buttons for keys mod scripts read (E, F...), claimed the same way; held, or tapped
 // since the scripts' last frame, they are those keys (gModKeys).
 const int kKeyBtns = 6;
@@ -1295,6 +1322,10 @@ int classifyTouch(float x, float y) {
         return BTN_CHAT;
     if (gDriveRectAt >= 0 && nowSec() - gDriveRectAt < 0.3 && x >= gDriveRect[0] && x <= gDriveRect[2] && y >= gDriveRect[1] && y <= gDriveRect[3])
         return BTN_DRIVE;
+    for (int i = 0; i < kHudCtls; ++i) {
+        const HudCtl& c = gHudCtl[i];
+        if (hudShown(i) && x >= c.r[0] && x <= c.r[2] && y >= c.r[1] && y <= c.r[3]) return BTN_HUD0 + i;
+    }
     if (int k = classifyKey(x, y)) return k;
     for (int b = BTN_FIRE; b <= BTN_RIGHT; ++b) {
         const Circle& c = gBtn[b];
@@ -1374,6 +1405,7 @@ bool routeTouch(const AInputEvent* ev) {
     if (r.pressed == BTN_SWAP) selectNextTool();
     if (r.pressed == BTN_CHAT) { gChatTap = true; gChatTapAt = nowSec(); }
     if (r.pressed == BTN_DRIVE) gDriveTap = true;
+    if (r.pressed >= BTN_HUD0 && r.pressed < BTN_HUD0 + kHudCtls) gHudTap[r.pressed - BTN_HUD0] = true;
     if (r.swallow) return false;  // only our buttons' fingers: the engine never sees it
     if (r.remapped) {
         gF.ev = ev;
@@ -1569,8 +1601,8 @@ void h_drawTouchButton(void* ui, const TouchGeom* g, const char* label, bool pre
             if (isUp) { if (modKeyUsed("space")) label = "SPACE"; else if (modKeyUsed("jump")) label = "JUMP"; else return; }
             if (isDown) { if (modKeyUsed("ctrl")) label = "CTRL"; else if (modKeyUsed("crouch")) label = "CROUCH"; else return; }
         } else {
-            // A passenger has no pedals.
-            if (gActive && gDriving() && drv::gSeat != 0 && (isUp || isDown || isFast)) return;
+            // A passenger has no pedals; the driving HUD draws its own.
+            if (gActive && gDriving() && (drv::gSeat != 0 || hudDriving()) && (isUp || isDown || isFast)) return;
             // In first person UP/DOWN jump and crouch; at the wheel they are the pedals.
             if (gActive && isUp) label = gDriving() ? "GAS" : "JUMP";
             if (gActive && isDown) label = gDriving() ? "BRAKE" : "CROUCH";
@@ -1618,7 +1650,7 @@ void h_drawTouchOverlay(void* ui, const void* controls, const void* frame, bool 
     float r = gUp.r;
     if (driving) {  // no weapon at the wheel; the driver steers with < and > where the stick was
         hideOurs();
-        if (drv::gSeat != 0) return;
+        if (drv::gSeat != 0 || hudShown(HUD_LEFT)) return;  // the driving HUD draws its steering
         float sx = gHaveStick ? gStick.x : 2.4f * r, sy = gHaveStick ? gStick.y : gFast.y;
         if (sx < 2.3f * r) sx = 2.3f * r;
         TouchGeom leftG = {sx - 1.15f * r, sy, r}, rightG = {sx + 1.15f * r, sy, r};
@@ -2774,6 +2806,10 @@ bool driveFrame(void* cam, float mx, float my, bool up, bool down, bool fast, fl
     const void* scene = gPhysScene;
     bool tap = gDriveTap;
     gDriveTap = false;
+    bool atWheel = gDriving() && drv::gSeat == 0 && !gUiCapture && !gDead && !gScriptPilot;
+    if (hudTap(HUD_CAMERA)) gChaseMode = (gChaseMode + 1) % 3;
+    sba::gHornWant = atWheel && hudHeld(HUD_HORN) ? 1.0f : 0.0f;
+    if (sba::gHornWant > 0 && sba::gHornPcm < 0) sba::makeHorn();
     if (sbg::driveFrame(cam, lx, ly, up, down, fast, dt, &tap)) return true;  // in a soft-body car
     if (!scene || !drv::gW.n) { drv::gDrive = drv::gNear = -1; return false; }
     if (!gDriving()) {
@@ -2815,8 +2851,9 @@ bool driveFrame(void* cam, float mx, float my, bool up, bool down, bool fast, fl
     camPos(cam) = eye;
     if (camYaw(cam) != yaw0 || camPitch(cam) != pitch0) gLookAt = now;
     bool driver = drv::gSeat == 0 && !blocked;
+    if (hudDriving()) { up = hudHeld(HUD_GAS); down = hudHeld(HUD_BRAKE); fast = hudHeld(HUD_HBRAKE); }
     if (!driver) up = down = fast = false;
-    float str = driver ? (gRouter.held(BTN_RIGHT) ? 1.0f : 0.0f) - (gRouter.held(BTN_LEFT) ? 1.0f : 0.0f) : 0.0f;
+    float str = driver ? steerInput() : 0.0f;
     // The engine calls this twice a frame: touch controls, then the gamepad
     // (all zero on a phone). Combine what arrives between physics steps, or the
     // second call wipes GAS, BRAKE and steering before the step reads them (v24).
@@ -2870,7 +2907,7 @@ void chaseCam(float dt) {
     // Height eased (about 0.15 s), so the suspension's bounce does not shake the view.
     gCamTargetY = gCamDist <= 0 ? target.y : gCamTargetY + (target.y - gCamTargetY) * fminf(1.0f, fdt * 7.0f);
     target.y = gCamTargetY;
-    float want = car::clampf(0.75f * car::length(size) + 2.0f, 5.0f, 14.0f);
+    float want = car::clampf(0.75f * car::length(size) + 2.0f, 5.0f, 14.0f) * kChaseScale[gChaseMode];
     car::V3 back = car::scl(drv::v(e_basis ? camFwd(cam) : Vec3{0, 0, 1}), -1.0f);
     float hit = car::castRay(drv::gW, c, scene, target, back, want + 0.4f);
     if (hit >= 0) want = fmaxf(0.8f, hit - 0.4f);
@@ -3480,6 +3517,71 @@ int lua_FpVehicle(lua_State* L) {
     l_pushboolean(L, c && c->burning >= 0);
     return 4;
 }
+// FpDriveControl(name, x, y, w, h): one of the driving HUD's controls ("left", "right", "gas", "brake",
+// "handbrake", "horn", "engine", "camera"), every frame it is shown; its fingers are ours.
+int lua_FpDriveControl(lua_State* L) {
+    const char* k = l_tolstring(L, 1, nullptr);
+    int i = 0;
+    while (k && i < kHudCtls && strcmp(k, kHudCtlNames[i])) ++i;
+    if (!k || i >= kHudCtls) return 0;
+    float x = (float)l_tonumber(L, 2), y = (float)l_tonumber(L, 3), w = (float)l_tonumber(L, 4), h = (float)l_tonumber(L, 5);
+    float x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (gUiPtr && e_toPixel) {
+        e_toPixel(gUiPtr, x, y, &x0, &y0);
+        e_toPixel(gUiPtr, x + w, y + h, &x1, &y1);
+    } else {
+        float s = uiScale();
+        x0 *= s; y0 *= s; x1 *= s; y1 *= s;
+    }
+    HudCtl& c = gHudCtl[i];
+    c.r[0] = fminf(x0, x1); c.r[2] = fmaxf(x0, x1);
+    c.r[1] = fminf(y0, y1); c.r[3] = fmaxf(y0, y1);
+    c.at = nowSec();
+    return 0;
+}
+// FpDriveInfo() -> false when not in a car; else a table for the driving HUD: driver, kmh, rpm (-1: not
+// known, the engine's own cars), maxRpm, redRpm, gear ("R", "N", "1".. or ""), engine (running), engineCtl
+// (START / STOP works), handbrake, health (0-100), burning, cam (chase distance 0-2), zone {front left,
+// front right, rear left, rear right} body damage 0-1, wheel {same order} 0 sound / 1 damaged / 2 broken,
+// and held {left, right, gas, brake, handbrake, horn}: the controls a finger holds now.
+int lua_FpDriveInfo(lua_State* L) {
+    if (!gDriving()) { l_pushboolean(L, false); return 1; }
+    DriveInfo o;
+    if (drv::gDrive >= 0 || !sbg::driveInfo(o)) {
+        const car::Car* c = drv::gDrive >= 0 && drv::gDrive < drv::gW.n ? &drv::gW.cars[drv::gDrive] : nullptr;
+        if (c) {
+            o.kmh = fabsf(c->speed) * 3.6f;
+            o.health = c->health;
+            o.burning = c->burning >= 0;
+            float dmg = fminf(fmaxf(1.0f - c->health / 100.0f, 0.0f), 1.0f);  // no parts: the whole car
+            for (float& z : o.zone) z = dmg;
+        }
+        o.handbrake = drv::gBrake;
+    }
+    l_createtable(L, 0, 20);
+    l_pushboolean(L, drv::gSeat == 0);
+    l_setfield(L, -2, "driver");
+    setNum(L, "kmh", o.kmh);
+    setNum(L, "rpm", o.rpm);
+    setNum(L, "maxRpm", o.maxRpm);
+    setNum(L, "redRpm", o.redRpm);
+    setStr(L, "gear", o.gear);
+    setNum(L, "health", o.health);
+    setNum(L, "cam", gChaseMode);
+    const bool flags[4] = {o.engine, o.engineCtl, o.handbrake, o.burning};
+    const char* const fnames[4] = {"engine", "engineCtl", "handbrake", "burning"};
+    for (int i = 0; i < 4; ++i) { l_pushboolean(L, flags[i]); l_setfield(L, -2, fnames[i]); }
+    l_createtable(L, 4, 0);
+    for (int i = 0; i < 4; ++i) { l_pushnumber(L, o.zone[i]); l_rawseti(L, -2, i + 1); }
+    l_setfield(L, -2, "zone");
+    l_createtable(L, 4, 0);
+    for (int i = 0; i < 4; ++i) { l_pushnumber(L, o.wheel[i]); l_rawseti(L, -2, i + 1); }
+    l_setfield(L, -2, "wheel");
+    l_createtable(L, 0, 6);
+    for (int i = HUD_LEFT; i <= HUD_HORN; ++i) { l_pushboolean(L, hudHeld(i)); l_setfield(L, -2, kHudCtlNames[i]); }
+    l_setfield(L, -2, "held");
+    return 1;
+}
 // FpTakeChatTap() -> true once after the Chat button was touched.
 int lua_FpTakeChatTap(lua_State* L) {
     l_pushboolean(L, gChatTap && nowSec() - gChatTapAt < 0.5);  // not a stale tap from before a pause
@@ -3978,6 +4080,8 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetDriveButton", lua_FpSetDriveButton);
     reg(L, "FpSetKeyButton", lua_FpSetKeyButton);
     reg(L, "FpVehicle", lua_FpVehicle);
+    reg(L, "FpDriveControl", lua_FpDriveControl);
+    reg(L, "FpDriveInfo", lua_FpDriveInfo);
     reg(L, "FpSpawnList", lua_FpSpawnList);
     reg(L, "FpSpawnCar", lua_FpSpawnCar);
     reg(L, "FpSpawnCatalog", lua_FpSpawnCatalog);

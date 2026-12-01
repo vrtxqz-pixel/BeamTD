@@ -6,7 +6,7 @@
 #include "bmapview.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v82"
+FP_BUILD = "v83"
 
 function init()
 	villageColorSync()
@@ -232,51 +232,14 @@ function firstPersonHud()
 	if not hidden and fpPlayHud() then return end
 	if fpScriptHud() or hidden then return end
 
-	-- Vehicles: DRIVE (or RIDE as the passenger) beside one; inside, EXIT, the
-	-- speed and the car's state, no weapon.
+	-- Vehicles: DRIVE (or RIDE as the passenger) beside one; inside, the driving HUD (fpDriveHud), no weapon.
 	local vstate, kmh, carHealth, burning = "none", 0, 100, false
 	if FpVehicle ~= nil then vstate, kmh, carHealth, burning = FpVehicle() end
 	carHealth = carHealth or 100
 	local inside = vstate == "driving" or vstate == "riding"
-	if vstate ~= "none" then driveButton(inside and "EXIT" or (vstate == "nearride" and "RIDE" or "DRIVE")) end
+	if vstate ~= "none" and not inside then driveButton(vstate == "nearride" and "RIDE" or "DRIVE") end
 	if inside then
-		UiPush()
-			UiTranslate(UiCenter(), UiHeight() - 50)
-			UiAlign("center middle")
-			UiFont("font/bold.ttf", 34)
-			fpShadowText(math.floor(kmh + 0.5) .. " km/h", 1, 1, 1)
-		UiPop()
-		-- Car health bar above the speed; red text when the engine is dead or the hood burns.
-		UiPush()
-			local w = 260
-			UiTranslate(UiCenter() - w / 2, UiHeight() - 100)
-			UiAlign("left middle")
-			UiColor(0, 0, 0, 0.5)
-			UiRect(w, 12)
-			local f = math.max(0, math.min(1, carHealth / 100))
-			UiColor(1 - f, 0.25 + 0.6 * f, 0.2, 0.9)
-			UiRect(w * f, 12)
-		UiPop()
-		local warn = nil
-		if burning then warn = "FIRE! GET OUT"
-		elseif carHealth <= 0 then warn = "ENGINE DEAD" end
-		if warn ~= nil then
-			UiPush()
-				UiTranslate(UiCenter(), UiHeight() * 0.3)
-				UiAlign("center middle")
-				UiFont("font/bold.ttf", 42)
-				local blink = burning and (0.6 + 0.4 * math.sin(GetTime() * 12)) or 1
-				fpShadowText(warn, 1, 0.3 * blink, 0.15 * blink)
-			UiPop()
-		end
-		if vstate == "riding" then
-			UiPush()
-				UiTranslate(UiCenter(), UiHeight() - 135)
-				UiAlign("center middle")
-				UiFont("font/bold.ttf", 26)
-				fpShadowText("Passenger", 0.85, 0.85, 0.85)
-			UiPop()
-		end
+		fpDriveHud(vstate, kmh, carHealth, burning)
 		return
 	end
 
@@ -644,6 +607,285 @@ function driveButton(label)
 		UiText(label)
 	UiPop()
 	if FpSetDriveButton ~= nil then FpSetDriveButton(x, y, w, h) end
+end
+
+-- Ours: the driving HUD, laid out like phone driving games': steering < > bottom left, the brake and gas
+-- pedals bottom right with the handbrake and horn above them, a rev counter with the speed and gear top
+-- right and the damage diagram beside it, START / STOP and the camera on the right, EXIT on the left, the
+-- warning lights bottom centre. The shim owns the touches (FpDriveControl) and the car's state
+-- (FpDriveInfo); a passenger sees the gauges and EXIT. Images: fp/drive/ (tools/make_drive_hud.py).
+DRIVE_IMG = "fp/drive/"
+-- UiRotate's turn for a counter-clockwise angle (degrees; the UI's y points down).
+DRIVE_ROT = -1
+
+function fpDriveImage(name, w, h)  -- an image stretched to w x h at the cursor
+	UiImageBox(DRIVE_IMG .. name, w, h, 0, 0)
+end
+
+function fpDamageColour(d)
+	d = math.max(0, math.min(1, d or 0))
+	if d < 0.02 then return 0.85, 0.88, 0.9 end
+	if d < 0.5 then return 1, 0.85 - 0.5 * d, 0.2 end
+	return 1, 0.6 - 0.9 * (d - 0.5), 0.12
+end
+
+-- A round touch button: its disc (brighter while held), icon or label, and touch area for the shim.
+function fpDriveRound(ctl, cx, cy, r, icon, label, held, lit)
+	UiPush()
+		UiTranslate(cx, cy)
+		UiAlign("center middle")
+		if held then UiColor(0.85, 0.87, 0.9, 0.42) else UiColor(0.05, 0.05, 0.06, 0.55) end
+		fpDriveImage("disc.png", 2 * r, 2 * r)
+		UiColor(1, 1, 1, held and 0.95 or 0.5)
+		fpDriveImage("ring.png", 2 * r, 2 * r)
+		if lit then UiColor(1, 0.62, 0.18, 1) else UiColor(1, 1, 1, held and 1 or 0.9) end
+		if icon ~= nil then fpDriveImage(icon, 1.1 * r, 1.1 * r) end
+		if label ~= nil then
+			UiFont("font/bold.ttf", math.floor(r * 0.34))
+			for i, line in ipairs(label) do
+				UiPush()
+					UiTranslate(0, (i - (#label + 1) / 2) * r * 0.36)
+					UiText(line)
+				UiPop()
+			end
+		end
+	UiPop()
+	if ctl ~= nil and FpDriveControl ~= nil then FpDriveControl(ctl, cx - 1.1 * r, cy - 1.1 * r, 2.2 * r, 2.2 * r) end
+end
+
+function fpDrivePedal(ctl, x, y, w, h, held)
+	UiPush()
+		UiTranslate(x, y)
+		UiAlign("left top")
+		-- held: the brighter pedal, pushed in a little
+		local s = held and 0.94 or 1
+		UiTranslate(w * (1 - s) / 2, h * (1 - s))
+		UiColor(1, 1, 1, held and 1 or 0.92)
+		fpDriveImage("pedal_" .. ctl .. (held and "_on" or "") .. ".png", w * s, h * s)
+	UiPop()
+	if FpDriveControl ~= nil then FpDriveControl(ctl, x - 10, y - 10, w + 20, h + 20) end
+end
+
+-- Something at angle a (radians, counter-clockwise from the right) and distance d from the cursor.
+function fpDriveAt(a, d)
+	UiTranslate(math.cos(a) * d, -math.sin(a) * d)
+end
+
+-- The rev counter (or, with no engine to read, a speedometer): a segmented arc lit up to the value, red
+-- past the rev limit, its numbers inside, the speed and gear in the middle.
+function fpDriveTach(cx, cy, r, info)
+	local revs = info.rpm >= 0 and info.maxRpm > 0
+	local top = revs and math.max(math.ceil(math.max(info.maxRpm, info.redRpm) / 1000), 4) or 200
+	local step = revs and 1 or 40
+	local value = revs and info.rpm / 1000 or info.kmh
+	local red = revs and info.redRpm / 1000 or top + 1
+	local a0, a1 = math.rad(225), math.rad(-45)
+	local function ang(v) return a0 + (a1 - a0) * math.max(0, math.min(1, v / top)) end
+	UiPush()
+		UiTranslate(cx, cy)
+		UiAlign("center middle")
+		UiColor(1, 1, 1, 1)
+		fpDriveImage("gauge.png", 2 * r, 2 * r)
+		local n = 54
+		local seg = 0.84 * r * math.abs(a1 - a0) / n
+		for i = 0, n - 1 do
+			local v = top * (i + 0.5) / n
+			local a = ang(v)
+			UiPush()
+				fpDriveAt(a, 0.84 * r)
+				UiRotate(DRIVE_ROT * (math.deg(a) + 90))
+				if v <= value then
+					if v >= red then UiColor(1, 0.22, 0.15, 1) else UiColor(1, 1, 1, 0.95) end
+				elseif v >= red then UiColor(0.75, 0.12, 0.1, 0.7) else UiColor(1, 1, 1, 0.16) end
+				UiRect(seg * 0.78, 0.11 * r)
+			UiPop()
+		end
+		UiFont("font/bold.ttf", math.floor(r * 0.17))
+		for v = 0, top, step do
+			UiPush()
+				fpDriveAt(ang(v), 0.6 * r)
+				if v >= red then UiColor(1, 0.35, 0.3, 0.95) else UiColor(1, 1, 1, 0.85) end
+				UiText(tostring(v))
+			UiPop()
+		end
+		UiColor(1, 1, 1, 1)
+		UiFont("font/bold.ttf", math.floor(r * 0.5))
+		UiPush()
+			UiTranslate(0, -0.06 * r)
+			UiText(tostring(math.floor(info.kmh + 0.5)))
+		UiPop()
+		UiFont("font/bold.ttf", math.floor(r * 0.15))
+		UiPush()
+			UiTranslate(0, 0.25 * r)
+			UiColor(1, 1, 1, 0.75)
+			UiText("km/h")
+		UiPop()
+		if info.gear ~= "" then
+			UiFont("font/bold.ttf", math.floor(r * 0.3))
+			UiPush()
+				UiTranslate(0, 0.53 * r)
+				UiColor(1, 0.62, 0.18, 1)
+				UiText(info.gear)
+			UiPop()
+		end
+		if revs then
+			UiFont("font/bold.ttf", math.floor(r * 0.11))
+			UiPush()
+				UiTranslate(0, 0.79 * r)
+				UiColor(1, 1, 1, 0.6)
+				UiText("x1000 rpm")
+			UiPop()
+		end
+	UiPop()
+end
+
+-- Seen from above, front up: the body's four quarters coloured by their damage, the wheels white,
+-- orange when damaged, red when broken off, and what is broken said under it.
+function fpDriveDamage(cx, cy, info)
+	local bw, bh, ww, wh = 40, 80, 16, 40
+	UiPush()
+		UiTranslate(cx, cy)
+		UiAlign("left top")
+		UiPush()
+			UiTranslate(-bw - 22 - ww, -bh - 18)
+			UiColor(1, 1, 1, 0.85)
+			UiImageBox(DRIVE_IMG .. "strip.png", 2 * (bw + 22 + ww), 2 * bh + 36, 20, 20)
+		UiPop()
+		for q = 1, 4 do
+			local right, rear = (q == 2 or q == 4), q >= 3
+			local r, g, b = fpDamageColour(info.zone[q])
+			UiPush()
+				UiTranslate(right and 3 or -bw - 3, rear and 3 or -bh - 3)
+				UiColor(r, g, b, info.zone[q] > 0.02 and 0.75 or 0.35)
+				UiRect(bw, bh)
+			UiPop()
+		end
+		for q = 1, 4 do
+			local right, rear = (q == 2 or q == 4), q >= 3
+			local st = info.wheel[q] or 0
+			UiPush()
+				UiTranslate(right and bw + 10 or -bw - 10 - ww, (rear and 0.55 or -0.55) * bh - wh / 2)
+				if st == 2 then UiColor(1, 0.18, 0.12, 0.6 + 0.4 * math.abs(math.sin(GetTime() * 5)))
+				elseif st == 1 then UiColor(1, 0.6, 0.15, 0.95)
+				else UiColor(0.85, 0.88, 0.9, 0.7) end
+				UiRect(ww, wh)
+			UiPop()
+		end
+		UiColor(0.85, 0.88, 0.9, 0.5)
+		for _, y in ipairs({-0.55 * bh, 0.55 * bh}) do
+			UiPush()
+				UiTranslate(-bw - 10, y - 2)
+				UiRect(2 * bw + 20, 4)
+			UiPop()
+		end
+		local names = {"Front left", "Front right", "Rear left", "Rear right"}
+		local msg = nil
+		for q = 1, 4 do
+			if (info.wheel[q] or 0) == 2 then msg = names[q] .. " wheel broken"; break end
+		end
+		if msg == nil and info.health <= 0 then msg = "Engine dead" end
+		if msg ~= nil then
+			UiTranslate(0, bh + 40)
+			UiAlign("center middle")
+			UiFont("font/bold.ttf", 24)
+			fpShadowText(msg, 1, 0.35, 0.25)
+		end
+	UiPop()
+end
+
+-- The warning lights: handbrake, a wheel broken off, the engine (off or hurt), ABS while braking hard, fire.
+function fpDriveLights(cx, y, info)
+	local wheelOff = false
+	for q = 1, 4 do if (info.wheel[q] or 0) == 2 then wheelOff = true end end
+	local redC, amber = {1, 0.22, 0.15}, {1, 0.62, 0.12}
+	local lights = {
+		{"handbrake.png", info.handbrake, redC},
+		{"brake_warn.png", wheelOff, redC},
+		{"engine.png", info.health < 50 or (info.engineCtl and not info.engine), info.health <= 0 and redC or amber},
+		{"abs.png", info.held.brake and info.kmh > 15, amber},
+		{"fire.png", info.burning, redC},
+	}
+	local s, gap = 64, 22
+	local w = #lights * s + (#lights + 1) * gap
+	UiPush()
+		UiTranslate(cx - w / 2, y)
+		UiAlign("left top")
+		UiColor(1, 1, 1, 1)
+		UiImageBox(DRIVE_IMG .. "strip.png", w, s + 24, 20, 20)
+		UiTranslate(gap, 12)
+		for _, l in ipairs(lights) do
+			if l[2] then UiColor(l[3][1], l[3][2], l[3][3], 1) else UiColor(1, 1, 1, 0.22) end
+			fpDriveImage(l[1], s, s)
+			UiTranslate(s + gap, 0)
+		end
+	UiPop()
+end
+
+function fpDriveHud(vstate, kmh, carHealth, burning)
+	local info = FpDriveInfo ~= nil and FpDriveInfo() or nil
+	if type(info) ~= "table" then
+		info = {driver = vstate == "driving", kmh = kmh, rpm = -1, maxRpm = 0, redRpm = 0, gear = "", health = carHealth,
+			burning = burning, engine = true, engineCtl = false, handbrake = false, cam = 0,
+			zone = {0, 0, 0, 0}, wheel = {0, 0, 0, 0}, held = {}}
+	end
+	local W, H = UiWidth(), UiHeight()
+	local held = info.held or {}
+	info.held = held
+	fpDriveTach(W - 380, 178, 150, info)
+	fpDriveDamage(W - 650, 165, info)
+	fpDriveLights(W / 2, H - 112, info)
+	-- EXIT, and the chase camera's distance
+	local ew, eh = 200, 84
+	local ex, ey = 60, H * 0.5
+	UiPush()
+		UiTranslate(ex, ey)
+		UiAlign("left top")
+		UiColor(0.05, 0.05, 0.06, 0.5)
+		UiImageBox("common/box-solid-10.png", ew, eh, 10, 10)
+		UiColor(1, 1, 1, 0.6)
+		UiImageBox("common/box-outline-6.png", ew, eh, 6, 6)
+		UiTranslate(20, eh / 2 - 26)
+		UiColor(1, 1, 1, 0.95)
+		fpDriveImage("exit.png", 52, 52)
+		UiTranslate(116, 26)
+		UiAlign("center middle")
+		UiFont("font/bold.ttf", 34)
+		UiText("EXIT")
+	UiPop()
+	if FpSetDriveButton ~= nil then FpSetDriveButton(ex, ey, ew, eh) end
+	fpDriveRound("camera", ex + ew + 75, ey + eh / 2, 46, "camera.png", nil, false, info.cam ~= 0)
+	if not info.driver then
+		UiPush()
+			UiTranslate(W / 2, H - 150)
+			UiAlign("center middle")
+			UiFont("font/bold.ttf", 26)
+			fpShadowText("Passenger", 0.85, 0.85, 0.85)
+		UiPop()
+	else
+		fpDriveRound("left", 200, H - 230, 110, "chev_left.png", nil, held.left)
+		fpDriveRound("right", 460, H - 230, 110, "chev_right.png", nil, held.right)
+		local gx, gy, gw, gh = W - 265, H - 345, 165, 280
+		local bx, by, bw, bh = gx - 195, H - 285, 160, 220
+		fpDrivePedal("brake", bx, by, bw, bh, held.brake)
+		fpDrivePedal("gas", gx, gy, gw, gh, held.gas)
+		fpDriveRound("handbrake", bx + bw / 2, by - 95, 64, "handbrake.png", nil, held.handbrake, info.handbrake and held.handbrake)
+		fpDriveRound("horn", gx + gw / 2, gy - 82, 50, "horn.png", nil, held.horn)
+		if info.engineCtl then
+			fpDriveRound("engine", W - 150, 400, 62, nil, {"ENGINE", "START", "STOP"}, false, info.engine)
+		end
+	end
+	local warn = nil
+	if info.burning then warn = "FIRE! GET OUT"
+	elseif info.health <= 0 then warn = "ENGINE DEAD" end
+	if warn ~= nil then
+		UiPush()
+			UiTranslate(UiCenter(), H * 0.3)
+			UiAlign("center middle")
+			UiFont("font/bold.ttf", 42)
+			local blink = info.burning and (0.6 + 0.4 * math.sin(GetTime() * 12)) or 1
+			fpShadowText(warn, 1, 0.3 * blink, 0.15 * blink)
+		UiPop()
+	end
 end
 
 -- Ours: the scripts of spawned mods (the KVN drone...). Their own draw() runs in this frame, and

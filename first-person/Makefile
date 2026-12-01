@@ -193,6 +193,9 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# dented by a blast; again on the mesh renderer (Graphics VeryLow). No SB_CAR: skipped.
 	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_q0 0 1 100 assets
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_softbody.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/softbody "$(SB_CAR)"
+	# the driving HUD (v83) with SB_CAR: its controls given to the shim, the engine's buttons gone, the car driven
+	# by its pedals, steering, START / STOP, horn and camera through the touch classifier; the damage diagram
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_drivehud.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/drivehud "$(SB_CAR)"
 	# BMAP_MOD in the engine: its scene as the level, the map loaded, drawn into the G-buffer (detail levels,
 	# draw distance) and on the mesh renderer, stood on, SB_CAR settling and driving on it, Pause > Map
 	# played with a finger, the map loading with its level as the menu starts it. No BMAP_MOD: skipped.

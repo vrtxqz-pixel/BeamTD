@@ -241,6 +241,28 @@ changes and a firm stop there: none. On the voxel ground nothing changes: full-l
 nothing, a 10 cm kerb at 34 km/h and the figure-eights after it bend one beam by 0.1 mm. The cars do not
 collide with their own parts (only with other cars and the world); that is unchanged.
 
+## The driving HUD (v83)
+
+`fpDriveHud` (`assets/ui/hud.lua`) draws the controls and reads the car through two shim functions:
+`FpDriveControl(name, x, y, w, h)` gives the shim each control's touch area every frame it is drawn
+(`HUD_LEFT` .. `HUD_CAMERA` in `fp_shim.cpp`; their fingers are captured like the DRIVE button's, and
+while the HUD's pedals are shown the engine's JUMP / CROUCH / >> are hidden and ignored), and
+`FpDriveInfo()` returns the car's state. For a soft-body car (`sbg::driveInfo`):
+
+- the rev counter shows the rpm as heard (the engine's sound's, rising as it catches), the gear (R, N,
+  1..), `maxRpm` and the red line at `revLimit`;
+- **ENGINE START STOP** (`gSbEngineOff`): off, the throttle does nothing and the engine falls silent;
+  on again, BeamNG's starter plays first. Entering a car starts it as before;
+- the **horn** is made in `sb_audio.h` (BeamNG's horns are FMOD events, not in the cars' files): 420 and
+  525 Hz soft-clipped, looped while held;
+- the **damage diagram** (`damageMap`, four times a second): each quarter's beams bent or broken (a
+  broken one counting three times, 12 % of the quarter's beams reads as fully damaged; the springless
+  rows marked broken from the start are not counted) and each wheel by the beams holding its hub (half
+  broken: broken off, named under the diagram).
+
+The engine's own cars show the speed, their health as the whole body's damage, and no START / STOP.
+`rh_drivehud.py` drives a car with the HUD's controls only, through the touch classifier (`hudpress`).
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the

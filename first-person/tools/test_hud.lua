@@ -164,9 +164,35 @@ assert(calls.texts["DRIVE"] and driveRect and driveRect[3] == 300, "DRIVE beside
 vstate, vkmh = "driving", 36.4
 calls.texts, calls.images = {}, {}
 env.draw()
-assert(calls.texts["EXIT"] and calls.texts["36 km/h"], "EXIT and speed while driving")
+assert(calls.texts["EXIT"] and calls.texts["36"] and calls.texts["km/h"], "EXIT and speed while driving")
 assert(not calls.images["fp/rocket-icon.png"], "no weapon bar while driving")
 assert(not calls.texts["ENGINE DEAD"] and not calls.texts["FIRE! GET OUT"], "no car warnings on a healthy car")
+-- v83: the driving HUD. Its controls' touch areas go to the shim (FpDriveControl), the car's state comes
+-- from FpDriveInfo: the rev counter's gear, START / STOP for a soft-body car, what is broken.
+local ctl, dinfo = {}, nil
+env.FpDriveControl = function(name, x, y, w, h) ctl[name] = {x, y, w, h} end
+env.FpDriveInfo = function() return dinfo end
+dinfo = {driver=true, kmh=52.6, rpm=4200, maxRpm=6500, redRpm=6000, gear="3", health=100, burning=false, engine=true,
+	engineCtl=true, handbrake=false, cam=0, zone={0.8, 0.1, 0, 0}, wheel={2, 0, 0, 1}, held={gas=true}}
+calls.texts = {}
+env.draw()
+for _, n in ipairs({"left", "right", "gas", "brake", "handbrake", "horn", "engine", "camera"}) do
+	assert(ctl[n] and ctl[n][3] > 0 and ctl[n][4] > 0, "driving HUD control " .. n .. " given to the shim")
+end
+assert(ctl.left[1] < 1200 and ctl.right[1] < 1200 and ctl.gas[1] > 1200 and ctl.brake[1] > 1200, "steering left, pedals right")
+assert(ctl.brake[1] + ctl.brake[3] <= ctl.gas[1] and ctl.left[1] + ctl.left[3] <= ctl.right[1], "no two controls overlap")
+assert(calls.texts["53"] and calls.texts["3"] and calls.texts["ENGINE"], "speed, gear and START / STOP")
+assert(calls.texts["Front left wheel broken"], "a wheel broken off is named under the damage diagram")
+-- A passenger: the gauges and EXIT, no pedals or steering.
+ctl, dinfo = {}, {driver=false, kmh=20, rpm=-1, maxRpm=0, redRpm=0, gear="", health=100, burning=false, engine=true,
+	engineCtl=false, handbrake=false, cam=0, zone={0, 0, 0, 0}, wheel={0, 0, 0, 0}, held={}}
+vstate, vkmh = "riding", 20
+calls.texts = {}
+env.draw()
+assert(calls.texts["EXIT"] and calls.texts["20"] and calls.texts["Passenger"], "passenger HUD")
+assert(not ctl.gas and not ctl.left and not ctl.engine, "a passenger has no pedals, steering or START / STOP")
+env.FpDriveInfo, env.FpDriveControl = nil, nil
+vstate, vkmh = "driving", 36.4
 -- A second seat: RIDE beside a car someone drives; a passenger sees EXIT, speed, "Passenger".
 vstate = "nearride"
 calls.texts = {}
@@ -175,7 +201,7 @@ assert(calls.texts["RIDE"] and not calls.texts["DRIVE"], "RIDE beside a car with
 vstate, vkmh = "riding", 20
 calls.texts, calls.images = {}, {}
 env.draw()
-assert(calls.texts["EXIT"] and calls.texts["20 km/h"] and calls.texts["Passenger"], "passenger HUD")
+assert(calls.texts["EXIT"] and calls.texts["20"] and calls.texts["Passenger"], "passenger HUD")
 assert(not calls.images["fp/rocket-icon.png"], "no weapon bar as a passenger")
 -- A wrecked car, then a burning one.
 vstate, vhealth = "driving", 0
