@@ -3578,7 +3578,9 @@ int lua_FpDriveInfo(lua_State* L) {
     for (int i = 0; i < 4; ++i) { l_pushnumber(L, o.wheel[i]); l_rawseti(L, -2, i + 1); }
     l_setfield(L, -2, "wheel");
     l_createtable(L, 0, 6);
-    for (int i = HUD_LEFT; i <= HUD_HORN; ++i) { l_pushboolean(L, hudHeld(i)); l_setfield(L, -2, kHudCtlNames[i]); }
+    // the finger itself (asked before this frame shows the controls again, so not hudHeld: a slow frame
+    // outlasts its freshness)
+    for (int i = HUD_LEFT; i <= HUD_HORN; ++i) { l_pushboolean(L, gRouter.held(BTN_HUD0 + i)); l_setfield(L, -2, kHudCtlNames[i]); }
     l_setfield(L, -2, "held");
     return 1;
 }
