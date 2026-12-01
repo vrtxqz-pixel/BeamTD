@@ -31,6 +31,13 @@
 //   COL1  u32 large, large * 9 floats (triangles tested always), u32 small, small * 9 floats,
 //         grid org x z, cell, u32 dims x z, (dims x * dims z + 1) u32 list starts, u32 list
 //         (triangle indices per x/z cell)
+//   NAV1  (optional, v84 on, last before END1) the level's road network for the minimap, as BeamNG's
+//         AI map (lua/ge/map.lua) builds it: u32 roads, each u32 nodes (at least 2), f32 drivability
+//         (at least 0), nodes * (x, z, radius) f32 in the engine's x and z (radius: half the road's
+//         width). BeamNG's Navigation app draws each link between neighbouring nodes
+//         min(max(radius, 0), 5) * 3 wide, brown at drivability <= 0.1, olive below 0.9, else light
+//         grey, comparing in double (a road of 0.9 is stored as 0.899999976: olive, not grey). Read
+//         with the same checks (navSegments() and hasNav() query it); a map without it reads as before.
 //   END1
 #pragma once
 #include <math.h>
@@ -56,6 +63,7 @@ const uint32_t kMaxTex = 4096, kMaxTexSize = 8192, kMaxLevels = 14, kMaxMat = 81
 const uint32_t kMaxMesh = 65536, kMaxVert = 1u << 24, kMaxIdx = 3u << 24, kMaxSub = 4096;
 const uint32_t kMaxShape = 65536, kMaxLod = 16, kMaxInst = 1u << 20, kMaxSpawn = 64;
 const uint32_t kMaxTerrain = 8192, kMaxTerMat = 255, kMaxTri = 1u << 24, kMaxCells = 1u << 24;
+const uint32_t kMaxNavRoad = 1u << 20, kMaxNavNode = 1u << 24;  // NAV1 (Pepper Valley: 486 roads, ~8,000 nodes)
 
 struct Spawn { float pos[3], yaw; char name[32]; };
 struct Tex { uint32_t w, h, format, levels; const uint8_t* data[kMaxLevels]; uint32_t size[kMaxLevels]; };
@@ -67,6 +75,7 @@ struct Lod { float size; uint32_t mesh; };
 struct Shape { uint32_t nLod; float r; const Lod* lod; };
 struct Inst { uint32_t shape, flags; float m[12]; float lo[3], hi[3]; };
 struct TerMat { int32_t diffuse, detail; float diffuseSize, detailSize, detailStrength, detailDistance, avg[4]; };
+struct NavRoad { uint32_t nNode; float drivability; const float* node; };  // node: nNode * (x, z, radius)
 static_assert(sizeof(Spawn) == 48 && sizeof(Mat) == 40 && sizeof(Vert) == 28 && sizeof(Sub) == 12, "file layout");
 static_assert(sizeof(Lod) == 8 && sizeof(Inst) == 80 && sizeof(TerMat) == 40, "file layout");
 
@@ -124,6 +133,8 @@ struct Map {
     ShapeCol* shapeCol = nullptr;  // allocated, per shape (SCL1)
     uint32_t nInstCol = 0;         // kInstCollide instances
     InstGrid ig;
+    uint32_t nNav = 0, nNavNode = 0;
+    NavRoad* nav = nullptr;        // allocated (NAV1); nullptr when the map has none
 };
 
 inline void release(Map& m) {
@@ -133,6 +144,7 @@ inline void release(Map& m) {
     free((void*)m.col.big.start);
     free(m.shapeCol);
     free(m.ig.start);
+    free(m.nav);
     m = Map();
 }
 
@@ -340,7 +352,7 @@ inline bool read(const uint8_t* d, size_t n, Map& m, char* err, size_t errLen) {
     memcpy(&ver, d + 4, 4);
     if (ver != kVersion) return bad("unknown .bmap version", (long)ver);
     struct Sec { const uint8_t* p = nullptr; size_t n = 0; bool seen = false; };
-    Sec hdr, tex, mat, msh, shp, ins, ter, col, scl;
+    Sec hdr, tex, mat, msh, shp, ins, ter, col, scl, nav;
     bool end = false;
     size_t at = 8;
     while (!end) {
@@ -353,7 +365,8 @@ inline bool read(const uint8_t* d, size_t n, Map& m, char* err, size_t errLen) {
         if ((len & 3) || len > n - at) return bad("a section runs past the end of the file");
         Sec* s = !strcmp(tag, "HDR1") ? &hdr : !strcmp(tag, "TEX1") ? &tex : !strcmp(tag, "MAT1") ? &mat
                : !strcmp(tag, "MSH1") ? &msh : !strcmp(tag, "SHP1") ? &shp : !strcmp(tag, "INS1") ? &ins
-               : !strcmp(tag, "TER1") ? &ter : !strcmp(tag, "COL1") ? &col : !strcmp(tag, "SCL1") ? &scl : nullptr;
+               : !strcmp(tag, "TER1") ? &ter : !strcmp(tag, "COL1") ? &col : !strcmp(tag, "SCL1") ? &scl
+               : !strcmp(tag, "NAV1") ? &nav : nullptr;
         if (!strcmp(tag, "END1")) end = true;
         else if (s) {
             if (s->seen) return bad("a section is there twice");
@@ -565,6 +578,31 @@ inline bool read(const uint8_t* d, size_t n, Map& m, char* err, size_t errLen) {
             if (g.list[i] >= k.nTri) return bad("COL1's grid names a triangle that is not there");
         if (!finite3(k.large, (size_t)k.nLarge * 9) || !finite3(k.tri, (size_t)k.nTri * 9)) return bad("a collision triangle is not a number");
         if (!buildBig(k)) return bad("not enough memory");
+    }
+    if (nav.seen) {  // NAV1: the roads, exactly filling the section
+        Cur c{nav.p, nav.n, 0, true};
+        uint32_t nr = c.u32();
+        if (!c.ok || nr > kMaxNavRoad || (uint64_t)nr * 32 > nav.n - 4) return bad("NAV1 is damaged");  // a road: 32 bytes at least
+        m.nav = (NavRoad*)calloc(nr ? nr : 1, sizeof(NavRoad));
+        if (!m.nav) return bad("not enough memory");
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < nr; ++i) {
+            NavRoad& r = m.nav[i];
+            r.nNode = c.u32();
+            r.drivability = c.f32();
+            if (!c.ok || r.nNode < 2 || r.nNode > kMaxNavNode || !finite3(&r.drivability, 1) || r.drivability < 0)
+                return bad("a NAV1 road is damaged", (long)i);
+            total += r.nNode;
+            if (total > kMaxNavNode) return bad("NAV1 is damaged");
+            r.node = (const float*)c.take((size_t)r.nNode * 12);
+            if (!c.ok) return bad("NAV1 runs past its section", (long)i);
+            if (!finite3(r.node, (size_t)r.nNode * 3)) return bad("a NAV1 node is not a number", (long)i);
+            for (uint32_t k = 0; k < r.nNode; ++k)
+                if (r.node[3 * k + 2] < 0) return bad("a NAV1 road is damaged", (long)i);
+        }
+        if (c.at != c.n) return bad("NAV1 is damaged");
+        m.nNav = nr;
+        m.nNavNode = (uint32_t)total;
     }
     return true;
 }
@@ -840,6 +878,45 @@ inline int trisInBox(const Map& m, const float lo[3], const float hi[3], Tri* ou
             }
     }
     if (full) *full = over;
+    return n;
+}
+
+// ---- the road network (NAV1) -------------------------------------------------------------------
+// True when the map carries NAV1 (its road count may be 0: a level without AI roads); maps converted
+// before v84 do not.
+inline bool hasNav(const Map& m) { return m.nav != nullptr; }
+
+// The road links (neighbouring nodes of a NAV1 road) passing within r of (x, z), engine x and z:
+// out[6 * i ...] = x0, z0, x1, z1, radius (the larger of the two nodes', as BeamNG's Navigation app
+// strokes a link), drivability; at most maxSeg of them, in file order. Returns how many; *full when
+// more did not fit. Every link is tested (Pepper Valley: ~7,500): meant for a minimap a few times a
+// second, not for every frame.
+inline int navSegments(const Map& m, float x, float z, float r, float* out, int maxSeg, bool* full = nullptr) {
+    int n = 0;
+    if (full) *full = false;
+    if (!isfinite(x) || !isfinite(z) || !(r >= 0) || !(r < 1e30f)) return 0;
+    const float r2 = r * r;
+    for (uint32_t i = 0; i < m.nNav; ++i) {
+        const NavRoad& rd = m.nav[i];
+        for (uint32_t k = 0; k + 1 < rd.nNode; ++k) {
+            const float* a = rd.node + 3 * k;
+            const float* b = a + 3;
+            if (fminf(a[0], b[0]) > x + r || fmaxf(a[0], b[0]) < x - r || fminf(a[1], b[1]) > z + r || fmaxf(a[1], b[1]) < z - r) continue;
+            float dx = b[0] - a[0], dz = b[1] - a[1], px = x - a[0], pz = z - a[1];
+            float l2 = dx * dx + dz * dz, t = l2 > 0 ? (px * dx + pz * dz) / l2 : 0;
+            t = t < 0 ? 0 : (t > 1 ? 1 : t);
+            float ex = px - dx * t, ez = pz - dz * t;
+            if (ex * ex + ez * ez > r2) continue;
+            if (!out || n >= maxSeg) {
+                if (full) *full = true;
+                return n;
+            }
+            float* o = out + 6 * (size_t)n++;
+            o[0] = a[0]; o[1] = a[1]; o[2] = b[0]; o[3] = b[1];
+            o[4] = fmaxf(a[2], b[2]);
+            o[5] = rd.drivability;
+        }
+    }
     return n;
 }
 

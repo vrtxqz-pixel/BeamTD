@@ -1360,7 +1360,7 @@ namespace modrt {
 // Desktop harness commands (render_run RH_MOD_SCRIPT): install <zip> | place <mod>:<file> x y z |
 // key <name> 0|1 | stick <dx> <dy> | look ex ey ez tx ty tz | state | reg <key> | body <tag>
 inline const char* debugCommand(const char* cmd) {
-    static char out[512];
+    static char out[1024];
     out[0] = 0;
     char files[400];
     if (!strncmp(cmd, "install ", 8)) {
@@ -1423,6 +1423,8 @@ inline const char* debugCommand(const char* cmd) {
             const ::HudCtl& c = ::gHudCtl[i];
             if (::hudShown(i)) n += snprintf(out + n, sizeof out - n, " %s@%.0f,%.0f,%.0f,%.0f", ::kHudCtlNames[i], c.r[0], c.r[1], c.r[2] - c.r[0], c.r[3] - c.r[1]);
         }
+    } else if (!strcmp(cmd, "hudstate")) {  // the driving HUD's lights and indicators (0 off, 1 left, 2 right, 3 hazard)
+        snprintf(out, sizeof out, "hudstate lights %d signal %d blink %d", ::gLights, ::gSignal, ::blinkOn() ? 1 : 0);
     } else if (!strncmp(cmd, "hudpress ", 9)) {  // a finger down (1) or up (0) on a driving HUD control's middle,
         char k[24] = "";                           // found by the touch classifier as a real finger's would be
         int down = 1, i = 0, b = 0;

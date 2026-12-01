@@ -772,6 +772,7 @@ void updateRockets(void* app, float dt) {
 
 // Lights for this frame: muzzle flashes fading out, and each rocket's motor.
 void carFireLights(FakeBridge* bridge);  // burning car hoods, with the cars below
+void carHeadlights(FakeBridge* bridge);  // the driven car's lamps (the HUD's headlight button)
 void h_stepFire(void* app) {
     o_stepFire(app);
     if (!gActive || !e_fireLight) return;
@@ -790,6 +791,7 @@ void h_stepFire(void* app) {
         e_fireLight(&bridge, &at, &c, 6.0f, 0.1f, 0.0f);
     }
     carFireLights(&bridge);
+    carHeadlights(&bridge);
 }
 
 void h_integrate(void* particles, float dt) {
@@ -1272,10 +1274,14 @@ double gChatTapAt;
 float gDriveRect[4];
 double gDriveRectAt = -1;
 bool gDriveTap;
-// The driving HUD's controls (hud.lua driveHud: steering, pedals, handbrake, horn, engine, camera) in
-// window pixels, set by Lua every frame they are drawn; their fingers are ours, like the DRIVE button's.
-enum { HUD_LEFT, HUD_RIGHT, HUD_GAS, HUD_BRAKE, HUD_HBRAKE, HUD_HORN, HUD_ENGINE, HUD_CAMERA, kHudCtls };
-const char* const kHudCtlNames[kHudCtls] = {"left", "right", "gas", "brake", "handbrake", "horn", "engine", "camera"};
+// The driving HUD's controls (hud.lua fpDriveHud: steering, pedals, handbrake, horn, engine, camera, lights,
+// the gear + / -, the indicator lamps and hazard of its warning-light bar, and its row of tools: recover,
+// photo, map, repair) in window pixels, set by Lua every frame they are drawn; their fingers are ours,
+// like the DRIVE button's.
+enum { HUD_LEFT, HUD_RIGHT, HUD_GAS, HUD_BRAKE, HUD_HBRAKE, HUD_HORN, HUD_ENGINE, HUD_CAMERA, HUD_LIGHTS, HUD_UP,
+       HUD_DOWN, HUD_SIGL, HUD_SIGR, HUD_HAZARD, HUD_RECOVER, HUD_PHOTO, HUD_MAP, HUD_REPAIR, kHudCtls };
+const char* const kHudCtlNames[kHudCtls] = {"left", "right", "gas", "brake", "handbrake", "horn", "engine", "camera", "lights",
+                                            "up", "down", "sigleft", "sigright", "hazard", "recover", "photo", "map", "repair"};
 const int BTN_HUD0 = 20;
 struct HudCtl { float r[4]; double at = -1; };
 HudCtl gHudCtl[kHudCtls];
@@ -1291,12 +1297,22 @@ float steerInput() {
 // Chase camera distance (the HUD's camera button): normal, far, close.
 const float kChaseScale[3] = {1.0f, 1.45f, 0.7f};
 int gChaseMode;
+// The car's lights (the HUD's headlight button: 0 off, 1 low, 2 high beam) and indicators (0 off, 1 left,
+// 2 right, 3 hazard) blinking from gSignalAt; both off again once the player is out of the car.
+int gLights, gSignal;
+double gSignalAt;
+bool gBlinkWas;
+const double kBlinkPeriod = 0.8;
+bool blinkOn() { return gSignal != 0 && fmod(nowSec() - gSignalAt, kBlinkPeriod) < kBlinkPeriod * 0.5; }
 // What the driving HUD shows (FpDriveInfo); rpm < 0 where it is not known (the engine's own cars).
 struct DriveInfo {
     float kmh = 0, rpm = -1, maxRpm = 0, redRpm = 0, health = 100;
+    float boost = 0, temp = 90, fuel = 1;  // intake pressure (bar over the air's), coolant (C), tank 0-1
     char gear[4] = "";
-    bool engine = true, engineCtl = false, burning = false, handbrake = false;
-    float zone[4] = {};  // body damage 0..1: front left, front right, rear left, rear right
+    bool engine = true, engineCtl = false, burning = false, handbrake = false, abs = false, manual = false;
+    bool soft = false;   // a soft-body car: recover, repair and the gear + / - work
+    // body damage 0..1 as BeamNG's damage app splits it: front, middle and rear, left and right
+    float zone[6] = {};  // FL, FR, ML, MR, RL, RR
     int wheel[4] = {};   // 0 sound, 1 damaged, 2 broken: front left, front right, rear left, rear right
 };
 // The HUD's buttons for keys mod scripts read (E, F...), claimed the same way; held, or tapped
@@ -2808,6 +2824,20 @@ bool driveFrame(void* cam, float mx, float my, bool up, bool down, bool fast, fl
     gDriveTap = false;
     bool atWheel = gDriving() && drv::gSeat == 0 && !gUiCapture && !gDead && !gScriptPilot;
     if (hudTap(HUD_CAMERA)) gChaseMode = (gChaseMode + 1) % 3;
+    // the lights and indicators: the HUD's headlight button, and the arrows and hazard of its warning-light bar
+    if (!gDriving()) gLights = gSignal = 0;
+    if (atWheel && hudTap(HUD_LIGHTS)) gLights = (gLights + 1) % 3;
+    int sig = gSignal;
+    if (atWheel && hudTap(HUD_SIGL)) sig = gSignal == 1 ? 0 : 1;
+    if (atWheel && hudTap(HUD_SIGR)) sig = gSignal == 2 ? 0 : 2;
+    if (atWheel && hudTap(HUD_HAZARD)) sig = gSignal == 3 ? 0 : 3;
+    if (sig != gSignal) { gSignal = sig; gSignalAt = nowSec(); }
+    bool blink = blinkOn();
+    if (blink != gBlinkWas) {  // the relay clicks on each edge
+        gBlinkWas = blink;
+        if (sba::gTickPcm < 0) sba::makeTick();
+        __atomic_add_fetch(&sba::gTickWant, 1, __ATOMIC_RELAXED);
+    }
     sba::gHornWant = atWheel && hudHeld(HUD_HORN) ? 1.0f : 0.0f;
     if (sba::gHornWant > 0 && sba::gHornPcm < 0) sba::makeHorn();
     if (sbg::driveFrame(cam, lx, ly, up, down, fast, dt, &tap)) return true;  // in a soft-body car
@@ -3425,6 +3455,42 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
 #include "bmap_glue.h"
 #include "softbody_glue.h"
 #include "daylight_glue.h"
+// The driven car's headlights (the HUD's button: low, then high beam), as the engine's lights for this
+// frame: two warm lamps a little ahead of its nose, and on high beam a third further down the road.
+void carHeadlights(FakeBridge* bridge) {
+    if (gLights <= 0 || !gDriving()) return;
+    Vec3 o, f, r;
+    float half;
+    if (gSbDrive >= 0 && sbg::gCars[gSbDrive].used) {
+        const sb::Car& c = sbg::gCars[gSbDrive].car;
+        o = Vec3{c.origin.x, c.origin.y, c.origin.z};
+        f = Vec3{c.fwd.x, c.fwd.y, c.fwd.z};
+        r = Vec3{c.right.x, c.right.y, c.right.z};
+        half = 0.5f * sbg::carLength(sbg::gCars[gSbDrive].cat);
+    } else if (drv::gDrive >= 0 && drv::gDrive < drv::gW.n && gPhysScene) {
+        const car::Car& c = drv::gW.cars[drv::gDrive];
+        car::Q q = car::chassisQ(gPhysScene, c);
+        car::V3 mid = car::scl(car::add(c.boxLo, c.boxHi), 0.5f);
+        o = drv::w(car::add(car::chassisPos(gPhysScene, c), car::rot(q, mid)));
+        f = drv::w(car::rot(q, car::v3(0, 0, -1)));
+        r = drv::w(car::rot(q, car::v3(1, 0, 0)));
+        half = 0.5f * (c.boxHi.z - c.boxLo.z);
+    } else {
+        return;
+    }
+    const float k = gLights == 2 ? 1.35f : 1.0f;
+    Vec3 col = {1.7f * k, 1.62f * k, 1.4f * k};
+    const float sides[2] = {-0.7f, 0.7f};
+    for (float side : sides) {
+        Vec3 at = add(add(o, mul(f, half + 2.5f)), mul(r, side));
+        e_fireLight(bridge, &at, &col, gLights == 2 ? 15.0f : 12.0f, 0.2f, 0.0f);
+    }
+    if (gLights == 2) {
+        Vec3 far = add(o, mul(f, half + 11.0f));
+        Vec3 fc = {2.2f, 2.1f, 1.85f};
+        e_fireLight(bridge, &far, &fc, 18.0f, 0.3f, 0.0f);
+    }
+}
 void modWeather(float snow, const char* id);  // FpModWeather, further down
 // The harness: "sb ..." for the soft-body cars, "sky ..." for the time of day, "bmap ..." for a BeamNG map,
 // "modplay [id]" for the map the menu is about to start (as FpModWeather), anything else for the mods.
@@ -3539,11 +3605,14 @@ int lua_FpDriveControl(lua_State* L) {
     c.at = nowSec();
     return 0;
 }
-// FpDriveInfo() -> false when not in a car; else a table for the driving HUD: driver, kmh, rpm (-1: not
-// known, the engine's own cars), maxRpm, redRpm, gear ("R", "N", "1".. or ""), engine (running), engineCtl
-// (START / STOP works), handbrake, health (0-100), burning, cam (chase distance 0-2), zone {front left,
-// front right, rear left, rear right} body damage 0-1, wheel {same order} 0 sound / 1 damaged / 2 broken,
-// and held {left, right, gas, brake, handbrake, horn}: the controls a finger holds now.
+// FpDriveInfo() -> false when not in a car; else a table for the driving HUD: driver, kmh, rpm, maxRpm,
+// redRpm, gear ("R", "N", "1"..), engine (running), engineCtl (START / STOP works), soft (a soft-body car:
+// recover, repair, + / - work), manual (+ / - chose the gear), handbrake, abs, health (0-100), burning,
+// cam (chase distance 0-2), boost (intake, bar over the air's), temp (coolant C), fuel (0-1), lights (0 off,
+// 1 low, 2 high), signal (0 off, 1 left, 2 right, 3 hazard) and blink (its lamps lit now), zone {FL, FR,
+// ML, MR, RL, RR} body damage 0-1, wheel {FL, FR, RL, RR} 0 sound / 1 damaged / 2 broken, held {control:
+// a finger on it now} and tapped {photo, map: tapped since the last call}. The engine's own cars have no
+// engine to read: their revs and gear are estimated from the speed (a five-speed automatic).
 int lua_FpDriveInfo(lua_State* L) {
     if (!gDriving()) { l_pushboolean(L, false); return 1; }
     DriveInfo o;
@@ -3555,10 +3624,22 @@ int lua_FpDriveInfo(lua_State* L) {
             o.burning = c->burning >= 0;
             float dmg = fminf(fmaxf(1.0f - c->health / 100.0f, 0.0f), 1.0f);  // no parts: the whole car
             for (float& z : o.zone) z = dmg;
+            const float up[4] = {32, 60, 95, 135};  // km/h where each gear hands over
+            int g = 0;
+            while (g < 4 && o.kmh > up[g]) ++g;
+            float lo = g ? up[g - 1] : 0, hi = g < 4 ? up[g] : 200;
+            float t = fminf(fmaxf((o.kmh - lo) / (hi - lo), 0.0f), 1.0f);
+            o.maxRpm = o.redRpm = 6500;
+            o.engine = c->health > 0;
+            o.rpm = !o.engine ? 0 : c->speed < -0.5f ? 900 + fminf(o.kmh * 120, 3000) : g ? 2900 + t * 3000 : 900 + t * 5000;
+            if (c->speed < -0.5f) snprintf(o.gear, sizeof o.gear, "R");
+            else snprintf(o.gear, sizeof o.gear, "%d", g + 1);
+            o.boost = o.engine ? -0.65f * (1.0f - fminf(fabsf(drv::gThrottle), 1.0f)) : 0.0f;
         }
         o.handbrake = drv::gBrake;
     }
-    l_createtable(L, 0, 20);
+    o.abs = drv::gSeat == 0 && gRouter.held(BTN_HUD0 + HUD_BRAKE) && o.kmh > 15;
+    l_createtable(L, 0, 32);
     l_pushboolean(L, drv::gSeat == 0);
     l_setfield(L, -2, "driver");
     setNum(L, "kmh", o.kmh);
@@ -3568,20 +3649,84 @@ int lua_FpDriveInfo(lua_State* L) {
     setStr(L, "gear", o.gear);
     setNum(L, "health", o.health);
     setNum(L, "cam", gChaseMode);
-    const bool flags[4] = {o.engine, o.engineCtl, o.handbrake, o.burning};
-    const char* const fnames[4] = {"engine", "engineCtl", "handbrake", "burning"};
-    for (int i = 0; i < 4; ++i) { l_pushboolean(L, flags[i]); l_setfield(L, -2, fnames[i]); }
-    l_createtable(L, 4, 0);
-    for (int i = 0; i < 4; ++i) { l_pushnumber(L, o.zone[i]); l_rawseti(L, -2, i + 1); }
+    setNum(L, "boost", o.boost);
+    setNum(L, "temp", o.temp);
+    setNum(L, "fuel", o.fuel);
+    setNum(L, "lights", gLights);
+    setNum(L, "signal", gSignal);
+    const bool flags[8] = {o.engine, o.engineCtl, o.handbrake, o.burning, o.abs, o.manual, o.soft, blinkOn()};
+    const char* const fnames[8] = {"engine", "engineCtl", "handbrake", "burning", "abs", "manual", "soft", "blink"};
+    for (int i = 0; i < 8; ++i) { l_pushboolean(L, flags[i]); l_setfield(L, -2, fnames[i]); }
+    l_createtable(L, 6, 0);
+    for (int i = 0; i < 6; ++i) { l_pushnumber(L, o.zone[i]); l_rawseti(L, -2, i + 1); }
     l_setfield(L, -2, "zone");
     l_createtable(L, 4, 0);
     for (int i = 0; i < 4; ++i) { l_pushnumber(L, o.wheel[i]); l_rawseti(L, -2, i + 1); }
     l_setfield(L, -2, "wheel");
-    l_createtable(L, 0, 6);
+    l_createtable(L, 0, kHudCtls);
     // the finger itself (asked before this frame shows the controls again, so not hudHeld: a slow frame
     // outlasts its freshness)
-    for (int i = HUD_LEFT; i <= HUD_HORN; ++i) { l_pushboolean(L, gRouter.held(BTN_HUD0 + i)); l_setfield(L, -2, kHudCtlNames[i]); }
+    for (int i = 0; i < kHudCtls; ++i) { l_pushboolean(L, gRouter.held(BTN_HUD0 + i)); l_setfield(L, -2, kHudCtlNames[i]); }
     l_setfield(L, -2, "held");
+    l_createtable(L, 0, 2);  // the HUD's own toggles: taken here, once
+    const int toggles[2] = {HUD_PHOTO, HUD_MAP};
+    for (int i : toggles) { l_pushboolean(L, hudTap(i)); l_setfield(L, -2, kHudCtlNames[i]); }
+    l_setfield(L, -2, "tapped");
+    return 1;
+}
+// FpMiniMap() -> false when not in a car; else the minimap's view: x, z (the driven car, world), fx, fz (its
+// heading on the ground), nx, nz (north: +z, BeamNG's +y on its maps) and cars {x, z, x, z...}: the other
+// cars, soft-body and the engine's. (Not FpMapView: that name is the Map panel's, registered after these.)
+int lua_FpMiniMap(lua_State* L) {
+    if (!gDriving()) { l_pushboolean(L, false); return 1; }
+    float px = 0, pz = 0, fx = 0, fz = -1;
+    if (gSbDrive >= 0 && sbg::gCars[gSbDrive].used) {
+        const sb::Car& c = sbg::gCars[gSbDrive].car;
+        px = c.origin.x; pz = c.origin.z;
+        fx = c.fwd.x; fz = c.fwd.z;
+    } else if (drv::gDrive >= 0 && drv::gDrive < drv::gW.n && gPhysScene) {
+        const car::Car& c = drv::gW.cars[drv::gDrive];
+        car::V3 p = car::chassisPos(gPhysScene, c), f = car::rot(car::chassisQ(gPhysScene, c), car::v3(0, 0, -1));
+        px = p.x; pz = p.z;
+        fx = f.x; fz = f.z;
+    }
+    float fl = sqrtf(fx * fx + fz * fz);
+    if (fl > 1e-4f) { fx /= fl; fz /= fl; } else { fx = 0; fz = -1; }
+    l_createtable(L, 0, 7);
+    setNum(L, "x", px);
+    setNum(L, "z", pz);
+    setNum(L, "fx", fx);
+    setNum(L, "fz", fz);
+    setNum(L, "nx", 0);
+    setNum(L, "nz", 1);
+    l_createtable(L, 16, 0);
+    int n = 0;
+    for (int i = 0; i < sbg::kMaxCars; ++i) {
+        if (!sbg::gCars[i].used || i == gSbDrive) continue;
+        l_pushnumber(L, sbg::gCars[i].car.origin.x); l_rawseti(L, -2, ++n);
+        l_pushnumber(L, sbg::gCars[i].car.origin.z); l_rawseti(L, -2, ++n);
+    }
+    for (int i = 0; gPhysScene && i < drv::gW.n; ++i) {
+        if (i == drv::gDrive) continue;
+        car::V3 p = car::chassisPos(gPhysScene, drv::gW.cars[i]);
+        l_pushnumber(L, p.x); l_rawseti(L, -2, ++n);
+        l_pushnumber(L, p.z); l_rawseti(L, -2, ++n);
+    }
+    l_setfield(L, -2, "cars");
+    return 1;
+}
+// FpMapRoads(x, z, r) -> {x0, z0, x1, z1, radius, drivability, ...}: the loaded BeamNG map's road segments
+// (its NAV1, BeamNG's navigation graph) within r of (x, z), at most 6000; {} without one.
+int lua_FpMapRoads(lua_State* L) {
+    float x = (float)l_tonumber(L, 1), z = (float)l_tonumber(L, 2), r = (float)l_tonumber(L, 3);
+    const int kMax = 6000;
+    static float seg[kMax * 6];
+    int n = 0;
+    pthread_mutex_lock(&bmapg::gLock);
+    if (bmapg::g.active && bmap::hasNav(bmapg::g.map)) n = bmap::navSegments(bmapg::g.map, x, z, r, seg, kMax);
+    pthread_mutex_unlock(&bmapg::gLock);
+    l_createtable(L, n * 6, 0);
+    for (int i = 0; i < n * 6; ++i) { l_pushnumber(L, seg[i]); l_rawseti(L, -2, i + 1); }
     return 1;
 }
 // FpTakeChatTap() -> true once after the Chat button was touched.
@@ -4084,6 +4229,8 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpVehicle", lua_FpVehicle);
     reg(L, "FpDriveControl", lua_FpDriveControl);
     reg(L, "FpDriveInfo", lua_FpDriveInfo);
+    reg(L, "FpMiniMap", lua_FpMiniMap);
+    reg(L, "FpMapRoads", lua_FpMapRoads);
     reg(L, "FpSpawnList", lua_FpSpawnList);
     reg(L, "FpSpawnCar", lua_FpSpawnCar);
     reg(L, "FpSpawnCatalog", lua_FpSpawnCatalog);

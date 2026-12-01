@@ -1,9 +1,9 @@
 // Desktop test for native/bmap.h (BeamNG mesh maps): a synthetic map written here as
 // tools/beam_level.py writes one, read back and queried (terrain heights and its diagonal split,
-// holes, rays from above, below and the side, triangles in a box taken once each), every
-// truncation and random damage refused or read without a fault (run under ASan/UBSan), and, given
-// a converted level (.bmap, never in git), its numbers, its spawns standing on something and the
-// queries' cost.
+// holes, rays from above, below and the side, triangles in a box taken once each, the road network's
+// links near a point), every truncation and random damage refused or read without a fault (run under
+// ASan/UBSan), and, given a converted level (.bmap, never in git), its numbers, its spawns standing on
+// something and the queries' cost.
 //   c++ -std=c++17 -O1 -g -fsanitize=address,undefined -o test_bmap tools/test_bmap.cpp
 //   test_bmap [level.bmap]
 #include "../native/bmap.h"
@@ -41,7 +41,7 @@ static uint16_t terH(uint32_t c, uint32_t j) {
     return (uint16_t)lroundf((y - kHmin) / kHs);
 }
 
-static std::vector<uint8_t> synthetic(bool scl = false) {
+static std::vector<uint8_t> synthetic(bool scl = false, bool nav = false) {
     W out;
     out.raw("BMAP", 4);
     out.u32(1);
@@ -130,6 +130,13 @@ static std::vector<uint8_t> synthetic(bool scl = false) {
     for (auto& c : cells) { at += (uint32_t)c.size(); s.u32(at); }
     for (auto& c : cells) for (uint32_t t : c) s.u32(t);
     section(out, "COL1", s);
+    if (nav) {  // the road network: a bend (0, 0) (10, 0) (10, 10), and a track at drivability 0.001 far off
+        s = W();
+        s.u32(2);
+        s.u32(3); s.f32(1.0f); s.f({0, 0, 2, 10, 0, 3, 10, 10, 4});
+        s.u32(2); s.f32(0.001f); s.f({-20, -20, 1, -30, -20, 1.5f});
+        section(out, "NAV1", s);
+    }
     s = W();
     section(out, "END1", s);
     return out.b;
@@ -360,6 +367,125 @@ static void testShapeCollision() {
     CHECK(refused == (int)f.size(), "every truncation of the SCL1 map refused (%d of %zu)", refused, f.size());
 }
 
+// The road network (NAV1, the minimap's roads): read back and queried, the rest of the map as without
+// it, a map without it as before, damage refused or read safely.
+static void testNav() {
+    char err[160] = "";
+    std::vector<uint8_t> plain = synthetic(), f = synthetic(false, true);
+    Buf a(plain, plain.size()), b(f, f.size());
+    bmap::Map m0, m;
+    bool ok0 = bmap::read(a.p, a.n, m0, err, sizeof err), ok = bmap::read(b.p, b.n, m, err, sizeof err);
+    CHECK(ok0 && ok, "both maps read: %s", err);
+    if (!ok0 || !ok) { bmap::release(m0); bmap::release(m); return; }
+    float seg[6 * 8];
+    CHECK(!bmap::hasNav(m0) && m0.nNav == 0 && bmap::navSegments(m0, 5, 0, 100, seg, 8) == 0, "without NAV1: no road network, no links");
+    CHECK(m.nTex == m0.nTex && m.nMat == m0.nMat && m.nMesh == m0.nMesh && m.nShape == m0.nShape && m.nInst == m0.nInst &&
+          m.ter.n == m0.ter.n && m.col.nLarge == m0.col.nLarge && m.col.nTri == m0.col.nTri && m.nSpawn == m0.nSpawn,
+          "with NAV1 the rest of the map reads as without it");
+    CHECK(bmap::hasNav(m) && m.nNav == 2 && m.nNavNode == 5, "NAV1: 2 roads, 5 nodes (%u, %u)", m.nNav, m.nNavNode);
+    CHECK(m.nav[0].nNode == 3 && m.nav[0].drivability == 1.0f && m.nav[0].node[3] == 10 && m.nav[0].node[8] == 4 &&
+          m.nav[1].nNode == 2 && m.nav[1].drivability == 0.001f && m.nav[1].node[3] == -30 && m.nav[1].node[5] == 1.5f,
+          "NAV1 read back as written");
+    bool full = true;
+    int k = bmap::navSegments(m, 5, 1, 2, seg, 8, &full);
+    CHECK(k == 1 && !full && seg[0] == 0 && seg[1] == 0 && seg[2] == 10 && seg[3] == 0 && seg[4] == 3 && seg[5] == 1.0f,
+          "1 m from the bend's first link: (0, 0)-(10, 0), radius 3 (its larger node's), drivability 1 (%d)", k);
+    k = bmap::navSegments(m, 11, 5, 1.5f, seg, 8);
+    CHECK(k == 1 && seg[0] == 10 && seg[1] == 0 && seg[2] == 10 && seg[3] == 10 && seg[4] == 4, "1 m from its second link (%d)", k);
+    CHECK(bmap::navSegments(m, 10.5f, -0.5f, 1, seg, 8) == 2, "beside the bend's corner: both its links");
+    CHECK(bmap::navSegments(m, 5, 5, 4.9f, seg, 8) == 0 && bmap::navSegments(m, 5, 5, 5.1f, seg, 8) == 2,
+          "inside the bend, 5 m from both links: none within 4.9 m, both within 5.1 m");
+    k = bmap::navSegments(m, -25, -21, 1.5f, seg, 8);
+    CHECK(k == 1 && seg[4] == 1.5f && seg[5] == 0.001f, "the track: its own drivability (%d)", k);
+    k = bmap::navSegments(m, 0, 0, 1000, seg, 8, &full);
+    CHECK(k == 3 && !full, "all three links within 1 km (%d)", k);
+    k = bmap::navSegments(m, 0, 0, 1000, seg, 2, &full);
+    CHECK(k == 2 && full, "stops at max (%d)", k);
+    CHECK(bmap::navSegments(m, 500, 500, 10, seg, 8) == 0, "far from every road: none");
+    CHECK(bmap::navSegments(m, 5, 1, -1, seg, 8) == 0 && bmap::navSegments(m, 5, 1, NAN, seg, 8) == 0 &&
+          bmap::navSegments(m, NAN, 1, 5, seg, 8) == 0 && bmap::navSegments(m, 5, 1, INFINITY, seg, 8) == 0,
+          "a negative, NaN or infinite radius, a NaN position: none");
+    bmap::release(m0);
+    bmap::release(m);
+
+    // refused: a road of one node, a negative radius, a node or drivability not a number, a drivability
+    // below 0, more roads than the section holds, bytes left over, a road past its section, NAV1 twice
+    size_t at = 0;
+    for (size_t i = 8; i + 4 <= f.size(); ++i) if (!memcmp(f.data() + i, "NAV1", 4)) { at = i; break; }
+    const size_t p = at + 8;  // payload: roads, road 0 (nodes, drivability, 3 nodes), road 1 at p + 48
+    auto refusedWith = [&](std::vector<uint8_t> v, const char* what) {
+        Buf c(v, v.size());
+        bmap::Map x;
+        bool got = bmap::read(c.p, c.n, x, err, sizeof err);
+        bmap::release(x);
+        CHECK(!got, "NAV1 refused: %s (%s)", what, got ? "read" : err);
+    };
+    auto putU = [](std::vector<uint8_t>& v, size_t o, uint32_t u) { memcpy(v.data() + o, &u, 4); };
+    auto putF = [](std::vector<uint8_t>& v, size_t o, float x) { memcpy(v.data() + o, &x, 4); };
+    CHECK(at && !memcmp(f.data() + p + 80, "END1", 4), "NAV1 is the last section before END1");
+    std::vector<uint8_t> v = f;
+    putU(v, p + 4, 1);
+    refusedWith(v, "a road of one node");
+    v = f; putF(v, p + 20, -1.0f);
+    refusedWith(v, "a negative radius");
+    v = f; putF(v, p + 36, NAN);
+    refusedWith(v, "a node's x not a number");
+    v = f; putF(v, p + 8, NAN);
+    refusedWith(v, "a drivability not a number");
+    v = f; putF(v, p + 52, -0.5f);
+    refusedWith(v, "a drivability below 0");
+    v = f; putU(v, p, 3);
+    refusedWith(v, "3 roads in a section of 2");
+    v = f; putU(v, p, 1);
+    refusedWith(v, "1 road and bytes left over");
+    v = f; putU(v, p + 48, 3);
+    refusedWith(v, "a road past its section");
+    v = f; putU(v, p, 0xffffffffu);
+    refusedWith(v, "a road count of 4 billion");
+    v = f;
+    v.insert(v.begin() + (long)at, f.begin() + (long)at, f.begin() + (long)p + 80);
+    refusedWith(v, "NAV1 twice");
+    v = f;
+    memcpy(v.data() + at, "NAVX", 4);  // an unknown tag: a newer section this reader skips
+    {
+        Buf c(v, v.size());
+        bmap::Map x;
+        CHECK(bmap::read(c.p, c.n, x, err, sizeof err) && !bmap::hasNav(x), "an unknown tag in its place is skipped: no road network");
+        bmap::release(x);
+    }
+    int refused = 0;
+    for (size_t len = 0; len < f.size(); ++len) {
+        Buf c(f, len);
+        bmap::Map x;
+        if (!bmap::read(c.p ? c.p : b.p, len, x, err, sizeof err)) ++refused;
+        bmap::release(x);
+    }
+    CHECK(refused == (int)f.size(), "every truncation of the NAV1 map refused (%d of %zu)", refused, f.size());
+    uint32_t seed = 99;
+    int readOk = 0;
+    for (int it = 0; it < 5000; ++it) {  // bytes of NAV1 (its tag, length and roads) changed at random
+        Buf c(f, f.size());
+        for (int j = 0; j < 1 + it % 3; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            size_t o = at + (seed >> 8) % (8 + 80);
+            seed = seed * 1664525u + 1013904223u;
+            c.p[o] ^= (uint8_t)(1u << ((seed >> 16) & 7));
+        }
+        bmap::Map x;
+        if (bmap::read(c.p, c.n, x, err, sizeof err)) {
+            ++readOk;
+            float big[6 * 16];
+            bmap::navSegments(x, 0, 0, 1e6f, big, 16);
+            volatile float sink = 0;
+            for (uint32_t i = 0; i < x.nNav; ++i)
+                for (uint32_t q = 0; q < x.nav[i].nNode * 3; ++q) sink = x.nav[i].node[q];
+            (void)sink;
+        }
+        bmap::release(x);
+    }
+    printf("NAV1 damage: %d of 5000 damaged copies still read (each queried)\n", readOk);
+}
+
 static void testFile(const char* path) {
     FILE* fp = fopen(path, "rb");
     CHECK(fp != nullptr, "cannot open %s", path);
@@ -420,12 +546,32 @@ static void testFile(const char* path) {
     }
     us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kBoxes;
     printf("  car-sized boxes: %.1f us each, %ld triangles on average, %d at most\n", us, total / kBoxes, maxN);
+    if (bmap::hasNav(m)) {  // the minimap's roads round the default spawn, and what a query costs
+        std::vector<float> seg(6 * 8192);
+        bool full = false;
+        int k = 0;
+        const int kQueries = 200;
+        t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kQueries; ++i) k = bmap::navSegments(m, s0.pos[0], s0.pos[2], 300, seg.data(), 8192, &full);
+        us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kQueries;
+        CHECK(m.nNav > 0 && !full, "NAV1: %u roads, %u nodes; %d links within 300 m of the default spawn", m.nNav, m.nNavNode, k);
+        int cls[3] = {0, 0, 0};
+        for (uint32_t i = 0; i < m.nNav; ++i) {
+            double d = m.nav[i].drivability;  // in double, as the app's JavaScript compares
+            ++cls[d <= 0.1 ? 0 : (d < 0.9 ? 1 : 2)];
+        }
+        printf("  NAV1: %u roads (drivability <= 0.1: %d, 0.1-0.9: %d, >= 0.9: %d), %u nodes; %d links within 300 m of %s, %.1f us a query\n",
+               m.nNav, cls[0], cls[1], cls[2], m.nNavNode, k, s0.name, us);
+    } else {
+        printf("  no NAV1 (converted before v84): no road network\n");
+    }
     bmap::release(m);
 }
 
 int main(int argc, char** argv) {
     testSynthetic();
     testShapeCollision();
+    testNav();
     if (argc > 1) testFile(argv[1]);
     printf("test_bmap: %d passed, %d failed\n", gPass, gFail);
     return gFail ? 1 : 0;

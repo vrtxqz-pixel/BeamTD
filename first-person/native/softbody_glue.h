@@ -38,8 +38,13 @@ struct Slot {
     float launchI;  // BeamNG's clutch launch integral (sb::launchStep)
     // the driving HUD's damage diagram (driveInfo), worked out four times a second
     double dmgAt;
-    float dmgZone[4];
+    float dmgZone[6];
     int dmgWheel[4];
+    // the HUD's gauges with nothing in the car to read: the intake's pressure (bar over the air's: a
+    // closed throttle's vacuum) and the coolant warming up while the engine runs (spawned cold, 30 C)
+    float boost;
+    float coolant = 30;
+    double gaugeAt;
 };
 Slot gCars[kMaxCars];
 bool gSbEngineOff;  // the driving HUD's START / STOP: the driven car's engine switched off
@@ -900,6 +905,42 @@ inline void exitCar(void* cam) {
     gBodyValid = true;
 }
 
+// The driving HUD's repair: the driven car replaced by a new one of its kind where it stands, facing its
+// way, on the ground found there (fits); the old one stays when there is no room.
+inline bool repairDriven() {
+    if (gSbDrive < 0 || !gCars[gSbDrive].used) return false;
+    Slot& s = gCars[gSbDrive];
+    const sb::Car& c = s.car;
+    int ci = s.cat;
+    sb::V3 f = sb::v3(c.fwd.x, 0, c.fwd.z);
+    if (sb::len(f) < 0.2f) f = sb::v3(-c.up.x, 0, -c.up.z);
+    if (sb::len(f) < 0.2f) f = sb::v3(0, 0, -1);
+    f = sb::unit(f);
+    float yaw = atan2f(-f.x, -f.z);
+    // its node frame's origin: the old centre less the new car's rest centre, turned by yaw (carInit's)
+    const sb::Def& d = gDefs[ci];
+    sb::V3 rc = sb::v3(0, 0, 0);
+    float m = 0;
+    for (int k = 0; k < d.nNodes; ++k) {
+        rc = rc + sb::v3(d.nodes[k].pos[0], d.nodes[k].pos[1], d.nodes[k].pos[2]) * d.nodes[k].mass;
+        m += d.nodes[k].mass;
+    }
+    if (m > 0) rc = rc * (1.0f / m);
+    sb::Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
+    sb::V3 off = sb::qrot(q, rc);
+    sb::V3 at;
+    s.used = false;  // fits keeps clear of the other cars, not of this one
+    bool ok = fits(ci, c.origin.x - off.x, c.origin.z - off.z, yaw, c.origin.y + 3.0f, &at);
+    s.used = true;
+    if (!ok) { say("No room to repair it here"); return false; }
+    freeSlot(s, false);
+    int slot = spawn(gApp, ci, at, yaw);
+    if (slot < 0) return false;
+    gSbDrive = slot;
+    gSbEngineOff = false;
+    return true;
+}
+
 // Every frame from driveFrame: DRIVE / EXIT for soft-body cars and their controls. True when it
 // handled the frame (the player is in a soft-body car).
 inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool fast, double dt, bool* tap) {
@@ -924,6 +965,7 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
         gCamDist = 0;
         gLookAt = 0;
         gCars[gSbDrive].car.asleep = false;
+        gCars[gSbDrive].car.manual = false;  // the automatic gearbox again for whoever gets in
     } else if (*tap) {
         *tap = false;
         exitCar(cam);
@@ -938,6 +980,13 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
     if (camYaw(cam) != yaw0 || camPitch(cam) != pitch0) gLookAt = now;
     if (hudDriving()) { up = hudHeld(HUD_GAS); down = hudHeld(HUD_BRAKE); fast = hudHeld(HUD_HBRAKE); }
     if (hudTap(HUD_ENGINE) && !blocked) gSbEngineOff = !gSbEngineOff;
+    // the gear + / -, recover (back on its wheels, damage kept) and repair (a new car where it stands)
+    if (!blocked) {
+        if (hudTap(HUD_UP)) sb::shiftGear(gCars[gSbDrive].car, 1);
+        if (hudTap(HUD_DOWN)) sb::shiftGear(gCars[gSbDrive].car, -1);
+        if (hudTap(HUD_RECOVER)) sb::upright(gCars[gSbDrive].car, 0.15f);
+        if (hudTap(HUD_REPAIR) && repairDriven()) return true;
+    }
     if (blocked) up = down = fast = false;
     float str = blocked ? 0.0f : steerInput();
     // the engine calls this twice a frame (touch, then gamepad): keep what came between physics steps
@@ -1019,23 +1068,28 @@ inline bool vehicleState(const char** st, float* kmh, float* health) {
     return true;
 }
 
-// Where a car is damaged, for the driving HUD's diagram: each quarter's beams bent or broken (a broken one
-// counting three times; 12 % of a quarter's beams reads as fully damaged), and each wheel by the beams
-// holding its hub (half of them broken: broken off; any bent or broken: damaged). Quarters and wheels by
-// their place at rest about the wheels' middle (the car's frame: forward -z, left -x).
-inline void damageMap(const sb::Car& c, float zone[4], int wheel[4]) {
+// Where a car is damaged, for the driving HUD's diagram (BeamNG's damage app): the body in six sections,
+// the front, middle and rear thirds of its length each left and right (FL, FR, ML, MR, RL, RR), by their
+// beams bent or broken (a broken one counting three times; 12 % of a section's beams reads as fully
+// damaged), and each wheel by the beams holding its hub (half of them broken: broken off; any bent or
+// broken: damaged; FL, FR, RL, RR). By their place at rest (the car's frame: forward -z, left -x).
+inline void damageMap(const sb::Car& c, float zone[6], int wheel[4]) {
     const sb::Def& d = *c.d;
     sb::V3 mid = sb::v3(0, 0, 0);
     int nw = d.nWheels < sb::kMaxWheels ? d.nWheels : sb::kMaxWheels;
     for (int w = 0; w < nw; ++w) mid = mid + (c.restPos[d.wheels[w].n1] + c.restPos[d.wheels[w].n2]) * 0.5f;
     if (nw) mid = mid * (1.0f / nw);
+    float zlo = 1e30f, zhi = -1e30f;
+    for (int i = 0; i < d.nNodes; ++i) { zlo = fminf(zlo, c.restPos[i].z); zhi = fmaxf(zhi, c.restPos[i].z); }
+    float third = (zhi - zlo) / 3.0f;
+    auto section = [&](sb::V3 p) { return (p.z < zlo + third ? 0 : p.z > zhi - third ? 4 : 2) + (p.x > mid.x ? 1 : 0); };
     auto quarter = [&](sb::V3 p) { return (p.z > mid.z ? 2 : 0) + (p.x > mid.x ? 1 : 0); };
-    float bad[4] = {}, tot[4] = {};
+    float bad[6] = {}, tot[6] = {};
     int hubBeams[sb::kMaxWheels] = {}, hubBroken[sb::kMaxWheels] = {}, hubBent[sb::kMaxWheels] = {};
     for (int b = 0; b < d.nBeams; ++b) {
         if (c.broken[b] == 2) continue;  // springless rows, never part of the car (carInit)
         const sb::BeamDef& bd = d.beams[b];
-        int q = quarter((c.restPos[bd.a] + c.restPos[bd.b]) * 0.5f);
+        int q = section((c.restPos[bd.a] + c.restPos[bd.b]) * 0.5f);
         tot[q] += 1;
         bad[q] += c.broken[b] ? 3.0f : c.bent[b] ? 1.0f : 0.0f;
         for (int w = 0; w < nw; ++w) {
@@ -1046,10 +1100,8 @@ inline void damageMap(const sb::Car& c, float zone[4], int wheel[4]) {
             hubBent[w] += c.bent[b] ? 1 : 0;
         }
     }
-    for (int q = 0; q < 4; ++q) {
-        zone[q] = tot[q] > 0 ? fminf(1.0f, bad[q] / (0.12f * tot[q])) : 0.0f;
-        wheel[q] = 0;
-    }
+    for (int q = 0; q < 6; ++q) zone[q] = tot[q] > 0 ? fminf(1.0f, bad[q] / (0.12f * tot[q])) : 0.0f;
+    for (int q = 0; q < 4; ++q) wheel[q] = 0;
     for (int w = 0; w < nw; ++w) {
         int st = hubBroken[w] > 0 && 2 * hubBroken[w] >= hubBeams[w] ? 2 : hubBroken[w] || hubBent[w] ? 1 : 0;
         int q = quarter((c.restPos[d.wheels[w].n1] + c.restPos[d.wheels[w].n2]) * 0.5f);
@@ -1074,6 +1126,8 @@ inline bool driveInfo(DriveInfo& o) {
     o.engineCtl = true;
     o.health = carHealth(c);
     o.handbrake = c.handbrake;
+    o.manual = c.manual;
+    o.soft = true;
     double now = nowSec();
     if (now - s.dmgAt > 0.25 || now < s.dmgAt) {
         damageMap(c, s.dmgZone, s.dmgWheel);
@@ -1081,6 +1135,18 @@ inline bool driveInfo(DriveInfo& o) {
     }
     memcpy(o.zone, s.dmgZone, sizeof o.zone);
     memcpy(o.wheel, s.dmgWheel, sizeof o.wheel);
+    // the gauges: the intake's vacuum with the throttle closed (-0.65 bar) easing to the air's pressure
+    // at full throttle; the coolant towards 90 C while the engine runs (about 1.5 minutes), back towards
+    // the air's 25 C while it is off; a full tank (the cars burn no fuel)
+    float gdt = s.gaugeAt > 0 && now > s.gaugeAt ? (float)fmin(now - s.gaugeAt, 0.25) : 0.0f;
+    s.gaugeAt = now;
+    float want = s.engineOn ? -0.65f * (1.0f - fminf(fabsf(c.throttle), 1.0f)) : 0.0f;
+    s.boost += (want - s.boost) * fminf(1.0f, gdt * 6.0f);
+    float tgt = s.engineOn ? 90.0f : 25.0f, tau = s.engineOn ? 45.0f : 600.0f;
+    s.coolant += (tgt - s.coolant) * fminf(1.0f, gdt / tau);
+    o.boost = s.boost;
+    o.temp = s.coolant;
+    o.fuel = 1;
     return true;
 }
 
@@ -1188,11 +1254,11 @@ inline const char* debugCommand(const char* cmd) {
         int ci = 0;
         sscanf(cmd + 3, "%d", &ci);
         if (ci >= 0 && ci < kMaxCars && gCars[ci].used) {
-            float z[4];
+            float z[6];
             int w[4];
             damageMap(gCars[ci].car, z, w);
-            snprintf(out, sizeof out, "dmg %d: zone %.2f %.2f %.2f %.2f wheel %d %d %d %d bent %d broken %d", ci, z[0], z[1], z[2], z[3],
-                     w[0], w[1], w[2], w[3], gCars[ci].car.beamsDeformed, gCars[ci].car.beamsBroken);
+            snprintf(out, sizeof out, "dmg %d: zone %.2f %.2f %.2f %.2f %.2f %.2f wheel %d %d %d %d bent %d broken %d", ci, z[0], z[1], z[2],
+                     z[3], z[4], z[5], w[0], w[1], w[2], w[3], gCars[ci].car.beamsDeformed, gCars[ci].car.beamsBroken);
         } else {
             snprintf(out, sizeof out, "dmg: no car %d", ci);
         }

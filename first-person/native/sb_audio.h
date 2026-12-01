@@ -294,6 +294,45 @@ inline void mixHorn(int frames) {
     gHornPos = pos;
 }
 
+// ---- the indicators' relay ---------------------------------------------------------------------------
+// A click on each blink edge (on and off), made here like the horn: a 30 ms burst ringing at 2.2 and
+// 3.4 kHz, decaying fast. The game thread counts edges in gTickWant; the audio thread plays each once.
+int gTickWant;    // game thread: blink edges so far
+int gTickSeen;    // audio thread
+double gTickPos = -1;
+int gTickPcm = -1;
+int16_t gTickS[kRate * 3 / 100];
+inline int makeTick() {
+    if (gTickPcm >= 0) return gTickPcm;
+    const int n = kRate * 3 / 100;
+    uint32_t seed = 12345;
+    for (int i = 0; i < n; ++i) {
+        double t = (double)i / kRate;
+        seed = seed * 1664525u + 1013904223u;
+        double noise = ((seed >> 8) & 0xffff) / 32768.0 - 1.0;
+        double v = (0.55 * sin(2 * 3.14159265358979 * 2200 * t) + 0.35 * sin(2 * 3.14159265358979 * 3400 * t) + 0.25 * noise)
+                   * exp(-t * 180.0);
+        gTickS[i] = (int16_t)(v * 0.5 * 32767);
+    }
+    gTickPcm = addPcm("tick", gTickS, n, kRate);
+    return gTickPcm;
+}
+inline void mixTick(int frames) {
+    int want = __atomic_load_n(&gTickWant, __ATOMIC_RELAXED);
+    int h = gTickPcm;
+    if (h < 0 || h >= gNPcm || ready(gPcm[h]) != 1) { gTickSeen = want; return; }
+    if (want != gTickSeen) { gTickSeen = want; gTickPos = 0; }
+    if (gTickPos < 0) return;
+    const Pcm& p = gPcm[h];
+    double pos = gTickPos;
+    for (int i = 0; i < frames && pos < p.n; ++i, pos += 1.0) {
+        float v = sampleAt(p, pos) * 0.6f;
+        gMix[2 * i] += v;
+        gMix[2 * i + 1] += v;
+    }
+    gTickPos = pos < p.n ? pos : -1;
+}
+
 // After the engine mixed its own sounds into out (frames of stereo int16).
 // Our part (x: 1 = full scale) as is up to half scale, then saturating smoothly towards full scale:
 // a big crash stacks several voices (the Covet's 50 km/h wall crash peaked at 99.5 % alone), which
@@ -316,6 +355,7 @@ inline void mix(short* out, int frames) {
         memset(gMix, 0, sizeof(float) * 2 * (size_t)n);
         for (Engine& e : gEng) mixEngine(e, n);
         mixHorn(n);
+        mixTick(n);
         for (Voice& v : gVoice) {
             if (!v.on) continue;
             const Pcm& p = gPcm[v.pcm];

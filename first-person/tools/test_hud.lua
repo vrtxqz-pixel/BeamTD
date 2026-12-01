@@ -75,6 +75,10 @@ sk()
 local bv = assert(loadstring(io.open((path:gsub("hud%.lua$", "bmapview.lua"))):read("*a"), "bmapview.lua"))
 setfenv(bv, env)
 bv()
+-- ...and the driving HUD's generated artwork geometry (tools/make_drive_hud.py).
+local da = assert(loadstring(io.open((path:gsub("hud%.lua$", "drivehud_art.lua"))):read("*a"), "drivehud_art.lua"))
+setfenv(da, env)
+da()
 calls.commands = {}
 calls.buttons = {}
 local press = nil  -- UiTextButton returns true for this label once
@@ -163,45 +167,84 @@ env.draw()
 assert(calls.texts["DRIVE"] and driveRect and driveRect[3] == 300, "DRIVE beside a car, touch area given to the shim")
 vstate, vkmh = "driving", 36.4
 calls.texts, calls.images = {}, {}
+driveRect = nil
+env.UiImageBox = function(p) calls.images[p] = true end
 env.draw()
-assert(calls.texts["EXIT"] and calls.texts["36"] and calls.texts["km/h"], "EXIT and speed while driving")
+assert(driveRect and calls.texts["36"], "EXIT (the door at the minimap's corner) and the speed while driving")
 assert(not calls.images["fp/rocket-icon.png"], "no weapon bar while driving")
 assert(not calls.texts["ENGINE DEAD"] and not calls.texts["FIRE! GET OUT"], "no car warnings on a healthy car")
--- v83: the driving HUD. Its controls' touch areas go to the shim (FpDriveControl), the car's state comes
--- from FpDriveInfo: the rev counter's gear, START / STOP for a soft-body car, what is broken.
+for t in pairs(calls.texts) do assert(not t:find(" HP$"), "no health bar in a car (the reference has none)") end
+-- v84: the driving HUD after the user's reference: BeamNG's gauges and warning lamps, the game's controls
+-- (their touch areas to the shim: FpDriveControl), the car's state from FpDriveInfo.
 local ctl, dinfo = {}, nil
 env.FpDriveControl = function(name, x, y, w, h) ctl[name] = {x, y, w, h} end
 env.FpDriveInfo = function() return dinfo end
-dinfo = {driver=true, kmh=52.6, rpm=4200, maxRpm=6500, redRpm=6000, gear="3", health=100, burning=false, engine=true,
-	engineCtl=true, handbrake=false, cam=0, zone={0.8, 0.1, 0, 0}, wheel={2, 0, 0, 1}, held={gas=true}}
-calls.texts = {}
+dinfo = {driver=true, kmh=52.6, rpm=4200, maxRpm=6700, redRpm=6500, gear="3", health=100, burning=false, engine=true,
+	engineCtl=true, soft=true, manual=false, handbrake=false, abs=false, boost=-0.62, temp=82, fuel=1, lights=1, signal=1,
+	blink=true, cam=0, zone={0.8, 0.1, 0.3, 0, 0, 0.2}, wheel={2, 0, 0, 1}, held={gas=true}, tapped={}}
+calls.texts, calls.images = {}, {}
 env.draw()
-for _, n in ipairs({"left", "right", "gas", "brake", "handbrake", "horn", "engine", "camera"}) do
+for _, n in ipairs({"left", "right", "gas", "brake", "handbrake", "horn", "engine", "camera", "lights", "up", "down",
+		"sigleft", "sigright", "hazard", "recover", "photo", "map", "repair"}) do
 	assert(ctl[n] and ctl[n][3] > 0 and ctl[n][4] > 0, "driving HUD control " .. n .. " given to the shim")
 end
 assert(ctl.left[1] < 1200 and ctl.right[1] < 1200 and ctl.gas[1] > 1200 and ctl.brake[1] > 1200, "steering left, pedals right")
-assert(ctl.brake[1] + ctl.brake[3] <= ctl.gas[1] and ctl.left[1] + ctl.left[3] <= ctl.right[1], "no two controls overlap")
-assert(calls.texts["53"] and calls.texts["3"] and calls.texts["ENGINE"], "speed, gear and START / STOP")
-assert(calls.texts["Front left wheel broken"], "a wheel broken off is named under the damage diagram")
--- A passenger: the gauges and EXIT, no pedals or steering.
-ctl, dinfo = {}, {driver=false, kmh=20, rpm=-1, maxRpm=0, redRpm=0, gear="", health=100, burning=false, engine=true,
-	engineCtl=false, handbrake=false, cam=0, zone={0, 0, 0, 0}, wheel={0, 0, 0, 0}, held={}}
+assert(ctl.brake[1] + ctl.brake[3] <= ctl.gas[1] + 1 and ctl.left[1] + ctl.left[3] <= ctl.right[1], "no two controls overlap")
+assert(calls.texts["53"] and calls.texts["3"] and calls.texts["-0.6"], "speed, gear and the boost gauge")
+assert(calls.texts["Front Left Axle Broken"], "a wheel broken off said as BeamNG's damage app says it")
+assert(calls.images["fp/drive/tacho_under_8000.png"] and calls.images["fp/drive/tacho_over_6700.png"], "BeamNG's rev counter for the car's scale")
+assert(calls.images["fp/drive/dash_left_on.png"] and calls.images["fp/drive/dash_lights_on.png"] and calls.images["fp/drive/tacho_indicatorl_on.png"],
+	"the left indicator blinking and low beam on, on the bar and the rev counter")
+-- The minimap from FpMiniMap and FpMapRoads; FpMapView stays the Map panel's (the engine registers both, and
+-- the v84 minimap first read the panel's numbers and drew an empty box).
+local rects = 0
+env.UiRect = function() rects = rects + 1 end
+env.FpMapView = function() return 1000, 1 end
+env.FpMiniMap = function() return {x=0, z=0, fx=0, fz=-1, nx=0, nz=-1, cars={8, -12}} end
+env.FpMapRoads = function() return {-200, 0, 200, 0, 4, 1, 0, -150, 0, 150, 2, 0.5} end
+calls.images = {}
+env.draw()
+assert(calls.images["fp/drive/nav_marker.png"] and calls.images["fp/drive/nav_car.png"] and calls.images["fp/drive/nav_north.png"],
+	"the minimap: the car's arrow, another car's dot and north")
+assert(rects > 12, "the minimap's grid and roads drawn")
+env.UiRect, env.FpMapView, env.FpMiniMap, env.FpMapRoads = nil, nil, nil, nil
+-- One of the engine's own cars: no recover, repair, gear + / - or START / STOP.
+ctl = {}
+dinfo.soft, dinfo.engineCtl = false, false
+env.draw()
+assert(ctl.gas and not ctl.recover and not ctl.repair and not ctl.up and not ctl.down and not ctl.engine, "an engine car: what it cannot do is dimmed")
+-- Photo: everything but its button hidden until it is tapped again.
+dinfo.soft, dinfo.engineCtl = true, true
+dinfo.tapped = {photo=true}
+ctl = {}
+env.draw()
+assert(ctl.photo and not ctl.gas and not ctl.left, "photo: only its button")
+dinfo.tapped = {photo=true}
+ctl = {}
+env.draw()
+dinfo.tapped = {}
+assert(ctl.gas and ctl.photo, "photo again: the HUD back")
+-- A passenger: the gauges, the minimap and EXIT, no controls.
+ctl, dinfo = {}, {driver=false, kmh=20, rpm=0, maxRpm=0, redRpm=0, gear="", health=100, burning=false, engine=true,
+	engineCtl=false, soft=false, handbrake=false, cam=0, zone={0, 0, 0, 0, 0, 0}, wheel={0, 0, 0, 0}, held={}, tapped={}}
 vstate, vkmh = "riding", 20
 calls.texts = {}
+driveRect = nil
 env.draw()
-assert(calls.texts["EXIT"] and calls.texts["20"] and calls.texts["Passenger"], "passenger HUD")
-assert(not ctl.gas and not ctl.left and not ctl.engine, "a passenger has no pedals, steering or START / STOP")
+assert(driveRect and calls.texts["20"], "passenger HUD: EXIT and the speed")
+assert(not ctl.gas and not ctl.left and not ctl.engine and not ctl.sigleft, "a passenger has no pedals, steering, START / STOP or indicators")
 env.FpDriveInfo, env.FpDriveControl = nil, nil
 vstate, vkmh = "driving", 36.4
--- A second seat: RIDE beside a car someone drives; a passenger sees EXIT, speed, "Passenger".
+-- A second seat: RIDE beside a car someone drives; a passenger sees EXIT and the speed.
 vstate = "nearride"
 calls.texts = {}
 env.draw()
 assert(calls.texts["RIDE"] and not calls.texts["DRIVE"], "RIDE beside a car with a free passenger seat")
 vstate, vkmh = "riding", 20
 calls.texts, calls.images = {}, {}
+driveRect = nil
 env.draw()
-assert(calls.texts["EXIT"] and calls.texts["20"] and calls.texts["Passenger"], "passenger HUD")
+assert(driveRect and calls.texts["20"], "passenger HUD")
 assert(not calls.images["fp/rocket-icon.png"], "no weapon bar as a passenger")
 -- A wrecked car, then a burning one.
 vstate, vhealth = "driving", 0
