@@ -830,6 +830,7 @@ struct Car {
     float wPrevRim[kMaxWheels] = {};  // the tyre's side or top against a wall (rim contacts)
     // drivetrain
     int gear = 1;            // index into Def::gears (0 reverse, 1 neutral, 2.. forward)
+    bool manual = false;     // the driving HUD's + / - chose the gear (shiftGear): no automatic shifts
     float rpm = 800, shiftT = 0;
     V3 vel = {0, 0, 0};  // mass-weighted mean velocity (updateFrame)
     // inputs (set by the caller every frame)
@@ -1601,7 +1602,7 @@ inline bool stepBegin(Car& c, float dt, bool* input) {
     int top = d.nGears - 1;
     if (c.throttle < -0.01f && c.gear != 0 && c.speed < 1.0f) { c.gear = 0; c.shiftT = 0.3f; }
     if (c.throttle > 0.01f && c.gear < 2 && c.speed > -1.0f) { c.gear = 2; c.shiftT = 0.25f; }
-    if (c.gear >= 2 && c.shiftT <= 0) {
+    if (c.gear >= 2 && c.shiftT <= 0 && !c.manual) {
         float rpmRoad = roadRpm(d, c);
         if (rpmRoad > d.maxRpm * 0.88f && c.gear < top) { ++c.gear; c.shiftT = 0.3f; }
         else if (rpmRoad < d.maxRpm * 0.38f && c.gear > 2) { --c.gear; c.shiftT = 0.3f; }
@@ -1609,6 +1610,51 @@ inline bool stepBegin(Car& c, float dt, bool* input) {
     // sleeping: parked, nobody driving and everything still
     *input = c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake;
     return !c.asleep || *input;
+}
+
+// The driving HUD's + / - (a sequential shifter): the gearbox stays manual from then on and goes one
+// gear up or down among the forward gears (+ from reverse or neutral selects first).
+inline void shiftGear(Car& c, int dir) {
+    const Def& d = *c.d;
+    int top = d.nGears - 1;
+    c.manual = true;
+    if (c.gear < 2) {
+        if (dir > 0) c.gear = 2;
+    } else {
+        c.gear = c.gear + dir < 2 ? 2 : c.gear + dir > top ? top : c.gear + dir;
+    }
+    c.shiftT = 0.3f;
+    c.asleep = false;
+}
+
+// Back on its wheels where it is, its damage kept (the HUD's recover): every node turned about the
+// car's centre so its up is the world's and its heading stays, raised so its lowest node is `clear`
+// above where the lowest one was, and stopped.
+inline void upright(Car& c, float clear) {
+    updateFrame(c);
+    V3 f = v3(c.fwd.x, 0, c.fwd.z);
+    if (len(f) < 0.2f) f = v3(-c.up.x, 0, -c.up.z);  // nose up or down: its roof says where it faced
+    if (len(f) < 0.2f) f = v3(0, 0, -1);
+    f = unit(f);
+    V3 u = v3(0, 1, 0), r = unit(cross(f, u));
+    V3 F = unit(c.fwd), R = unit(cross(F, c.up)), U = cross(R, F);  // the car's frame, made orthonormal
+    V3 o = c.origin - c.anchor;
+    float lo0 = 1e30f, lo1 = 1e30f;
+    for (int i = 0; i < c.n; ++i) {
+        V3 p = nodeL(c, i) - o;
+        // in the car's frame now, then out along the upright frame
+        float a = dot(p, F), b = dot(p, U), k = dot(p, R);
+        V3 q = o + f * a + u * b + r * k;
+        lo0 = fminf(lo0, c.y[i]);
+        lo1 = fminf(lo1, q.y);
+        c.x[i] = q.x; c.y[i] = q.y; c.z[i] = q.z;
+        c.vx[i] = c.vy[i] = c.vz[i] = 0;
+    }
+    float lift = lo0 + clear - lo1;
+    for (int i = 0; i < c.n; ++i) c.y[i] += lift;
+    c.asleep = false;
+    c.stillT = 0;
+    updateFrame(c);
 }
 
 // Substeps of h for dt (at most maxSteps: a slower frame runs in slow motion rather than falling

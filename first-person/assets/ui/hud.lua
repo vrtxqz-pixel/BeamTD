@@ -4,9 +4,10 @@
 #include "spawn.lua"
 #include "sky.lua"
 #include "bmapview.lua"
+#include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v83"
+FP_BUILD = "v84"
 
 function init()
 	villageColorSync()
@@ -609,277 +610,486 @@ function driveButton(label)
 	if FpSetDriveButton ~= nil then FpSetDriveButton(x, y, w, h) end
 end
 
--- Ours: the driving HUD, laid out like phone driving games': steering < > bottom left, the brake and gas
--- pedals bottom right with the handbrake and horn above them, a rev counter with the speed and gear top
--- right and the damage diagram beside it, START / STOP and the camera on the right, EXIT on the left, the
--- warning lights bottom centre. The shim owns the touches (FpDriveControl) and the car's state
--- (FpDriveInfo); a passenger sees the gauges and EXIT. Images: fp/drive/ (tools/make_drive_hud.py).
+-- Ours: the driving HUD, after the user's reference picture (a phone driving game built on BeamNG's UI).
+-- Its gauges are BeamNG's own apps drawn from their artwork (tools/make_drive_hud.py; their geometry in
+-- drivehud_art.lua): the rev counter (Tacho2) top right, the boost gauge (Forcedinduction) beside it and
+-- the damage outline (DamageAppVehicleSimple) under that, the minimap (Navigation) top left and the
+-- warning lights (SimpleDash) along the bottom. Around them the game's own controls: < > bottom left, the
+-- pedals bottom right with the brake disc (handbrake), horn, ENGINE START STOP, lights, camera and the gear
+-- + / - beside them, and the row of tools (recover, photo, map, repair) on the left. Positions are the
+-- reference's pixels (a 1080 x 720 screenshot) scaled to the screen's height, each kept from its own
+-- edge. The shim owns the touches (FpDriveControl) and the car's state (FpDriveInfo); a passenger sees the
+-- gauges, the minimap and EXIT (the door at the minimap's corner).
 DRIVE_IMG = "fp/drive/"
--- UiRotate's turn for a counter-clockwise angle (degrees; the UI's y points down).
-DRIVE_ROT = -1
+DRIVE_DIGITS = "fp/drive/SquadaOne-Regular.ttf"
+DRIVE_LABEL = "fp/drive/Roboto-Regular.ttf"
+-- UiRotate's sign for a clockwise turn on the screen (BeamNG's SVG angles turn clockwise).
+DRIVE_CW = 1
+gDrivePhoto, gDriveMap = false, true
+gDriveDmg = {msgs = {}, said = {}, cur = nil, at = -100, flashAt = {}}
+gDriveRoads = {at = -100, x = 0, z = 0, segs = {}}
 
-function fpDriveImage(name, w, h)  -- an image stretched to w x h at the cursor
-	UiImageBox(DRIVE_IMG .. name, w, h, 0, 0)
+function fpDriveK() return UiHeight() / 720 end          -- UI units per reference pixel
+local function dArt() return fpDriveK() / 1.5 end        -- the artwork is drawn for 1.5 (1080 high)
+local function dImage(name) UiImage(DRIVE_IMG .. name .. ".png") end
+local function dSize(name)
+	local s = DRIVE_ART.size[name]
+	return s[1] * dArt(), s[2] * dArt()
 end
+local function dRight(x) return UiWidth() - x * fpDriveK() end
 
-function fpDamageColour(d)
-	d = math.max(0, math.min(1, d or 0))
-	if d < 0.02 then return 0.85, 0.88, 0.9 end
-	if d < 0.5 then return 1, 0.85 - 0.5 * d, 0.2 end
-	return 1, 0.6 - 0.9 * (d - 0.5), 0.12
-end
-
--- A round touch button: its disc (brighter while held), icon or label, and touch area for the shim.
-function fpDriveRound(ctl, cx, cy, r, icon, label, held, lit)
+-- A button image centred at (cx, cy), lighter while a finger holds it, dimmed where it does nothing in
+-- this car; its touch area goes to the shim.
+function fpDriveButton(ctl, name, cx, cy, held, dim, tint)
+	local w, h = dSize(name)
 	UiPush()
 		UiTranslate(cx, cy)
 		UiAlign("center middle")
-		if held then UiColor(0.85, 0.87, 0.9, 0.42) else UiColor(0.05, 0.05, 0.06, 0.55) end
-		fpDriveImage("disc.png", 2 * r, 2 * r)
-		UiColor(1, 1, 1, held and 0.95 or 0.5)
-		fpDriveImage("ring.png", 2 * r, 2 * r)
-		if lit then UiColor(1, 0.62, 0.18, 1) else UiColor(1, 1, 1, held and 1 or 0.9) end
-		if icon ~= nil then fpDriveImage(icon, 1.1 * r, 1.1 * r) end
-		if label ~= nil then
-			UiFont("font/bold.ttf", math.floor(r * 0.34))
-			for i, line in ipairs(label) do
-				UiPush()
-					UiTranslate(0, (i - (#label + 1) / 2) * r * 0.36)
-					UiText(line)
-				UiPop()
-			end
+		local t = tint or 1
+		UiColor(t, t, t, dim and 0.38 or 1)
+		UiImageBox(DRIVE_IMG .. name .. ".png", w, h, 0, 0)
+		if held and not dim then
+			UiColor(1, 1, 1, 0.16)
+			UiImageBox(DRIVE_IMG .. "btn_glow.png", w * 0.86, h * 0.86, 0, 0)
 		end
 	UiPop()
-	if ctl ~= nil and FpDriveControl ~= nil then FpDriveControl(ctl, cx - 1.1 * r, cy - 1.1 * r, 2.2 * r, 2.2 * r) end
+	if ctl ~= nil and not dim and FpDriveControl ~= nil then FpDriveControl(ctl, cx - 0.55 * w, cy - 0.55 * h, 1.1 * w, 1.1 * h) end
 end
 
-function fpDrivePedal(ctl, x, y, w, h, held)
+function fpDrivePedal(ctl, x, y, held)
+	local name = "pedal_" .. ctl .. (held and "_on" or "")
+	local w, h = dSize(name)
 	UiPush()
 		UiTranslate(x, y)
 		UiAlign("left top")
-		-- held: the brighter pedal, pushed in a little
-		local s = held and 0.94 or 1
+		-- held: the lit pedal, pushed in a little
+		local s = held and 0.95 or 1
 		UiTranslate(w * (1 - s) / 2, h * (1 - s))
-		UiColor(1, 1, 1, held and 1 or 0.92)
-		fpDriveImage("pedal_" .. ctl .. (held and "_on" or "") .. ".png", w * s, h * s)
+		UiColor(1, 1, 1, 1)
+		UiImageBox(DRIVE_IMG .. name .. ".png", w * s, h * s, 0, 0)
 	UiPop()
 	if FpDriveControl ~= nil then FpDriveControl(ctl, x - 10, y - 10, w + 20, h + 20) end
 end
 
--- Something at angle a (radians, counter-clockwise from the right) and distance d from the cursor.
-function fpDriveAt(a, d)
-	UiTranslate(math.cos(a) * d, -math.sin(a) * d)
+-- A gauge's band from its tile, turned about the cursor (the gauge's centre): `frac` of its sweep from
+-- its start, tiles `deg` wide every `step` degrees, the last ending at the value.
+local function dBand(b, name, frac)
+	local total = b.sweep * math.max(0, math.min(1, frac))
+	local half = b.deg / 2
+	if total < b.deg then return end
+	local a = half
+	while a - half < total - 0.001 do
+		local c = math.min(a, total - half)
+		UiPush()
+			UiRotate(DRIVE_CW * (b.start + c))
+			UiTranslate(-b.pivot[1], -b.pivot[2])
+			dImage(name)
+		UiPop()
+		a = a + b.step
+	end
 end
 
--- The rev counter (or, with no engine to read, a speedometer): a segmented arc lit up to the value, red
--- past the rev limit, its numbers inside, the speed and gear in the middle.
-function fpDriveTach(cx, cy, r, info)
-	local revs = info.rpm >= 0 and info.maxRpm > 0
-	local top = revs and math.max(math.ceil(math.max(info.maxRpm, info.redRpm) / 1000), 4) or 200
-	local step = revs and 1 or 40
-	local value = revs and info.rpm / 1000 or info.kmh
-	local red = revs and info.redRpm / 1000 or top + 1
-	local a0, a1 = math.rad(225), math.rad(-45)
-	local function ang(v) return a0 + (a1 - a0) * math.max(0, math.min(1, v / top)) end
+-- BeamNG's Tacho2 centred at (cx, cy): its face for the car's scale, the coolant's bar, the white band to
+-- the revs under the red line and ticks, the needle, the speed and gear, and its warning lamps.
+function fpDriveTacho(cx, cy, info)
+	local T = DRIVE_ART.tacho
+	local max = info.maxRpm > 0 and info.maxRpm or 6500
+	local key, best = nil, 1e9
+	for r, _ in pairs(T.faces) do
+		if math.abs(r - max) < best then key, best = r, math.abs(r - max) end
+	end
+	local face = T.faces[key]
+	local c = T.size / 2
+	local frac = info.rpm > 0 and info.rpm / face.scale or 0
+	UiPush()
+		UiTranslate(cx, cy)
+		UiScale(dArt())
+		UiTranslate(-c, -c)
+		UiAlign("left top")
+		UiColor(1, 1, 1, 1)
+		dImage("tacho_under_" .. face.scale)
+		local t = math.max(0, math.min(1, ((info.temp or 90) - 50) / 80))
+		local tk = math.floor(t * 20 + 0.5)
+		local tp = T.temp[tk]
+		if tp then UiPush() UiTranslate(tp[1], tp[2]) dImage("tacho_temp_" .. tk) UiPop() end
+		UiPush() UiTranslate(c, c) dBand(T.band, "tacho_band", frac) UiPop()
+		UiPush() UiTranslate(face.over[1], face.over[2]) dImage("tacho_over_" .. key) UiPop()
+		UiPush()
+			UiTranslate(c, c)
+			UiRotate(DRIVE_CW * (math.max(0, math.min(1, frac)) * 270 - 180))
+			UiTranslate(T.needle[1], T.needle[2])
+			dImage("tacho_needle")
+		UiPop()
+		UiAlign("center middle")
+		UiFont(DRIVE_DIGITS, math.floor(T.speed.font + 0.5))
+		UiPush() UiTranslate(T.speed.x, T.speed.y) UiText(tostring(math.floor(info.kmh + 0.5))) UiPop()
+		UiFont(DRIVE_DIGITS, math.floor(T.gear.font + 0.5))
+		UiPush() UiTranslate(T.gear.x, T.gear.y) UiText(info.gear ~= "" and info.gear or "N") UiPop()
+		UiAlign("left top")
+		local sl = (info.signal == 1 or info.signal == 3) and info.blink
+		local sr = (info.signal == 2 or info.signal == 3) and info.blink
+		local icons = {
+			info.lights == 2 and "lights_high" or info.lights == 1 and "lights_on" or "lights",
+			info.handbrake and "handbrake_on" or "handbrake",
+			info.abs and "abs_on" or "abs",
+			sl and "indicatorl_on" or "indicatorl",
+			sr and "indicatorr_on" or "indicatorr",
+			(info.fuel or 1) < 0.1 and "fuel_on" or "fuel",
+			t > 0.8125 and "temp_on" or "temp",
+		}
+		for _, n in ipairs(icons) do
+			local p = T.icons[n]
+			UiPush() UiTranslate(p[1], p[2]) dImage("tacho_" .. n) UiPop()
+		end
+	UiPop()
+end
+
+-- BeamNG's Forcedinduction gauge centred at (cx, cy): -1 to 2 bar, the band and needle at the intake's
+-- pressure, the value as the app rounds it.
+function fpDriveTurbo(cx, cy, info)
+	local T = DRIVE_ART.turbo
+	local c = T.size / 2
+	local v = math.max(T.min, math.min(T.max, info.boost or 0))
+	local frac = (v - T.min) / (T.max - T.min)
+	UiPush()
+		UiTranslate(cx, cy)
+		UiScale(dArt())
+		UiTranslate(-c, -c)
+		UiAlign("left top")
+		UiColor(1, 1, 1, 1)
+		dImage("turbo_under")
+		UiPush() UiTranslate(c, c) dBand(T.band, "turbo_band", frac) UiPop()
+		UiPush() UiTranslate(T.over[1], T.over[2]) dImage("turbo_over") UiPop()
+		UiPush()
+			UiTranslate(c, c)
+			UiRotate(DRIVE_CW * (frac * 270 - 135))
+			UiTranslate(T.needle[1], T.needle[2])
+			dImage("turbo_needle")
+		UiPop()
+		local r = math.floor((info.boost or 0) * 10 + 0.5) / 10
+		local s = r == math.floor(r) and string.format("%d", r) or string.format("%.1f", r)
+		if s == "-0" then s = "0" end
+		UiAlign("center middle")
+		UiFont(DRIVE_DIGITS, math.floor(T.value.font + 0.5))
+		UiPush() UiTranslate(T.value.x, T.value.y) UiText(s) UiPop()
+	UiPop()
+end
+
+-- BeamNG's damage app with its top-left at (x, y): the body's six sections by how badly they are hurt
+-- (its colours: rgba(150 + d, 150 - d, 0, 0.6)), a broken-off wheel's axle and tyre red, a bent hub's tyre
+-- orange, a dead engine red; parts flashing as they go (0.4 s, five times) and each message (its words)
+-- shown for two seconds in turn. Shown while the car is damaged.
+local DMG_BODY = {"bodyFL", "bodyFR", "bodyML", "bodyMR", "bodyRL", "bodyRR"}
+local DMG_WHEEL = {{"tireFL", "wheelaxleFL", "Front Left"}, {"tireFR", "wheelaxleFR", "Front Right"},
+	{"tireRL", "wheelaxleRL", "Rear Left"}, {"tireRR", "wheelaxleRR", "Rear Right"}}
+function fpDriveDamage(x, y, info)
+	local D, st, now = DRIVE_ART.damage, gDriveDmg, GetTime()
+	local fills, any = {}, false
+	local function say(key, text)
+		if not st.said[key] then
+			st.said[key] = true
+			st.msgs[#st.msgs + 1] = text
+		end
+	end
+	local function part(n, col, flash)
+		if flash and st.flashAt[n] == nil then st.flashAt[n] = now end
+		fills[n] = col
+		any = true
+	end
+	for i, n in ipairs(DMG_BODY) do
+		local z = info.zone[i] or 0
+		if z > 0.02 then
+			local d = z * 105
+			part(n, {math.min(255, 150 + d) / 255, math.max(0, 150 - d) / 255, 0, 0.6}, false)
+		end
+	end
+	for i, w in ipairs(DMG_WHEEL) do
+		local s = info.wheel[i] or 0
+		if s == 2 then
+			part(w[2], {1, 0, 0, 0.6}, true)
+			part(w[1], {1, 0, 0, 0.6}, true)
+			say(w[2], w[3] .. " Axle Broken")
+		elseif s == 1 then
+			part(w[1], {1, 132 / 255, 0, 0.6}, true)
+		end
+	end
+	if info.health <= 0 then
+		part("engine", {1, 0, 0, 0.6}, true)
+		say("engine", "Engine Disabled")
+	end
+	if not any then  -- as new (repaired, or another car)
+		st.msgs, st.said, st.flashAt, st.cur = {}, {}, {}, nil
+		return
+	end
+	if (st.cur == nil or now - st.at > 2) and #st.msgs > 0 then
+		st.cur = table.remove(st.msgs, 1)
+		st.at = now
+	elseif st.cur ~= nil and now - st.at > 2 then
+		st.cur = nil
+	end
+	UiPush()
+		UiTranslate(x, y)
+		UiScale(dArt())
+		UiAlign("left top")
+		for n, col in pairs(fills) do
+			local op = 1
+			local f0 = st.flashAt[n]
+			if f0 ~= nil and now - f0 < 2 then
+				local f = ((now - f0) / 0.4) % 1
+				op = math.abs(1 - 2 * f)
+			end
+			local p = D.parts[n]
+			UiColor(col[1], col[2], col[3], col[4] * op)
+			UiPush() UiTranslate(p[1], p[2]) dImage("dmg_" .. n) UiPop()
+		end
+		UiColor(1, 1, 1, 1)
+		dImage("dmg_base")
+		if st.cur ~= nil then
+			local L = D.label
+			UiPush() UiTranslate(L.at[1], L.at[2]) dImage("dmg_label") UiPop()
+			UiPush()
+				UiTranslate(L.box[1] + L.box[3] / 2, L.box[2] + L.box[4] / 2)
+				UiAlign("center middle")
+				UiFont(DRIVE_LABEL, math.floor(L.font + 0.5))
+				UiColor(1, 1, 1, 1)
+				UiText(st.cur)
+			UiPop()
+		end
+	UiPop()
+end
+
+-- A line from (x0, y0) to (x1, y1), w wide (a rectangle turned along it, its ends out by half the width),
+-- kept inside 0..cw x 0..ch: its middle line cut to that box less half its width (Liang-Barsky). The
+-- engine's clipping window (UiWindow's clip) drew nothing at all on the harness.
+local function dLine(x0, y0, x1, y1, w, cw, ch)
+	local m = w / 2
+	local dx, dy = x1 - x0, y1 - y0
+	local t0, t1 = 0, 1
+	local ps = {-dx, dx, -dy, dy}
+	local qs = {x0 - m, cw - m - x0, y0 - m, ch - m - y0}
+	for i = 1, 4 do
+		local p, q = ps[i], qs[i]
+		if p == 0 then
+			if q < 0 then return end
+		else
+			local t = q / p
+			if p < 0 then
+				if t > t1 then return end
+				if t > t0 then t0 = t end
+			else
+				if t < t0 then return end
+				if t < t1 then t1 = t end
+			end
+		end
+	end
+	local ax, ay, bx, by = x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy
+	local ex, ey = bx - ax, by - ay
+	local len = math.sqrt(ex * ex + ey * ey)
+	if len < 0.01 then return end
+	UiPush()
+		UiTranslate((ax + bx) / 2, (ay + by) / 2)
+		UiRotate(DRIVE_CW * math.deg(math.atan2(ey, ex)))
+		UiRect(len + w, w)
+	UiPop()
+end
+
+-- BeamNG's Navigation minimap in the reference's box (top left): its 60 % grey panel and light border,
+-- the car a third up from the bottom with the map turned so it drives up, a 50 m grid, the roads
+-- (FpMapRoads: drawn three times their half-width wide, dirt brown, tracks olive, roads light grey), the
+-- other cars as its green dots, the north marker on the edge towards north; zoomed out with speed.
+function fpDriveMap(info)
+	local k = fpDriveK()
+	local x, y, w, h = 9.5 * k, 14.5 * k, 270 * k, 123 * k
+	local m = FpMiniMap ~= nil and FpMiniMap() or nil
+	UiPush()
+		UiTranslate(x, y)
+		UiAlign("left top")
+		UiColor(50 / 255, 50 / 255, 50 / 255, 0.6)
+		UiRect(w, h)
+		if type(m) == "table" then
+			UiPush()
+				local cx, cy = w / 2, h * 2 / 3
+				local s = 24.4 / 50 * dArt() * 1.147 / (1 + (1 + 1.5 * info.kmh) / 150)  -- UI units a metre
+				local fx, fz, rx, rz = m.fx, m.fz, -m.fz, m.fx
+				local function P(X, Z)
+					local dx, dz = X - m.x, Z - m.z
+					return cx + (dx * rx + dz * rz) * s, cy - (dx * fx + dz * fz) * s
+				end
+				local reach = math.sqrt(w * w + h * h) / s
+				UiAlign("center middle")
+				UiColor(1, 1, 1, 0.3)
+				-- BeamNG's grid is 1 m wide, a hairline its SVG smooths; a rectangle under a pixel wide drops out
+				-- in pieces when turned, so a pixel at least (lw)
+				local lw = 1.25 * k
+				local g0x, g0z = math.floor((m.x - reach) / 50) * 50, math.floor((m.z - reach) / 50) * 50
+				for gx = g0x, m.x + reach, 50 do
+					local ax, ay = P(gx, m.z - reach)
+					local bx, by = P(gx, m.z + reach)
+					dLine(ax, ay, bx, by, lw, w, h)
+				end
+				for gz = g0z, m.z + reach, 50 do
+					local ax, ay = P(m.x - reach, gz)
+					local bx, by = P(m.x + reach, gz)
+					dLine(ax, ay, bx, by, lw, w, h)
+				end
+				local R = gDriveRoads
+				local now = GetTime()
+				if FpMapRoads ~= nil and (now - R.at > 1 or math.abs(m.x - R.x) + math.abs(m.z - R.z) > 60) then
+					R.at, R.x, R.z = now, m.x, m.z
+					local flat = FpMapRoads(m.x, m.z, 900) or {}
+					local segs = {{}, {}, {}}
+					for i = 1, #flat - 5, 6 do
+						local d = flat[i + 5]
+						local b = d <= 0.1 and 1 or d < 0.9 and 2 or 3
+						local t = segs[b]
+						t[#t + 1] = {flat[i], flat[i + 1], flat[i + 2], flat[i + 3], math.min(math.max(flat[i + 4], 0), 5) * 3}
+					end
+					R.segs = segs
+				end
+				local cols = {{150, 120, 100}, {150, 150, 120}, {220, 220, 220}}
+				for b = 1, 3 do
+					UiColor(cols[b][1] / 255, cols[b][2] / 255, cols[b][3] / 255, 1)
+					for _, sg in ipairs(R.segs[b] or {}) do
+						local ax, ay = P(sg[1], sg[2])
+						local bx, by = P(sg[3], sg[4])
+						local ww = math.max(lw, sg[5] * s)
+						if math.max(ax, bx) > -ww and math.min(ax, bx) < w + ww and math.max(ay, by) > -ww and math.min(ay, by) < h + ww then
+							dLine(ax, ay, bx, by, ww, w, h)
+						end
+					end
+				end
+				UiColor(1, 1, 1, 1)
+				local cars = m.cars or {}
+				local dw, dh = dSize("nav_car")
+				for i = 1, #cars - 1, 2 do
+					local px, py = P(cars[i], cars[i + 1])
+					if px > dw / 2 and px < w - dw / 2 and py > dh / 2 and py < h - dh / 2 then
+						UiPush() UiTranslate(px, py) UiImageBox(DRIVE_IMG .. "nav_car.png", dw, dh, 0, 0) UiPop()
+					end
+				end
+				local mw, mh = dSize("nav_marker")
+				UiPush() UiTranslate(cx, cy) UiImageBox(DRIVE_IMG .. "nav_marker.png", mw, mh, 0, 0) UiPop()
+			UiPop()
+			-- the north marker: from the middle towards north, on the edge (BeamNG: three quarters out, kept in)
+			local nx, ny = P(m.x + (m.nx or 0) * 100, m.z + (m.nz or -1) * 100)
+			local cx, cy = w / 2, h * 2 / 3
+			local ux, uy = nx - cx, ny - cy
+			local l = math.sqrt(ux * ux + uy * uy)
+			if l > 0.001 then
+				ux, uy = ux / l, uy / l
+				local nw, nh = dSize("nav_north")
+				local px = math.max(nw * 0.35, math.min(w - nw * 0.35, w / 2 + ux * w * 0.75))
+				local py = math.max(nh * 0.35, math.min(h - nh * 0.35, h / 2 + uy * h * 0.75))
+				UiPush() UiTranslate(px, py) UiAlign("center middle") UiColor(1, 1, 1, 1) UiImageBox(DRIVE_IMG .. "nav_north.png", nw, nh, 0, 0) UiPop()
+			end
+		end
+		UiAlign("left top")
+		UiColor(180 / 255, 180 / 255, 180 / 255, 0.8)
+		UiRect(w, 2)
+		UiPush() UiTranslate(0, h - 2) UiRect(w, 2) UiPop()
+		UiRect(2, h)
+		UiPush() UiTranslate(w - 2, 0) UiRect(2, h) UiPop()
+	UiPop()
+end
+
+-- EXIT: the door at the minimap's top-left corner (the reference's), its touch area larger than itself.
+function fpDriveExit()
+	local k = fpDriveK()
+	local cx, cy = 19.75 * k, 24 * k
+	local w, h = dSize("exit_door")
 	UiPush()
 		UiTranslate(cx, cy)
 		UiAlign("center middle")
 		UiColor(1, 1, 1, 1)
-		fpDriveImage("gauge.png", 2 * r, 2 * r)
-		local n = 54
-		local seg = 0.84 * r * math.abs(a1 - a0) / n
-		for i = 0, n - 1 do
-			local v = top * (i + 0.5) / n
-			local a = ang(v)
-			UiPush()
-				fpDriveAt(a, 0.84 * r)
-				UiRotate(DRIVE_ROT * (math.deg(a) + 90))
-				if v <= value then
-					if v >= red then UiColor(1, 0.22, 0.15, 1) else UiColor(1, 1, 1, 0.95) end
-				elseif v >= red then UiColor(0.75, 0.12, 0.1, 0.7) else UiColor(1, 1, 1, 0.16) end
-				UiRect(seg * 0.78, 0.11 * r)
-			UiPop()
-		end
-		UiFont("font/bold.ttf", math.floor(r * 0.17))
-		for v = 0, top, step do
-			UiPush()
-				fpDriveAt(ang(v), 0.6 * r)
-				if v >= red then UiColor(1, 0.35, 0.3, 0.95) else UiColor(1, 1, 1, 0.85) end
-				UiText(tostring(v))
-			UiPop()
-		end
-		UiColor(1, 1, 1, 1)
-		UiFont("font/bold.ttf", math.floor(r * 0.5))
-		UiPush()
-			UiTranslate(0, -0.06 * r)
-			UiText(tostring(math.floor(info.kmh + 0.5)))
-		UiPop()
-		UiFont("font/bold.ttf", math.floor(r * 0.15))
-		UiPush()
-			UiTranslate(0, 0.25 * r)
-			UiColor(1, 1, 1, 0.75)
-			UiText("km/h")
-		UiPop()
-		if info.gear ~= "" then
-			UiFont("font/bold.ttf", math.floor(r * 0.3))
-			UiPush()
-				UiTranslate(0, 0.53 * r)
-				UiColor(1, 0.62, 0.18, 1)
-				UiText(info.gear)
-			UiPop()
-		end
-		if revs then
-			UiFont("font/bold.ttf", math.floor(r * 0.11))
-			UiPush()
-				UiTranslate(0, 0.79 * r)
-				UiColor(1, 1, 1, 0.6)
-				UiText("x1000 rpm")
-			UiPop()
-		end
+		UiImageBox(DRIVE_IMG .. "exit_door.png", w, h, 0, 0)
 	UiPop()
+	if FpSetDriveButton ~= nil then FpSetDriveButton(cx - w, cy - h, 2 * w, 2 * h) end
 end
 
--- Seen from above, front up: the body's four quarters coloured by their damage, the wheels white,
--- orange when damaged, red when broken off, and what is broken said under it.
-function fpDriveDamage(cx, cy, info)
-	local bw, bh, ww, wh = 40, 80, 16, 40
+-- BeamNG's SimpleDash along the bottom with the reference's hazard and fog lamps either side: its lamps
+-- white when off, the indicators green while they blink, low beam green, high beam blue, handbrake and ABS
+-- orange. The driver's finger switches the indicators and the hazard lights.
+function fpDriveBar(info)
+	local k, W = fpDriveK(), UiWidth()
 	UiPush()
-		UiTranslate(cx, cy)
+		UiTranslate(W / 2 - 224 * k, 655 * k)
 		UiAlign("left top")
-		UiPush()
-			UiTranslate(-bw - 22 - ww, -bh - 18)
-			UiColor(1, 1, 1, 0.85)
-			UiImageBox(DRIVE_IMG .. "strip.png", 2 * (bw + 22 + ww), 2 * bh + 36, 20, 20)
-		UiPop()
-		for q = 1, 4 do
-			local right, rear = (q == 2 or q == 4), q >= 3
-			local r, g, b = fpDamageColour(info.zone[q])
-			UiPush()
-				UiTranslate(right and 3 or -bw - 3, rear and 3 or -bh - 3)
-				UiColor(r, g, b, info.zone[q] > 0.02 and 0.75 or 0.35)
-				UiRect(bw, bh)
-			UiPop()
-		end
-		for q = 1, 4 do
-			local right, rear = (q == 2 or q == 4), q >= 3
-			local st = info.wheel[q] or 0
-			UiPush()
-				UiTranslate(right and bw + 10 or -bw - 10 - ww, (rear and 0.55 or -0.55) * bh - wh / 2)
-				if st == 2 then UiColor(1, 0.18, 0.12, 0.6 + 0.4 * math.abs(math.sin(GetTime() * 5)))
-				elseif st == 1 then UiColor(1, 0.6, 0.15, 0.95)
-				else UiColor(0.85, 0.88, 0.9, 0.7) end
-				UiRect(ww, wh)
-			UiPop()
-		end
-		UiColor(0.85, 0.88, 0.9, 0.5)
-		for _, y in ipairs({-0.55 * bh, 0.55 * bh}) do
-			UiPush()
-				UiTranslate(-bw - 10, y - 2)
-				UiRect(2 * bw + 20, 4)
-			UiPop()
-		end
-		local names = {"Front left", "Front right", "Rear left", "Rear right"}
-		local msg = nil
-		for q = 1, 4 do
-			if (info.wheel[q] or 0) == 2 then msg = names[q] .. " wheel broken"; break end
-		end
-		if msg == nil and info.health <= 0 then msg = "Engine dead" end
-		if msg ~= nil then
-			UiTranslate(0, bh + 40)
-			UiAlign("center middle")
-			UiFont("font/bold.ttf", 24)
-			fpShadowText(msg, 1, 0.35, 0.25)
-		end
+		UiColor(22 / 255, 22 / 255, 22 / 255, 0.78)
+		UiRect(439 * k, 60 * k)
 	UiPop()
-end
-
--- The warning lights: handbrake, a wheel broken off, the engine (off or hurt), ABS while braking hard, fire.
-function fpDriveLights(cx, y, info)
-	local wheelOff = false
-	for q = 1, 4 do if (info.wheel[q] or 0) == 2 then wheelOff = true end end
-	local redC, amber = {1, 0.22, 0.15}, {1, 0.62, 0.12}
-	local lights = {
-		{"handbrake.png", info.handbrake, redC},
-		{"brake_warn.png", wheelOff, redC},
-		{"engine.png", info.health < 50 or (info.engineCtl and not info.engine), info.health <= 0 and redC or amber},
-		{"abs.png", info.held.brake and info.kmh > 15, amber},
-		{"fire.png", info.burning, redC},
+	local sl = (info.signal == 1 or info.signal == 3) and info.blink
+	local sr = (info.signal == 2 or info.signal == 3) and info.blink
+	local lamps = {
+		{-194.2, (info.signal == 3 and info.blink) and "dash_hazard_on" or "dash_hazard", "hazard"},
+		{-159.15, (info.fuel or 1) < 0.1 and "dash_fuelbar_low" or "dash_fuelbar"},
+		{-135, "dash_fuel"},
+		{-87, info.handbrake and "dash_brake_on" or "dash_brake"},
+		{-32.15, sl and "dash_left_on" or "dash_left", "sigleft"},
+		{21.65, sr and "dash_right_on" or "dash_right", "sigright"},
+		{76.35, info.abs and "dash_abs_on" or "dash_abs"},
+		{130.85, info.lights == 2 and "dash_lights_high" or info.lights == 1 and "dash_lights_on" or "dash_lights"},
+		{183.35, "dash_fog"},
 	}
-	local s, gap = 64, 22
-	local w = #lights * s + (#lights + 1) * gap
-	UiPush()
-		UiTranslate(cx - w / 2, y)
-		UiAlign("left top")
-		UiColor(1, 1, 1, 1)
-		UiImageBox(DRIVE_IMG .. "strip.png", w, s + 24, 20, 20)
-		UiTranslate(gap, 12)
-		for _, l in ipairs(lights) do
-			if l[2] then UiColor(l[3][1], l[3][2], l[3][3], 1) else UiColor(1, 1, 1, 0.22) end
-			fpDriveImage(l[1], s, s)
-			UiTranslate(s + gap, 0)
+	for _, l in ipairs(lamps) do
+		local cx, cy = W / 2 + l[1] * k, 683.4 * k
+		local w, h = dSize(l[2])
+		UiPush()
+			UiTranslate(cx, cy)
+			UiAlign("center middle")
+			UiColor(1, 1, 1, 1)
+			UiImageBox(DRIVE_IMG .. l[2] .. ".png", w, h, 0, 0)
+		UiPop()
+		if l[3] ~= nil and info.driver and FpDriveControl ~= nil then
+			FpDriveControl(l[3], cx - 25 * k, 655 * k, 50 * k, 60 * k)
 		end
-	UiPop()
+	end
 end
 
 function fpDriveHud(vstate, kmh, carHealth, burning)
 	local info = FpDriveInfo ~= nil and FpDriveInfo() or nil
 	if type(info) ~= "table" then
-		info = {driver = vstate == "driving", kmh = kmh, rpm = -1, maxRpm = 0, redRpm = 0, gear = "", health = carHealth,
-			burning = burning, engine = true, engineCtl = false, handbrake = false, cam = 0,
-			zone = {0, 0, 0, 0}, wheel = {0, 0, 0, 0}, held = {}}
+		info = {driver = vstate == "driving", kmh = kmh, rpm = 0, maxRpm = 6500, redRpm = 6500, gear = "N",
+			health = carHealth, burning = burning, engine = true, engineCtl = false, soft = false, manual = false,
+			handbrake = false, abs = false, boost = 0, temp = 90, fuel = 1, lights = 0, signal = 0, blink = false,
+			cam = 0, zone = {0, 0, 0, 0, 0, 0}, wheel = {0, 0, 0, 0}, held = {}, tapped = {}}
 	end
-	local W, H = UiWidth(), UiHeight()
-	local held = info.held or {}
+	local held, tapped = info.held or {}, info.tapped or {}
 	info.held = held
-	fpDriveTach(W - 380, 178, 150, info)
-	fpDriveDamage(W - 650, 165, info)
-	fpDriveLights(W / 2, H - 112, info)
-	-- EXIT, and the chase camera's distance
-	local ew, eh = 200, 84
-	local ex, ey = 60, H * 0.5
-	UiPush()
-		UiTranslate(ex, ey)
-		UiAlign("left top")
-		UiColor(0.05, 0.05, 0.06, 0.5)
-		UiImageBox("common/box-solid-10.png", ew, eh, 10, 10)
-		UiColor(1, 1, 1, 0.6)
-		UiImageBox("common/box-outline-6.png", ew, eh, 6, 6)
-		UiTranslate(20, eh / 2 - 26)
-		UiColor(1, 1, 1, 0.95)
-		fpDriveImage("exit.png", 52, 52)
-		UiTranslate(116, 26)
-		UiAlign("center middle")
-		UiFont("font/bold.ttf", 34)
-		UiText("EXIT")
-	UiPop()
-	if FpSetDriveButton ~= nil then FpSetDriveButton(ex, ey, ew, eh) end
-	fpDriveRound("camera", ex + ew + 75, ey + eh / 2, 46, "camera.png", nil, false, info.cam ~= 0)
-	if not info.driver then
-		UiPush()
-			UiTranslate(W / 2, H - 150)
-			UiAlign("center middle")
-			UiFont("font/bold.ttf", 26)
-			fpShadowText("Passenger", 0.85, 0.85, 0.85)
-		UiPop()
-	else
-		fpDriveRound("left", 200, H - 230, 110, "chev_left.png", nil, held.left)
-		fpDriveRound("right", 460, H - 230, 110, "chev_right.png", nil, held.right)
-		local gx, gy, gw, gh = W - 265, H - 345, 165, 280
-		local bx, by, bw, bh = gx - 195, H - 285, 160, 220
-		fpDrivePedal("brake", bx, by, bw, bh, held.brake)
-		fpDrivePedal("gas", gx, gy, gw, gh, held.gas)
-		fpDriveRound("handbrake", bx + bw / 2, by - 95, 64, "handbrake.png", nil, held.handbrake, info.handbrake and held.handbrake)
-		fpDriveRound("horn", gx + gw / 2, gy - 82, 50, "horn.png", nil, held.horn)
-		if info.engineCtl then
-			fpDriveRound("engine", W - 150, 400, 62, nil, {"ENGINE", "START", "STOP"}, false, info.engine)
-		end
+	if tapped.photo then gDrivePhoto = not gDrivePhoto end
+	if tapped.map then gDriveMap = not gDriveMap end
+	local k = fpDriveK()
+	if gDrivePhoto then  -- photo: everything hidden but this button
+		fpDriveButton("photo", "tool_photo", 115 * k, 412.4 * k, held.photo, false)
+		return
+	end
+	fpDriveTacho(dRight(106.6), 97.4 * k, info)
+	fpDriveTurbo(dRight(265.9), 71.1 * k, info)
+	fpDriveDamage(dRight(337.5), 133.9 * k, info)
+	if gDriveMap then fpDriveMap(info) end
+	fpDriveExit()
+	fpDriveBar(info)
+	if info.driver then
+		fpDriveButton("left", "steer_left", 86.7 * k, 525.4 * k, held.left)
+		fpDriveButton("right", "steer_right", 212 * k, 525.4 * k, held.right)
+		local tools = {{"recover", "tool_reset", 55, not info.soft}, {"photo", "tool_photo", 115, false},
+			{"map", "tool_road", 176.3, false}, {"repair", "tool_tools", 236.9, not info.soft}}
+		for _, t in ipairs(tools) do fpDriveButton(t[1], t[2], t[3] * k, 412.4 * k, held[t[1]], t[4]) end
+		fpDrivePedal("brake", dRight(292.7), 478.3 * k, held.brake)
+		fpDrivePedal("gas", dRight(185), 455 * k, held.gas)
+		fpDriveButton("handbrake", "btn_handbrake", dRight(202.8), 409.2 * k, held.handbrake)
+		fpDriveButton("horn", "btn_horn", dRight(126), 387.5 * k, held.horn)
+		fpDriveButton("lights", "btn_lights", dRight(51.2), 356.7 * k, held.lights)
+		fpDriveButton("camera", "btn_camera", dRight(65), 420.5 * k, held.camera)
+		fpDriveButton("engine", "btn_engine", dRight(140), 249.5 * k, held.engine, not info.engineCtl, info.engine and 1 or 0.6)
+		fpDriveButton("up", "btn_plus", dRight(47.8), 500 * k, held.up, not info.soft)
+		fpDriveButton("down", "btn_minus", dRight(47.8), 577 * k, held.down, not info.soft)
 	end
 	local warn = nil
 	if info.burning then warn = "FIRE! GET OUT"
 	elseif info.health <= 0 then warn = "ENGINE DEAD" end
 	if warn ~= nil then
 		UiPush()
-			UiTranslate(UiCenter(), H * 0.3)
+			UiTranslate(UiCenter(), UiHeight() * 0.3)
 			UiAlign("center middle")
 			UiFont("font/bold.ttf", 42)
 			local blink = info.burning and (0.6 + 0.4 * math.sin(GetTime() * 12)) or 1
@@ -1006,7 +1216,9 @@ function fpPlayHud()
 			FpSetUiCapture(true)
 		end
 	end
-	if healthShown() then healthBar() end
+	-- not in a car: the driving HUD is the reference's, without the player's health
+	local vs = FpVehicle ~= nil and FpVehicle() or "none"
+	if healthShown() and vs ~= "driving" and vs ~= "riding" then healthBar() end
 	deathScreen()
 	return false
 end

@@ -55,15 +55,22 @@ for everyone.
   room codes, set under **Online server**), or ZeroTier/Tailscale (VPN code).
 - Drivable vehicles (`native/car.h`): on the test map the pickup, the front
   loader and the semi truck. Walk up, tap **DRIVE**; a chase camera sits
-  behind the car. The driving HUD (v83, `fpDriveHud` in `assets/ui/hud.lua`)
-  is laid out like phone driving games': **<** and **>** steer (bottom
-  left), the **brake** and **gas** pedals (bottom right; holding the brake
-  once stopped reverses), the **handbrake** and the **horn** above them, a
-  rev counter with the speed and gear, a damage diagram (each quarter of
-  the body and each wheel; a wheel broken off is named), **ENGINE START
-  STOP** (soft-body cars), the camera button (chase distance: normal, far,
-  close), the warning lights, and **EXIT**; dragging on the right looks
-  around. The pickup and the semi seat two: in
+  behind the car. The driving HUD (v84, `fpDriveHud` in `assets/ui/hud.lua`)
+  follows the user's reference picture, a phone driving game built on
+  BeamNG's UI. Its gauges are BeamNG's own apps drawn from their artwork
+  (`tools/make_drive_hud.py`): the rev counter with the speed, gear,
+  coolant, fuel, indicators and lights (top right), the boost gauge beside
+  it, the damage diagram under that (six body sections, wheels, brakes,
+  engine; a wheel broken off is named), the minimap (top left: the map's
+  road network, other cars, north) and the warning lights along the
+  bottom. Around them: **<** and **>** steer (bottom left), the **brake**
+  and **gas** pedals (bottom right; holding the brake once stopped
+  reverses), the brake disc (**handbrake**), the **horn**, **ENGINE START
+  STOP** (soft-body cars), lights (low, then high beam), the camera button
+  (chase distance: normal, far, close), gear **+** / **-**, the tools row
+  (recover, photo, map, repair), the indicator arrows and hazard on the
+  warning-light bar, and **EXIT** at the minimap's corner; dragging on the
+  right looks around. The pickup and the semi seat two: in
   multiplayer a second player taps **RIDE** and rides along with no
   controls; the loader seats one. The chassis stays the engine's own dynamic
   voxel body on a ray-cast suspension (spring, damper, tyre grip, engine and

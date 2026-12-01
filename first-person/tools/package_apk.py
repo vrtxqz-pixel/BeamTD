@@ -59,8 +59,11 @@ cert = x509.load_der_x509_certificate(cp.read_bytes())
 certder = cert.public_bytes(serialization.Encoding.DER)
 
 # ---- entries ---------------------------------------------------------------
-# The v4.2 .bin map importer, replaced by map mods (assets/ui/mods.lua).
-REMOVED = {'assets/ui/map_import.lua'}
+# The v4.2 .bin map importer, replaced by map mods (assets/ui/mods.lua); v83's driving HUD artwork,
+# replaced by BeamNG's apps in v84 (a base made from a Breakdown APK still carries it).
+REMOVED = {'assets/ui/map_import.lua'} | {'assets/ui/fp/drive/%s.png' % n for n in (
+    'abs', 'brake_warn', 'camera', 'chev_left', 'chev_right', 'disc', 'engine', 'exit', 'fire', 'gauge',
+    'handbrake', 'horn', 'ring', 'strip', 'wheel')}
 entries = []  # (name, data, compress)
 
 

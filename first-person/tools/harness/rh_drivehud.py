@@ -1,11 +1,15 @@
-"""The driving HUD (v83: hud.lua fpDriveHud, the shim's FpDriveControl / FpDriveInfo) in the real x86_64
-engine through the shim, with a BeamNG soft-body car: once in the driver's seat the HUD gives the shim
-its controls (steering, pedals, handbrake, horn, START / STOP, camera) and the engine's own buttons
-(JUMP, CROUCH, >> as GAS, BRAKE, STOP) are gone; then only the HUD's controls drive the car, pressed
-through the touch classifier as a finger's would be ("hudpress"): the gas pedal pulls away, the brake
-pedal slows it, START / STOP switches the engine off (the gas does nothing then) and on again, the horn
-is heard, the left button steers, the camera button moves the chase camera back. A blast beside its
-front leaves the damage diagram something to show. Frames at the phone's shape (20:9).
+"""The driving HUD (v84: hud.lua fpDriveHud after the user's reference, the shim's FpDriveControl /
+FpDriveInfo) in the real x86_64 engine through the shim, with a BeamNG soft-body car: once in the driver's
+seat the HUD gives the shim its controls (steering, pedals, handbrake, horn, START / STOP, camera, lights,
+gear + / -, the indicators and hazard on its warning-light bar, recover, photo, map, repair) and the
+engine's own buttons (JUMP, CROUCH, >> as GAS, BRAKE, STOP) are gone; then only the HUD's controls drive
+the car, pressed through the touch classifier as a finger's would be ("hudpress"): the gas pedal pulls
+away, the brake pedal slows it, START / STOP switches the engine off (the gas does nothing then) and on
+again, the horn is heard, the left button steers, the camera button moves the chase camera back. A blast
+beside its front leaves the damage diagram something to show; then the lights go low and high beam, the
+indicator and hazard blink, + / - shift by hand (the automatic leaves the gear alone), recover puts the
+dented car back on its wheels with its dents, and repair gives a new one in its place. Frames at the
+phone's shape (20:9).
   rh_drivehud.py <render_run> <shim.so> <assets> <out-dir> [car.sbc]
 <car.sbc>: tools/beam_convert.py output (not in git; no car: skipped). The car is spawned on the test
 level's clear street (x 21, z -20) facing +z, as rh_softbody.py's car 0."""
@@ -66,9 +70,21 @@ steps = [
     (321, 'hudpress brake 0'),
     (322, 'sb boomat 0 -0.7 0.4 -1.9 1.2'),
     (360, 'sb stat 0'), (360, 'sb dmg 0'),
+    # v84: lights (low, then high beam), the left indicator, hazard on and off
+    (361, 'hudpress lights 1'), (362, 'hudpress lights 0'), (363, 'hudstate'),
+    (364, 'hudpress lights 1'), (365, 'hudpress lights 0'), (366, 'hudstate'),
+    (367, 'hudpress sigleft 1'), (368, 'hudpress sigleft 0'), (369, 'hudstate'),
+    (370, 'hudpress hazard 1'), (371, 'hudpress hazard 0'), (372, 'hudstate'),
+    (373, 'hudpress hazard 1'), (374, 'hudpress hazard 0'), (375, 'hudstate'),
+    # + twice: third gear by hand, kept while standing (the automatic would go down to first)
+    (376, 'sb stat 0'), (377, 'hudpress up 1'), (378, 'hudpress up 0'), (379, 'hudpress up 1'), (380, 'hudpress up 0'),
+    (381, 'sb stat 0'), (395, 'sb stat 0'), (396, 'hudpress down 1'), (397, 'hudpress down 0'), (398, 'sb stat 0'),
+    # recover: back on its wheels with its dents; repair: a new car where it stood
+    (399, 'sb dmg 0'), (400, 'hudpress recover 1'), (401, 'hudpress recover 0'), (402, 'sb stat 0'), (430, 'sb stat 0'), (430, 'sb dmg 0'),
+    (431, 'hudpress repair 1'), (432, 'hudpress repair 0'), (460, 'sb stat 0'), (460, 'sb dmg 0'),
 ]
-shots = [110, 255, 359]
-end = 362
+shots = [110, 255, 359, 368]
+end = 462
 lines = [rel(f) + ' ' + c for f, c in steps] + [rel(f) + ' shot' for f in shots] + [rel(end) + ' end']
 d = os.path.join(out, 'drive')
 shutil.rmtree(d, ignore_errors=True)
@@ -125,7 +141,8 @@ def cam_dist(frame):
 
 check(rc == 0, 'the engine ran (exit %d)' % rc)
 ctl = dict((k, [float(v) for v in r.split(',')]) for k, r in re.findall(r' (\w+)@([-\d.,]+)', mod(84, 'hudctl')))
-check(set(ctl) >= {'left', 'right', 'gas', 'brake', 'handbrake', 'horn', 'engine', 'camera'},
+check(set(ctl) >= {'left', 'right', 'gas', 'brake', 'handbrake', 'horn', 'engine', 'camera', 'lights', 'up', 'down', 'sigleft',
+                   'sigright', 'hazard', 'recover', 'photo', 'map', 'repair'},
       "in the driver's seat the HUD gives the shim its controls: %s" % ' '.join(sorted(ctl)))
 inside = all(0 <= r[0] and r[0] + r[2] <= 1200 and 0 <= r[1] and r[1] + r[3] <= 540 for r in ctl.values())
 check(inside and ctl.get('left', [2000])[0] < 600 < ctl.get('gas', [0])[0], 'all on screen, the steering left and the pedals right')
@@ -149,13 +166,37 @@ check(s6 and s6['bent'] > 0, 'a blast beside its front dents it (for the damage 
 
 
 def dmg(frame):
-    m = re.search(r'zone ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) wheel (\d) (\d) (\d) (\d)', mod(frame, 'sb dmg 0'))
-    return ([float(v) for v in m.groups()[:4]], [int(v) for v in m.groups()[4:]]) if m else None
+    m = re.search(r'zone ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) wheel (\d) (\d) (\d) (\d) bent (\d+)', mod(frame, 'sb dmg 0'))
+    return ([float(v) for v in m.groups()[:6]], [int(v) for v in m.groups()[6:10]], int(m.group(11))) if m else None
 
 
 g0, g1 = dmg(124), dmg(360)
 check(g0 and max(g0[0]) == 0 and max(g0[1]) == 0, 'the damage diagram is clean after driving and braking: %s' % (g0,))
-check(g1 and max(g1[0]) > 0.3, 'and shows where the blast bent it: zones %s' % (g1 and g1[0]))
+check(g1 and max(g1[0]) > 0.3, 'and shows where the blast bent it (BeamNG\'s six sections): zones %s' % (g1 and g1[0]))
+
+
+def hudstate(frame):
+    m = re.search(r'lights (\d) signal (\d)', mod(frame, 'hudstate'))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+hs = [hudstate(f) for f in (363, 366, 369, 372, 375)]
+check(hs[0] and hs[1] and hs[0][0] == 1 and hs[1][0] == 2, 'the lights button: low beam, then high beam: %s' % (hs[:2],))
+check(hs[2] and hs[3] and hs[4] and hs[2][1] == 1 and hs[3][1] == 3 and hs[4][1] == 0,
+      'the bar\'s left arrow and hazard: indicator left, hazard on, off: %s' % (hs[2:],))
+g = [stat(f) for f in (376, 381, 395, 398)]
+gear = [int(re.search(r'gear (-?\d+)', mod(f, 'sb stat 0')).group(1)) if re.search(r'gear (-?\d+)', mod(f, 'sb stat 0')) else None
+        for f in (376, 381, 395, 398)]
+want = (gear[0] + 2 if gear[0] >= 1 else 2) if gear[0] is not None else None  # + from R or N selects first
+check(gear[1] is not None and gear[1] == want and gear[2] == gear[1] and gear[3] == gear[1] - 1,
+      '+ / - shift by hand and the automatic leaves the gear alone: %s' % gear)
+r0, r1, r2 = dmg(399), stat(402), dmg(430)
+s7 = stat(430)
+check(r0 and r2 and r1 and s7 and r2[2] >= r0[2] and s7['y'] > 0 and r1 is not None,
+      'recover keeps the car and its dents: %s bent before, %s after' % (r0 and r0[2], r2 and r2[2]))
+r3, s8 = dmg(460), stat(460)
+check(r3 and s8 and max(r3[0]) == 0 and r3[2] == 0 and abs(s8['x'] - s7['x']) < 3 and abs(s8['z'] - s7['z']) < 3,
+      'repair: a new car where it stood: %s' % (r3 and 'zones %s, %d bent, moved %.1f m' % (r3[0], r3[2], math.hypot(s8['x'] - s7['x'], s8['z'] - s7['z']))))
 shot_paths = [p for p in re.findall(r'render_run: saved (\S+)', log) if os.path.exists(p)]
 check(len(shot_paths) == len(shots), 'frames: %d of %d saved' % (len(shot_paths), len(shots)))
 try:

@@ -241,27 +241,52 @@ changes and a firm stop there: none. On the voxel ground nothing changes: full-l
 nothing, a 10 cm kerb at 34 km/h and the figure-eights after it bend one beam by 0.1 mm. The cars do not
 collide with their own parts (only with other cars and the world); that is unchanged.
 
-## The driving HUD (v83)
+## The driving HUD (v84: after the user's reference)
 
-`fpDriveHud` (`assets/ui/hud.lua`) draws the controls and reads the car through two shim functions:
+v84 redraws the HUD after the user's reference picture, a phone driving game built on BeamNG's UI.
+Its gauges are BeamNG's own UI apps (BeamNG.ui is MIT licensed; `BEAMNG-UI-LICENSE.txt` ships beside
+them), rendered by `tools/make_drive_hud.py`: headless Chrome loads each app's SVG and runs the app's
+own script on synthetic data, so the scale, ticks, labels, needle and icons are BeamNG's, then splits
+each gauge into a face, an overlay and the parts that move (`assets/ui/fp/drive/`, their geometry in the
+generated `assets/ui/drivehud_art.lua`). Positions are the reference's pixels (1080 x 720) scaled to the
+screen's height and kept from the edge each element sits by (`fpDriveHud` in `hud.lua`).
+
+- **Rev counter** (Tacho2), top right: a face per scale (BeamNG's: max rpm rounded to 1000, plus 1000),
+  the white band to the revs drawn from one tile turned about the centre (5 degree tiles every 4: they
+  overlap, so no seam), the red line and ticks per car over it, the needle, the speed and gear in Squada
+  One, the coolant's bar (21 states rendered by the app), the warning lamps (lights low green / high
+  blue, handbrake, ABS, indicators, fuel, temperature). The engine's own cars have no engine to read:
+  their revs and gear are estimated from the speed (a five-speed automatic, `FpDriveInfo`).
+- **Boost gauge** (Forcedinduction), -1 to 2 bar as the app scales it. The cars have no turbo: it reads
+  the intake's pressure, a closed throttle's vacuum (-0.65 bar) easing to the air's at full throttle.
+- **Damage** (DamageAppVehicleSimple) under it: the body in BeamNG's six sections (`damageMap`: thirds
+  of the car's length, left and right) coloured as the app does (`rgba(150 + d, 150 - d, 0, 0.6)`), a
+  broken-off wheel's axle and tyre red with the app's message ("Front Left Axle Broken"), a bent hub's
+  tyre orange, a dead engine red ("Engine Disabled"); parts flash as they go (0.4 s, five times) and the
+  messages show two seconds each. Shown while the car is damaged.
+- **Minimap** (Navigation), top left: BeamNG's 60 % grey panel and border, the map turned so the car
+  drives up with the car a third up from the bottom, a 50 m grid, the roads from the map's NAV1
+  (BeamNG's navigation graph, docs/BEAMNG-MAP.md) drawn three times their half-width wide and coloured by
+  drivability, other cars as the app's green dots, the north marker on the edge towards north; it zooms
+  out with speed. On the game's own levels (no roads stored) it shows the grid and the cars.
+- **Warning-light bar** (SimpleDash) along the bottom, with the reference's hazard and fog lamps.
+- **Controls** (the game's own, drawn after the reference): < > bottom left; the brake and slanted gas
+  pedals bottom right; the brake disc (handbrake), horn, ENGINE START STOP, headlights (off, low, high:
+  two warm lights ahead of the nose, a third far ahead on high beam, `carHeadlights`), camera (chase
+  distance) and the gear + / - (`sb::shiftGear`: the gearbox stays manual until the car is entered
+  again); the bar's arrows and hazard switch the indicators (a relay click per blink, `sb_audio.h`); the
+  row of tools: recover (`sb::upright`: back on its wheels where it is, dents kept), photo (everything
+  hidden but that button), map (the minimap on or off), repair (`repairDriven`: a new car of its kind
+  where it stands). EXIT is the door at the minimap's corner. Recover, repair, + / - and START / STOP
+  are for soft-body cars and dimmed in the engine's own.
+
 `FpDriveControl(name, x, y, w, h)` gives the shim each control's touch area every frame it is drawn
-(`HUD_LEFT` .. `HUD_CAMERA` in `fp_shim.cpp`; their fingers are captured like the DRIVE button's, and
-while the HUD's pedals are shown the engine's JUMP / CROUCH / >> are hidden and ignored), and
-`FpDriveInfo()` returns the car's state. For a soft-body car (`sbg::driveInfo`):
-
-- the rev counter shows the rpm as heard (the engine's sound's, rising as it catches), the gear (R, N,
-  1..), `maxRpm` and the red line at `revLimit`;
-- **ENGINE START STOP** (`gSbEngineOff`): off, the throttle does nothing and the engine falls silent;
-  on again, BeamNG's starter plays first. Entering a car starts it as before;
-- the **horn** is made in `sb_audio.h` (BeamNG's horns are FMOD events, not in the cars' files): 420 and
-  525 Hz soft-clipped, looped while held;
-- the **damage diagram** (`damageMap`, four times a second): each quarter's beams bent or broken (a
-  broken one counting three times, 12 % of the quarter's beams reads as fully damaged; the springless
-  rows marked broken from the start are not counted) and each wheel by the beams holding its hub (half
-  broken: broken off, named under the diagram).
-
-The engine's own cars show the speed, their health as the whole body's damage, and no START / STOP.
-`rh_drivehud.py` drives a car with the HUD's controls only, through the touch classifier (`hudpress`).
+(`HUD_LEFT` .. `HUD_REPAIR` in `fp_shim.cpp`; their fingers are captured like the DRIVE button's, and
+while the pedals are shown the engine's JUMP / CROUCH / >> are hidden and ignored); `FpDriveInfo()`
+returns the car's state, `FpMiniMap()` the minimap's view and `FpMapRoads(x, z, r)` the roads around.
+The player's health bar is hidden in a car (the reference has none). `rh_drivehud.py` drives a car with
+the HUD's controls only, through the touch classifier (`hudpress`); `tools/test_hud.lua` checks the
+layout's logic.
 
 ## Converting a car
 
