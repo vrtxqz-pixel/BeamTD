@@ -55,10 +55,15 @@ for everyone.
   room codes, set under **Online server**), or ZeroTier/Tailscale (VPN code).
 - Drivable vehicles (`native/car.h`): on the test map the pickup, the front
   loader and the semi truck. Walk up, tap **DRIVE**; a chase camera sits
-  behind the car. **GAS** and **BRAKE** are the pedals (holding BRAKE once
-  stopped reverses), **STOP** holds the brakes, **<** and **>** (where the
-  stick was; the stick is hidden in a car) steer, dragging on the right looks
-  around, **EXIT** steps out. The pickup and the semi seat two: in
+  behind the car. The driving HUD (v83, `fpDriveHud` in `assets/ui/hud.lua`)
+  is laid out like phone driving games': **<** and **>** steer (bottom
+  left), the **brake** and **gas** pedals (bottom right; holding the brake
+  once stopped reverses), the **handbrake** and the **horn** above them, a
+  rev counter with the speed and gear, a damage diagram (each quarter of
+  the body and each wheel; a wheel broken off is named), **ENGINE START
+  STOP** (soft-body cars), the camera button (chase distance: normal, far,
+  close), the warning lights, and **EXIT**; dragging on the right looks
+  around. The pickup and the semi seat two: in
   multiplayer a second player taps **RIDE** and rides along with no
   controls; the loader seats one. The chassis stays the engine's own dynamic
   voxel body on a ray-cast suspension (spring, damper, tyre grip, engine and

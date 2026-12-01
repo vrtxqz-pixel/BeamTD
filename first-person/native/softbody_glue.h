@@ -36,8 +36,13 @@ struct Slot {
     float lastDef;
     int lastBroken;
     float launchI;  // BeamNG's clutch launch integral (sb::launchStep)
+    // the driving HUD's damage diagram (driveInfo), worked out four times a second
+    double dmgAt;
+    float dmgZone[4];
+    int dmgWheel[4];
 };
 Slot gCars[kMaxCars];
+bool gSbEngineOff;  // the driving HUD's START / STOP: the driven car's engine switched off
 const void* gScene;
 struct Req { int cat; float x, z, fx, fz, yaw, room; };  // room: how much further the view is clear
 Req gReq[2];
@@ -267,7 +272,7 @@ inline void sounds(int i, Slot& s, float fdt, double now) {
     const sb::Def& d = *c.d;
     sba::Engine& e = sba::gEng[i];
     // the engine: on while driven (or the harness's autopilot), the starter first, catching at 0.6 s
-    bool want = s.driven || (gAuto && i == gAutoCar);
+    bool want = (s.driven && !gSbEngineOff) || (gAuto && i == gAutoCar);
     if (want && !s.engineOn) {
         s.engineOn = true;
         s.startAt = now;
@@ -539,7 +544,7 @@ inline void frame(void* phys, void* sc, float dt) {
         if (gAuto && i == gAutoCar) {
             c.throttle = gAutoT; c.steer = steerFilter(i, gAutoS, fdt); c.brake = gAutoB; c.handbrake = false;
         } else if (s.driven && now - gInputAt < 0.3) {
-            c.throttle = carHealth(c) > 0 ? gThrottle : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
+            c.throttle = carHealth(c) > 0 && !gSbEngineOff ? gThrottle : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
         } else {
             c.throttle = 0; c.steer = steerFilter(i, 0, fdt); c.brake = s.driven ? 1.0f : 0.0f; c.handbrake = true;
         }
@@ -906,6 +911,7 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
         gSbDrive = gNear;
         drv::gSeat = 0;
         gThrottle = gSteer = gBrake = 0;
+        gSbEngineOff = false;
         gFireHeld = gFirePending = false;
         learnCamSigns(cam);
         const sb::Car& c = gCars[gSbDrive].car;
@@ -930,8 +936,10 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
     if (!blocked) o_applyTouch(cam, 0, 0, false, false, false, lx, ly, dt);
     camPos(cam) = eye;
     if (camYaw(cam) != yaw0 || camPitch(cam) != pitch0) gLookAt = now;
+    if (hudDriving()) { up = hudHeld(HUD_GAS); down = hudHeld(HUD_BRAKE); fast = hudHeld(HUD_HBRAKE); }
+    if (hudTap(HUD_ENGINE) && !blocked) gSbEngineOff = !gSbEngineOff;
     if (blocked) up = down = fast = false;
-    float str = blocked ? 0.0f : (gRouter.held(BTN_RIGHT) ? 1.0f : 0.0f) - (gRouter.held(BTN_LEFT) ? 1.0f : 0.0f);
+    float str = blocked ? 0.0f : steerInput();
     // the engine calls this twice a frame (touch, then gamepad): keep what came between physics steps
     static bool accUp, accDown, accFast;
     static float accStr;
@@ -983,7 +991,7 @@ inline bool chaseCam(float dt) {
     Vec3 target = {c.origin.x, hi.y + 0.6f, c.origin.z};
     gCamTargetY = gCamDist <= 0 ? target.y : gCamTargetY + (target.y - gCamTargetY) * fminf(1.0f, fdt * 7.0f);
     target.y = gCamTargetY;
-    float want = 6.5f;
+    float want = 6.5f * kChaseScale[gChaseMode];
     Vec3 f = e_basis ? camFwd(cam) : Vec3{0, 0, 1};
     Vec3 back = {-f.x, -f.y, -f.z};
     float hit = ray(target, back, want + 0.4f);
@@ -1008,6 +1016,71 @@ inline bool vehicleState(const char** st, float* kmh, float* health) {
     *st = gSbDrive >= 0 ? "driving" : "near";
     *kmh = gSbDrive >= 0 ? fabsf(c.speed) * 3.6f : 0.0f;
     *health = carHealth(c);
+    return true;
+}
+
+// Where a car is damaged, for the driving HUD's diagram: each quarter's beams bent or broken (a broken one
+// counting three times; 12 % of a quarter's beams reads as fully damaged), and each wheel by the beams
+// holding its hub (half of them broken: broken off; any bent or broken: damaged). Quarters and wheels by
+// their place at rest about the wheels' middle (the car's frame: forward -z, left -x).
+inline void damageMap(const sb::Car& c, float zone[4], int wheel[4]) {
+    const sb::Def& d = *c.d;
+    sb::V3 mid = sb::v3(0, 0, 0);
+    int nw = d.nWheels < sb::kMaxWheels ? d.nWheels : sb::kMaxWheels;
+    for (int w = 0; w < nw; ++w) mid = mid + (c.restPos[d.wheels[w].n1] + c.restPos[d.wheels[w].n2]) * 0.5f;
+    if (nw) mid = mid * (1.0f / nw);
+    auto quarter = [&](sb::V3 p) { return (p.z > mid.z ? 2 : 0) + (p.x > mid.x ? 1 : 0); };
+    float bad[4] = {}, tot[4] = {};
+    int hubBeams[sb::kMaxWheels] = {}, hubBroken[sb::kMaxWheels] = {}, hubBent[sb::kMaxWheels] = {};
+    for (int b = 0; b < d.nBeams; ++b) {
+        if (c.broken[b] == 2) continue;  // springless rows, never part of the car (carInit)
+        const sb::BeamDef& bd = d.beams[b];
+        int q = quarter((c.restPos[bd.a] + c.restPos[bd.b]) * 0.5f);
+        tot[q] += 1;
+        bad[q] += c.broken[b] ? 3.0f : c.bent[b] ? 1.0f : 0.0f;
+        for (int w = 0; w < nw; ++w) {
+            const sb::WheelDef& wd = d.wheels[w];
+            if (bd.a != wd.n1 && bd.a != wd.n2 && bd.b != wd.n1 && bd.b != wd.n2) continue;
+            ++hubBeams[w];
+            hubBroken[w] += c.broken[b] ? 1 : 0;
+            hubBent[w] += c.bent[b] ? 1 : 0;
+        }
+    }
+    for (int q = 0; q < 4; ++q) {
+        zone[q] = tot[q] > 0 ? fminf(1.0f, bad[q] / (0.12f * tot[q])) : 0.0f;
+        wheel[q] = 0;
+    }
+    for (int w = 0; w < nw; ++w) {
+        int st = hubBroken[w] > 0 && 2 * hubBroken[w] >= hubBeams[w] ? 2 : hubBroken[w] || hubBent[w] ? 1 : 0;
+        int q = quarter((c.restPos[d.wheels[w].n1] + c.restPos[d.wheels[w].n2]) * 0.5f);
+        if (st > wheel[q]) wheel[q] = st;
+    }
+}
+
+// FpDriveInfo for the driven soft-body car: true when there is one.
+inline bool driveInfo(DriveInfo& o) {
+    if (gSbDrive < 0 || !gCars[gSbDrive].used) return false;
+    Slot& s = gCars[gSbDrive];
+    const sb::Car& c = s.car;
+    const sb::Def& d = *c.d;
+    o.kmh = fabsf(c.speed) * 3.6f;
+    const sba::Engine& e = sba::gEng[gSbDrive];
+    o.rpm = s.engineOn ? e.rpm * fminf(fmaxf(e.on, 0.0f), 1.0f) : 0.0f;  // as heard: rising as it catches
+    o.maxRpm = d.maxRpm;
+    o.redRpm = d.revLimit > 0 ? d.revLimit : d.maxRpm;
+    if (c.gear <= 1) snprintf(o.gear, sizeof o.gear, "%s", c.gear == 0 ? "R" : "N");
+    else snprintf(o.gear, sizeof o.gear, "%d", c.gear - 1);
+    o.engine = s.engineOn;
+    o.engineCtl = true;
+    o.health = carHealth(c);
+    o.handbrake = c.handbrake;
+    double now = nowSec();
+    if (now - s.dmgAt > 0.25 || now < s.dmgAt) {
+        damageMap(c, s.dmgZone, s.dmgWheel);
+        s.dmgAt = now;
+    }
+    memcpy(o.zone, s.dmgZone, sizeof o.zone);
+    memcpy(o.wheel, s.dmgWheel, sizeof o.wheel);
     return true;
 }
 
@@ -1111,6 +1184,18 @@ inline const char* debugCommand(const char* cmd) {
     } else if (!strcmp(cmd, "auto off")) {
         gAuto = false;
         snprintf(out, sizeof out, "autopilot off");
+    } else if (!strncmp(cmd, "dmg", 3)) {  // "dmg [car]": the driving HUD's damage diagram of a car
+        int ci = 0;
+        sscanf(cmd + 3, "%d", &ci);
+        if (ci >= 0 && ci < kMaxCars && gCars[ci].used) {
+            float z[4];
+            int w[4];
+            damageMap(gCars[ci].car, z, w);
+            snprintf(out, sizeof out, "dmg %d: zone %.2f %.2f %.2f %.2f wheel %d %d %d %d bent %d broken %d", ci, z[0], z[1], z[2], z[3],
+                     w[0], w[1], w[2], w[3], gCars[ci].car.beamsDeformed, gCars[ci].car.beamsBroken);
+        } else {
+            snprintf(out, sizeof out, "dmg: no car %d", ci);
+        }
     } else if (!strcmp(cmd, "enter")) {
         int ci = -1;
         for (int i = 0; i < kMaxCars; ++i) if (gCars[i].used) { ci = i; break; }

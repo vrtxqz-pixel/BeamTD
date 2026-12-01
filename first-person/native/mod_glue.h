@@ -1417,6 +1417,29 @@ inline const char* debugCommand(const char* cmd) {
             if (b.key >= 0 && b.at >= 0 && nowSec() - b.at < 0.3)
                 n += snprintf(out + n, sizeof out - n, " %s@%.0f,%.0f,%.0f,%.0f", sh::kKeys[b.key], b.r[0], b.r[1], b.r[2] - b.r[0], b.r[3] - b.r[1]);
         }
+    } else if (!strcmp(cmd, "hudctl")) {  // the driving HUD's controls shown now (window pixels)
+        int n = snprintf(out, sizeof out, "hudctl");
+        for (int i = 0; i < ::kHudCtls && n < (int)sizeof out - 48; ++i) {
+            const ::HudCtl& c = ::gHudCtl[i];
+            if (::hudShown(i)) n += snprintf(out + n, sizeof out - n, " %s@%.0f,%.0f,%.0f,%.0f", ::kHudCtlNames[i], c.r[0], c.r[1], c.r[2] - c.r[0], c.r[3] - c.r[1]);
+        }
+    } else if (!strncmp(cmd, "hudpress ", 9)) {  // a finger down (1) or up (0) on a driving HUD control's middle,
+        char k[24] = "";                           // found by the touch classifier as a real finger's would be
+        int down = 1, i = 0, b = 0;
+        sscanf(cmd + 9, "%23s %d", k, &down);
+        while (i < ::kHudCtls && strcmp(k, ::kHudCtlNames[i])) ++i;
+        if (i < ::kHudCtls && ::hudShown(i)) {
+            const ::HudCtl& c = ::gHudCtl[i];
+            b = ::classifyTouch((c.r[0] + c.r[2]) * 0.5f, (c.r[1] + c.r[3]) * 0.5f);
+            int at = ::gRouter.find(900 + i);
+            if (down && b > 0 && at < 0 && ::gRouter.n < tr::kMaxCaptured) {
+                ::gRouter.id[::gRouter.n] = 900 + i;
+                ::gRouter.button[::gRouter.n++] = b;
+                if (b >= ::BTN_HUD0 && b < ::BTN_HUD0 + ::kHudCtls) ::gHudTap[b - ::BTN_HUD0] = true;
+            }
+            if (!down && at >= 0) ::gRouter.drop(at);
+        }
+        snprintf(out, sizeof out, "hudpress %s %d: %s", k, down, b >= ::BTN_HUD0 && b < ::BTN_HUD0 + ::kHudCtls ? ::kHudCtlNames[b - ::BTN_HUD0] : "nothing there");
     } else if (!strncmp(cmd, "look ", 5)) {
         float e[3], t[3];
         if (sscanf(cmd + 5, "%f %f %f %f %f %f", e, e + 1, e + 2, t, t + 1, t + 2) == 6) {

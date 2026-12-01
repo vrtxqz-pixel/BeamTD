@@ -251,6 +251,49 @@ inline void startShots() {
     __atomic_store_n(&gQTail, t, __ATOMIC_RELEASE);
 }
 
+// ---- the horn --------------------------------------------------------------------------------------
+// BeamNG's horns are FMOD events, not in the cars' files: a two-tone horn made here (420 and 525 Hz, a
+// major third, soft-clipped for a horn's buzz; 0.2 s holds whole periods of both, so it loops cleanly),
+// played while the driving HUD's horn is held, eased in and out over a block.
+float gHornWant;  // game thread: 0, or 1 while held
+float gHornCur;   // audio thread
+double gHornPos;
+int gHornPcm = -1;
+int16_t gHornS[kRate / 5];
+inline int makeHorn() {
+    if (gHornPcm >= 0) return gHornPcm;
+    const int n = kRate / 5;
+    for (int i = 0; i < n; ++i) {
+        double t = (double)i / kRate;
+        const double w = 2 * 3.14159265358979 * t;
+        double v = tanh(2.5 * sin(420 * w)) + 0.8 * tanh(2.5 * sin(525 * w));
+        gHornS[i] = (int16_t)(v * (0.45 / 1.8) * 32767);
+    }
+    gHornPcm = addPcm("horn", gHornS, n, kRate);
+    return gHornPcm;
+}
+inline void mixHorn(int frames) {
+    float want = gHornWant;
+    int h = gHornPcm;
+    if (h < 0 || h >= gNPcm || ready(gPcm[h]) != 1 || (gHornCur < 1e-5f && want < 1e-5f)) {
+        gHornCur = 0;
+        gHornPos = 0;
+        return;
+    }
+    const Pcm& p = gPcm[h];
+    float g = gHornCur, dg = (want - g) / frames;
+    double pos = gHornPos;
+    for (int i = 0; i < frames; ++i) {
+        float v = sampleAt(p, pos) * g * 0.7f;
+        gMix[2 * i] += v;
+        gMix[2 * i + 1] += v;
+        g += dg;
+        if ((pos += 1.0) >= p.n) pos -= p.n;
+    }
+    gHornCur = want;
+    gHornPos = pos;
+}
+
 // After the engine mixed its own sounds into out (frames of stereo int16).
 // Our part (x: 1 = full scale) as is up to half scale, then saturating smoothly towards full scale:
 // a big crash stacks several voices (the Covet's 50 km/h wall crash peaked at 99.5 % alone), which
@@ -272,6 +315,7 @@ inline void mix(short* out, int frames) {
         int n = frames - at < 1024 ? frames - at : 1024;
         memset(gMix, 0, sizeof(float) * 2 * (size_t)n);
         for (Engine& e : gEng) mixEngine(e, n);
+        mixHorn(n);
         for (Voice& v : gVoice) {
             if (!v.on) continue;
             const Pcm& p = gPcm[v.pcm];
