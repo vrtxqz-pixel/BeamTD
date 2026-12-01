@@ -1456,6 +1456,9 @@ inline const char* debugCommand(const char* cmd) {
         if (!gEnabled) { gHaveSpawn = false; gVelY = 0.0f; gGrounded = false; gEye = kStand; gShake = cs::Shake(); resetHealth(); }
         gEnabled = true;
         snprintf(out, sizeof out, "first person on");
+    } else if (!strcmp(cmd, "shake")) {  // the view's shake now (radians) and whether the player is in a car
+        snprintf(out, sizeof out, "shake pitch %.5f yaw %.5f roll %.5f idle %d driving %d", gShake.outPitch, gShake.outYaw, gShake.outRoll,
+                 cs::idle(gShake) ? 1 : 0, gDriving() ? 1 : 0);
     } else if (!strcmp(cmd, "player")) {
         Vec3 f = bodyFeet();
         Vec3 c = gCam ? camPos(gCam) : Vec3{0, 0, 0};

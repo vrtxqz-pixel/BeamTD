@@ -557,11 +557,16 @@ template <class F> inline bool buildMapSurf(MapStore& st, V3 lo, V3 hi, int n, F
     return true;
 }
 
-inline bool inMapTri(const MapTri& t, V3 q) {
-    V3 v2 = q - t.a;
+// v2: the point less the triangle's corner a
+inline bool inMapTri(const MapTri& t, V3 v2) {
     float d20 = dot(v2, t.e1), d21 = dot(v2, t.e2);
     float v = (t.d11 * d20 - t.d01 * d21) * t.inv, w = (t.d00 * d21 - t.d01 * d20) * t.inv;
     return v >= -1e-4f && w >= -1e-4f && v + w <= 1.0001f;
+}
+
+// (p + sh) - a in double, then float: p relative to a car's anchor sh, a in the world.
+inline V3 offFrom(V3 p, V3 sh, V3 a) {
+    return v3((float)((double)p.x + sh.x - a.x), (float)((double)p.y + sh.y - a.y), (float)((double)p.z + sh.z - a.z));
 }
 
 // The point of triangle t nearest p (Ericson, Real-Time Collision Detection 5.1.5).
@@ -585,25 +590,55 @@ inline V3 nearestOnMapTri(const MapTri& t, V3 p) {
     return a + ab * (vb * den) + ac * (vc * den);
 }
 
+// nearestOnMapTri(t, p + sh) - (p + sh), in double (p relative to a car's anchor sh): a wheel's depth is
+// this vector's length, and in float a kilometre-wide triangle (Grid Map's ground plane) or a map far
+// from the origin put up to millimetres of rounding on it.
+inline V3 nearestOffsetMapTri(const MapTri& t, V3 p, V3 sh) {
+    struct D3 { double x, y, z; };
+    auto sub = [](D3 u, D3 v) { return D3{u.x - v.x, u.y - v.y, u.z - v.z}; };
+    auto dt3 = [](D3 u, D3 v) { return u.x * v.x + u.y * v.y + u.z * v.z; };
+    auto at = [](D3 o, D3 u, double s, D3 v, double r) { return D3{o.x + u.x * s + v.x * r, o.y + u.y * s + v.y * r, o.z + u.z * s + v.z * r}; };
+    const D3 a{t.a.x, t.a.y, t.a.z}, ab{t.e1.x, t.e1.y, t.e1.z}, ac{t.e2.x, t.e2.y, t.e2.z};
+    const D3 pp{(double)p.x + sh.x, (double)p.y + sh.y, (double)p.z + sh.z};
+    const D3 b = at(a, ab, 1, ac, 0), c = at(a, ab, 0, ac, 1);
+    D3 q;
+    D3 ap = sub(pp, a), bp = sub(pp, b), cp = sub(pp, c);
+    double d1 = dt3(ab, ap), d2 = dt3(ac, ap), d3 = dt3(ab, bp), d4 = dt3(ac, bp), d5 = dt3(ab, cp), d6 = dt3(ac, cp);
+    double vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
+    if (d1 <= 0 && d2 <= 0) q = a;
+    else if (d3 >= 0 && d4 <= d3) q = b;
+    else if (vc <= 0 && d1 >= 0 && d3 <= 0) q = at(a, ab, d1 / (d1 - d3), ac, 0);
+    else if (d6 >= 0 && d5 <= d6) q = c;
+    else if (vb <= 0 && d2 >= 0 && d6 <= 0) q = at(a, ab, 0, ac, d2 / (d2 - d6));
+    else if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) q = at(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)), ac, 0);
+    else {
+        double den = 1.0 / (va + vb + vc);
+        q = at(a, ab, vb * den, ac, vc * den);
+    }
+    return v3((float)(q.x - pp.x), (float)(q.y - pp.y), (float)(q.z - pp.z));
+}
+
 // A node's move o -> *p against the map: 0 nothing; 1 it hit a face and *p is back on it (n: the
 // face's normal on the side it came from); 2 it is under the terrain at both ends (n: up the
-// slope, *depth below it): led out by the caller at a bounded speed.
-inline int mapNode(const MapSurf& m, V3 o, V3* p, V3* n, float* depth) {
-    if (m.ground && p->y < m.terTop + 0.05f) {
+// slope, *depth below it): led out by the caller at a bounded speed. o and *p are relative to the
+// car's anchor sh; the map is in the world's frame.
+inline int mapNode(const MapSurf& m, V3 sh, V3 o, V3* p, V3* n, float* depth) {
+    const V3 pw = *p + sh, ow = o + sh;  // float is enough for the terrain's height and the bins
+    if (m.ground && pw.y < m.terTop + 0.05f) {
         float h;
         V3 tn;
-        if (m.ground(m.ctx, p->x, p->z, &h, &tn) && p->y < h) {
+        if (m.ground(m.ctx, pw.x, pw.z, &h, &tn) && pw.y < h) {
             float ho;
             V3 to;
-            bool above = !m.ground(m.ctx, o.x, o.z, &ho, &to) || o.y >= ho - 0.25f;
+            bool above = !m.ground(m.ctx, ow.x, ow.z, &ho, &to) || ow.y >= ho - 0.25f;
             *n = tn;
-            *depth = (h - p->y) * tn.y;
+            *depth = (float)(((double)h - ((double)p->y + sh.y)) * tn.y);
             if (!above) return 2;
             *p = *p + tn * (*depth + 1e-4f);
             return 1;
         }
     }
-    int b = m.bin(*p);
+    int b = m.bin(pw);
     if (b < 0 || m.start[b] == m.start[b + 1]) return 0;
     int got = 0;
     const MapTri* last = nullptr;
@@ -613,17 +648,18 @@ inline int mapNode(const MapSurf& m, V3 o, V3* p, V3* n, float* depth) {
         for (int k = m.start[b]; k < m.start[b + 1]; ++k) {
             const MapTri& t = m.tri[m.list[k]];
             if (t.terrain || &t == last) continue;
-            float so = dot(o - t.a, t.n), sp = dot(*p - t.a, t.n);
+            const V3 oa = offFrom(o, sh, t.a), pa = offFrom(*p, sh, t.a);
+            float so = dot(oa, t.n), sp = dot(pa, t.n);
             if ((so >= 0) == (sp >= 0)) continue;
             float tt = so / (so - sp);
-            if (tt >= bestT || !inMapTri(t, o + (*p - o) * tt)) continue;
+            if (tt >= bestT || !inMapTri(t, oa + (pa - oa) * tt)) continue;
             bestT = tt;
             hit = &t;
             side = so >= 0 ? 1.0f : -1.0f;
         }
         if (!hit) break;
         V3 ns = hit->n * side;
-        *p = *p + ns * (1e-4f - dot(*p - hit->a, ns));
+        *p = *p + ns * (1e-4f - dot(offFrom(*p, sh, hit->a), ns));
         *n = got ? unit(*n + ns) : ns;
         last = hit;
         got = 1;
@@ -631,9 +667,10 @@ inline int mapNode(const MapSurf& m, V3 o, V3* p, V3* n, float* depth) {
     return got;
 }
 
-// Each map triangle near a tyre (its box: ctr +- ext), once: f(the vector from ctr to its nearest point).
-template <class F> inline void mapNear(const MapSurf& m, V3 ctr, const float* ext, F f) {
-    const float cv[3] = {ctr.x, ctr.y, ctr.z};
+// Each map triangle near a tyre (its box: ctr +- ext; ctr relative to the car's anchor sh), once: f(the
+// vector from ctr to its nearest point).
+template <class F> inline void mapNear(const MapSurf& m, V3 ctr, V3 sh, const float* ext, F f) {
+    const float cv[3] = {ctr.x + sh.x, ctr.y + sh.y, ctr.z + sh.z};
     int b0[3], b1[3];
     for (int k = 0; k < 3; ++k) {
         b0[k] = (int)floorf((cv[k] - ext[k] - m.org[k]) / m.cell);
@@ -654,7 +691,7 @@ template <class F> inline void mapNear(const MapSurf& m, V3 ctr, const float* ex
                     if (t.hi[0] < cv[0] - ext[0] || t.lo[0] > cv[0] + ext[0] || t.hi[1] < cv[1] - ext[1] || t.lo[1] > cv[1] + ext[1] ||
                         t.hi[2] < cv[2] - ext[2] || t.lo[2] > cv[2] + ext[2])
                         continue;
-                    f(nearestOnMapTri(t, ctr) - ctr);
+                    f(nearestOffsetMapTri(t, ctr, sh));
                 }
             }
 }
@@ -823,6 +860,10 @@ struct Car {
     Q wQ[kMaxWheels];
     // car frame
     V3 origin = {0, 0, 0}, fwd = {0, 0, -1}, up = {0, 1, 0}, right = {1, 0, 0};
+    // x, y, z are relative to this (whole metres; 0 within kAnchorNear of the world's origin). A float
+    // 1.5 km out moves in 0.12 mm steps: a node there could not move slower than about 0.2 m/s at 3400
+    // substeps a second, and the stiff beams (a steering rack's 7 MN/m) felt each step as 800 N.
+    V3 anchor = {0, 0, 0};
     float speed = 0;          // along fwd, m/s
     int beamsBroken = 0, beamsDeformed = 0;
     float deformation = 0;    // sum of |plastic change| over beams (m)
@@ -856,8 +897,28 @@ inline void carFree(Car& c) {
     c = Car();
 }
 
-inline V3 nodeP(const Car& c, int i) { return v3(c.x[i], c.y[i], c.z[i]); }
+// A node in the world, and relative to the car's anchor (the solver's own forces use the latter).
+inline V3 nodeP(const Car& c, int i) { return v3(c.x[i] + c.anchor.x, c.y[i] + c.anchor.y, c.z[i] + c.anchor.z); }
+inline V3 nodeL(const Car& c, int i) { return v3(c.x[i], c.y[i], c.z[i]); }
 inline V3 nodeV(const Car& c, int i) { return v3(c.vx[i], c.vy[i], c.vz[i]); }
+
+// Cars within this of the world's origin keep anchor 0; one further out is anchored at its spawn
+// and anchored again once it is kAnchorFar from that (rebase).
+const float kAnchorNear = 64.0f, kAnchorFar = 128.0f;
+inline V3 anchorFor(V3 p) {
+    if (fabsf(p.x) < kAnchorNear && fabsf(p.y) < kAnchorNear && fabsf(p.z) < kAnchorNear) return v3(0, 0, 0);
+    return v3(floorf(p.x + 0.5f), floorf(p.y + 0.5f), floorf(p.z + 0.5f));
+}
+// Moves the anchor to the car when it has driven kAnchorFar from it (exact: whole metres off
+// coordinates under 2 * kAnchorFar).
+inline void rebase(Car& c) {
+    if (!c.x) return;
+    V3 o = c.origin - c.anchor;
+    if (fabsf(o.x) < kAnchorFar && fabsf(o.y) < kAnchorFar && fabsf(o.z) < kAnchorFar) return;
+    V3 na = anchorFor(c.origin), dv = na - c.anchor;
+    for (int i = 0; i < c.n; ++i) { c.x[i] -= dv.x; c.y[i] -= dv.y; c.z[i] -= dv.z; }
+    c.anchor = na;
+}
 
 // Dihedral angle of 1-2-3-4 about the 2-3 axis, signed as Blondel & Karplus (1996) define it, whose
 // gradient the torsion bars use (tools/test_softbody.cpp checks one against the other).
@@ -920,10 +981,12 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.cS = c.Lmax + d.nBeams;
     c.L0s = c.cS + d.nBeams;
     Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
+    c.anchor = anchorFor(at);
+    const V3 atL = at - c.anchor;  // exact: whole metres off a float within a factor of two
     for (int i = 0; i < d.nNodes; ++i) {
         V3 r = v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]);
         c.restPos[i] = r;
-        V3 p = at + qrot(q, r);
+        V3 p = atL + qrot(q, r);
         c.x[i] = p.x; c.y[i] = p.y; c.z[i] = p.z;
         c.mass[i] = d.nodes[i].mass;
         c.im[i] = (d.nodes[i].flags & 4) ? 0.0f : 1.0f / d.nodes[i].mass;
@@ -1057,18 +1120,18 @@ inline void updateFrame(Car& c) {
     V3 o = v3(0, 0, 0), vel = v3(0, 0, 0);
     float msum = 0;
     for (int i = 0; i < c.n; ++i) {
-        o = o + nodeP(c, i) * c.mass[i];
+        o = o + nodeL(c, i) * c.mass[i];
         vel = vel + nodeV(c, i) * c.mass[i];
         msum += c.mass[i];
     }
     o = o * (1.0f / msum);
     vel = vel * (1.0f / msum);
-    c.origin = o;
+    c.origin = o + c.anchor;
     if (d.ref[0] >= 0 && d.ref[1] >= 0 && d.ref[2] >= 0 && d.ref[3] >= 0) {
-        V3 r = nodeP(c, d.ref[0]);
-        V3 back = unit(nodeP(c, d.ref[1]) - r), left = unit(nodeP(c, d.ref[2]) - r);
+        V3 r = nodeL(c, d.ref[0]);
+        V3 back = unit(nodeL(c, d.ref[1]) - r), left = unit(nodeL(c, d.ref[2]) - r);
         V3 up = unit(cross(back, left));  // back x left = up (engine axes: back +Z, left -X)
-        if (dot(up, nodeP(c, d.ref[3]) - r) < 0) up = up * -1.0f;
+        if (dot(up, nodeL(c, d.ref[3]) - r) < 0) up = up * -1.0f;
         c.fwd = back * -1.0f;
         c.up = up;
         c.right = unit(cross(c.fwd, c.up));
@@ -1078,7 +1141,11 @@ inline void updateFrame(Car& c) {
 }
 
 // ---- one substep ------------------------------------------------------------------------------
-inline void substep(Car& c, const World& w, float dt) {
+inline void substep(Car& c, const World& world, float dt) {
+    // the voxel grid in the car's anchored frame (exact for a grid near it); the map is asked in the
+    // world's, its depths worked out in double (mapNear, mapNode)
+    World w = world;
+    w.org[0] -= c.anchor.x; w.org[1] -= c.anchor.y; w.org[2] -= c.anchor.z;
     const Def& d = *c.d;
     const int n = c.n;
     float g = w.gravity;
@@ -1166,7 +1233,7 @@ inline void substep(Car& c, const World& w, float dt) {
         float ratio = cmd >= 0 ? 1.0f + cmd * (h.outLim - 1.0f) : 1.0f + cmd * (1.0f - h.inLim);
         float L0 = c.hL0[i] * ratio;
         int a = h.a, e = h.b;
-        V3 dv = nodeP(c, e) - nodeP(c, a);
+        V3 dv = nodeL(c, e) - nodeL(c, a);
         float L = len(dv);
         if (L < 1e-6f) continue;
         V3 u = dv * (1.0f / L);
@@ -1181,7 +1248,7 @@ inline void substep(Car& c, const World& w, float dt) {
     for (int i = 0; i < d.nTors; ++i) {
         if (c.tBroken[i]) continue;
         const TorsDef& t = d.tors[i];
-        V3 p1 = nodeP(c, t.n[0]), p2 = nodeP(c, t.n[1]), p3 = nodeP(c, t.n[2]), p4 = nodeP(c, t.n[3]);
+        V3 p1 = nodeL(c, t.n[0]), p2 = nodeL(c, t.n[1]), p3 = nodeL(c, t.n[2]), p4 = nodeL(c, t.n[3]);
         V3 b1 = p2 - p1, b2 = p3 - p2, b3 = p4 - p3;
         V3 n1 = cross(b1, b2), n2 = cross(b2, b3);
         if (dot(n1, n1) < 1e-10f || dot(n2, n2) < 1e-10f || dot(b2, b2) < 1e-10f) continue;
@@ -1215,13 +1282,13 @@ inline void substep(Car& c, const World& w, float dt) {
     for (int i = 0; i < d.nSlides; ++i) {
         if (c.sBroken[i]) continue;
         const SlideDef& s = d.slides[i];
-        V3 p = nodeP(c, s.node);
+        V3 p = nodeL(c, s.node);
         int segs = s.nRail - 1 + ((s.flags & 1) ? 1 : 0);
         float bestD2 = 1e30f, bt = 0;
         int ba = -1, bb = -1;
         for (int j = 0; j < segs; ++j) {
             int a = s.rail[j], e = s.rail[(j + 1) % s.nRail];
-            V3 pa = nodeP(c, a), ab = nodeP(c, e) - pa;
+            V3 pa = nodeL(c, a), ab = nodeL(c, e) - pa;
             float l2 = dot(ab, ab);
             float t = l2 > 1e-12f ? dot(p - pa, ab) / l2 : 0.0f;
             if (t < 0 || t > 1) {
@@ -1236,7 +1303,7 @@ inline void substep(Car& c, const World& w, float dt) {
         if (ba < 0) continue;
         float dist = sqrtf(bestD2);
         if (dist <= s.tol || dist < 1e-7f) continue;
-        V3 q = nodeP(c, ba) * (1 - bt) + nodeP(c, bb) * bt;
+        V3 q = nodeL(c, ba) * (1 - bt) + nodeL(c, bb) * bt;
         V3 u = (p - q) * (1.0f / dist);
         V3 vq = nodeV(c, ba) * (1 - bt) + nodeV(c, bb) * bt;
         float vr = dot(nodeV(c, s.node) - vq, u);
@@ -1272,7 +1339,7 @@ inline void substep(Car& c, const World& w, float dt) {
     for (int i = 0; i < d.nWheels; ++i) {
         const WheelDef& wd = d.wheels[i];
         int a = wd.n1, e = wd.n2;
-        V3 p1 = nodeP(c, a), p2 = nodeP(c, e);
+        V3 p1 = nodeL(c, a), p2 = nodeL(c, e);
         V3 axis = unit(p2 - p1);
         V3 ctr = (p1 + p2) * 0.5f;
         V3 vc = (nodeV(c, a) + nodeV(c, e)) * 0.5f;
@@ -1322,7 +1389,7 @@ inline void substep(Car& c, const World& w, float dt) {
                             candidate(v3(clampf(cv[0], lx, lx + w.cell) - cv[0], clampf(cv[1], ly, ly + w.cell) - cv[1], clampf(cv[2], lz, lz + w.cell) - cv[2]));
                         }
             }
-            if (w.map) mapNear(*w.map, ctr, ext, candidate);
+            if (w.map) mapNear(*w.map, ctr, c.anchor, ext, candidate);
             if (upBest > 0) { best = upBest; nrm = upN; }
             for (int k = 0; k < nh; ++k)
                 if (dot(dirs[k], nrm) < 0.85f && pen[k] > rim) { rim = pen[k]; rimN = dirs[k]; }
@@ -1341,7 +1408,8 @@ inline void substep(Car& c, const World& w, float dt) {
         if (best > 0) {
             float kt = 1.9e5f * clampf(wd.psi / 28.0f, 0.4f, 2.0f), ct = 1600.0f;
             // The world can change under a wheel between frames (a carved hole, debris, a wall it was
-            // pushed into): a 10 cm jump in one substep must not read as a 300 m/s compression.
+            // pushed into): a 10 cm jump in one substep must not read as a 300 m/s compression. (Its
+            // depth must be exact for this rate: see Car::anchor and nearestOffsetMapTri.)
             float penRate = clampf((best - c.wPrevPen[i]) / dt, -6.0f, 6.0f);
             float Fn = fminf(kt * best + ct * penRate, 6.0e4f);
             if (Fn < 0) Fn = 0;
@@ -1450,7 +1518,7 @@ inline void substep(Car& c, const World& w, float dt) {
                 if (vn < 0) {
                     if (-vn > 4.0f && c.nImpacts < kMaxImpacts) {
                         Impact& ip = c.impacts[c.nImpacts++];
-                        ip.at = v3(nx, ny, nz); ip.normal = nrmv; ip.speed = -vn; ip.mass = c.mass[i]; ip.who = who;
+                        ip.at = v3(nx, ny, nz) + c.anchor; ip.normal = nrmv; ip.speed = -vn; ip.mass = c.mass[i]; ip.who = who;
                         ip.carIn = -dot(c.vel, nrmv);
                     }
                     if (-vn > c.maxImpact) c.maxImpact = -vn;
@@ -1481,14 +1549,14 @@ inline void substep(Car& c, const World& w, float dt) {
         if ((d.nodes[i].flags & 1) && w.map) {
             V3 p = v3(nx, ny, nz), nrmv = v3(0, 1, 0);
             float depth = 0;
-            int how = mapNode(*w.map, v3(ox, oy, oz), &p, &nrmv, &depth);
+            int how = mapNode(*w.map, c.anchor, v3(ox, oy, oz), &p, &nrmv, &depth);
             if (how == 1) {
                 nx = p.x; ny = p.y; nz = p.z;
                 float vn = vxn * nrmv.x + vyn * nrmv.y + vzn * nrmv.z;
                 if (vn < 0) {
                     if (-vn > 4.0f && c.nImpacts < kMaxImpacts) {
                         Impact& ip = c.impacts[c.nImpacts++];
-                        ip.at = p; ip.normal = nrmv; ip.speed = -vn; ip.mass = c.mass[i]; ip.who = kWhoMap;
+                        ip.at = p + c.anchor; ip.normal = nrmv; ip.speed = -vn; ip.mass = c.mass[i]; ip.who = kWhoMap;
                         ip.carIn = -dot(c.vel, nrmv);
                     }
                     if (-vn > c.maxImpact) c.maxImpact = -vn;
@@ -1583,6 +1651,7 @@ inline void step(Car& c, const World& w, float dt) {
     bool input;
     if (!stepBegin(c, dt, &input)) return;
     c.asleep = false;
+    rebase(c);
     float h = 1.0f / c.d->rate;
     int steps = substepsFor(c, dt, h);
     float throttle = throttleIn(c);
@@ -1778,6 +1847,7 @@ inline void stepTogether(Car* const* cars, const World* const* worlds, int n, fl
         if (!live[i]) continue;
         Car& c = *cars[i];
         c.asleep = false;  // a parked car another drives into wakes
+        rebase(c);
         c.acc = cars[clock]->acc;
         c.timeScale = cars[clock]->timeScale;
         thr[i] = throttleIn(c);
@@ -2033,7 +2103,7 @@ inline int renderNodeCount(const Def& d) { return d.nNodes + 3 * d.nWheels; }
 inline void renderNodes(const Car& c, float* out) {
     const Def& d = *c.d;
     for (int i = 0; i < c.n; ++i) {
-        out[4 * i] = c.x[i]; out[4 * i + 1] = c.y[i]; out[4 * i + 2] = c.z[i]; out[4 * i + 3] = 1.0f;
+        out[4 * i] = c.x[i] + c.anchor.x; out[4 * i + 1] = c.y[i] + c.anchor.y; out[4 * i + 2] = c.z[i] + c.anchor.z; out[4 * i + 3] = 1.0f;
     }
     for (int i = 0; i < d.nWheels; ++i) {
         const WheelDef& wd = d.wheels[i];
@@ -2083,6 +2153,8 @@ inline void bounds(const Car& c, V3* lo, V3* hi) {
         lo->x = fminf(lo->x, c.x[i]); lo->y = fminf(lo->y, c.y[i]); lo->z = fminf(lo->z, c.z[i]);
         hi->x = fmaxf(hi->x, c.x[i]); hi->y = fmaxf(hi->y, c.y[i]); hi->z = fmaxf(hi->z, c.z[i]);
     }
+    *lo = *lo + c.anchor;
+    *hi = *hi + c.anchor;
 }
 
 }  // namespace sb

@@ -32,7 +32,8 @@ for everyone.
 - Weapons lit from the rendered scene (GLES 3; fixed light on GLES 2),
   optional depth of field, engine muzzle lights and smoke.
 - Camera shake: walking sway (mostly roll), a kick per weapon, distance-scaled
-  explosion rumble (`native/camera_shake.h`, applied by hooking `Camera::view`).
+  explosion rumble (`native/camera_shake.h`, applied by hooking `Camera::view`);
+  none while in a car (driving or riding: the sway followed the car's speed).
 - Health 100 (single player and PVP games; a multiplayer game with PVP off has
   no damage and no health display), fall damage, distance falloff for bullets, explosion damage; red
   overlay-blend hurt effect up to 70 %, death fade to black with the killer's

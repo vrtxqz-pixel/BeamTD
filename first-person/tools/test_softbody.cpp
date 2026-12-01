@@ -203,8 +203,8 @@ static void buildBox(Blob& b, sb::Def& d, float deform) {
     }
 }
 
-static float minY(const sb::Car& c) { float m = 1e30f; for (int i = 0; i < c.n; ++i) m = fminf(m, c.y[i]); return m; }
-static float minZ(const sb::Car& c) { float m = 1e30f; for (int i = 0; i < c.n; ++i) m = fminf(m, c.z[i]); return m; }
+static float minY(const sb::Car& c) { float m = 1e30f; for (int i = 0; i < c.n; ++i) m = fminf(m, sb::nodeP(c, i).y); return m; }
+static float minZ(const sb::Car& c) { float m = 1e30f; for (int i = 0; i < c.n; ++i) m = fminf(m, sb::nodeP(c, i).z); return m; }
 static float maxSpeed(const sb::Car& c) {
     float m = 0;
     for (int i = 0; i < c.n; ++i) m = fmaxf(m, sqrtf(c.vx[i] * c.vx[i] + c.vy[i] * c.vy[i] + c.vz[i] * c.vz[i]));
@@ -767,7 +767,8 @@ struct MapRun {
         const float down[3] = {0, -1, 0};
         for (int i = 0; i < c.n; ++i) {
             if (!(c.d->nodes[i].flags & 1)) continue;
-            const float o[3] = {c.x[i], c.y[i] + 1.0f, c.z[i]};
+            const sb::V3 w = sb::nodeP(c, i);
+            const float o[3] = {w.x, w.y + 1.0f, w.z};
             float t = bmap::ray(m, o, down, 1.5f);
             if (t < 1.5f) worst = fmaxf(worst, 1.0f - t);
         }
@@ -924,7 +925,7 @@ static float lowestRest(const sb::Def& d) {
     for (int k = 0; k < d.nWheels; ++k) lo = fminf(lo, d.nodes[d.wheels[k].n1].pos[1] - d.wheels[k].radius);
     return lo;
 }
-static float maxZ(const sb::Car& c) { float m = -1e30f; for (int i = 0; i < c.n; ++i) m = fmaxf(m, c.z[i]); return m; }
+static float maxZ(const sb::Car& c) { float m = -1e30f; for (int i = 0; i < c.n; ++i) m = fmaxf(m, sb::nodeP(c, i).z); return m; }
 
 static void testCollisions(const sb::Def& d) {
     printf("collision triangles: %d\n", d.nTris);

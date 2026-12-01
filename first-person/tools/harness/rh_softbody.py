@@ -57,6 +57,7 @@ script = lines([
     (77, 'sb enter'),
     (78, 'sb drive 1 0 0'),
     (92, 'sb audio 20'), (124, 'sb audio 20'),       # the engine as heard while it pulls away (v77)
+    (100, 'shake'), (125, 'shake'), (165, 'shake'),  # the view in the car (v82: no shake)
     (126, 'sb stat 0'),
     (127, 'sb drive 0 0 1'),
     (157, 'sb stat 0'),
@@ -148,6 +149,9 @@ d1 = stat(log, 126, 0)
 check(d1 is not None and d1['speed'] > 15 and abs(d1['heading']) < 5 and d1['z'] > s0['z'] + 2,
       'full throttle 1.6 s: %s' % (d1 and '%.1f km/h, heading %.1f, %.1f m on' % (d1['speed'], d1['heading'], d1['z'] - s0['z'])))
 check(d1 is not None and d1['bent'] == 0, 'driving bends nothing: %s' % (d1 and d1['bent']))
+# v82: the walking sway followed the car's speed and crashes kicked the view; in a car nothing shakes it
+sh = [mod(log, f, 'shake') for f in (100, 125, 165)]
+check(all('driving 1' in s and 'idle 1' in s for s in sh), 'no camera shake in the car, pulling away and at full lock: %s' % ' | '.join(sh))
 # v77: the engine heard rising as it pulls away, not held at the rev limiter by a spinning front wheel
 h0, h1 = (re.search(r'engine0 on [\d.]+ rpm (\d+)', mod(log, f, 'sb audio')) for f in (92, 124))
 m = re.search(r'rpm (\d+)', mod(log, 126, 'sb stat 0'))

@@ -349,6 +349,7 @@ def write_level2(root):
         ('rock_a100', box, 'box_mat'), ('rock_a20', box[:2], 'box_mat'), ('colmesh_rock-1', box, 'box_mat')]), ['rock_a100', 'rock_a20']))
     open(os.path.join(art, 'matbox.dae'), 'w').write(dae([('matbox_a100', box, 'dup_mat')]))
     open(os.path.join(art, 'namebox.dae'), 'w').write(dae([('namebox_a100', box, 'byname_mat')]))
+    open(os.path.join(art, 'board.dae'), 'w').write(dae([('board_a100', box, 'sponsorboards')]))  # a newer BeamNG's material
     for name, rgb in (('box', (200, 60, 40)), ('road', (40, 40, 40)), ('byname.color', (10, 200, 10)), ('sand', (220, 200, 150)),
                       ('sanddetail', (128, 128, 128))):
         Image.new('RGBA', (8, 8), rgb + (255,)).save(os.path.join(art, name + '.png'))
@@ -357,6 +358,7 @@ def write_level2(root):
         'road_mat': {'name': 'road_mat', 'class': 'Material', 'Stages': [{'colorMap': 'levels/prefablevel/art/road.png'}]},
         # named where the level's later BeamNG had it, shipped by the level in its own folder
         'byname_mat': {'name': 'byname_mat', 'class': 'Material', 'version': 1.5, 'Stages': [{'baseColorMap': '/levels/somewhere_else/art/byname.color.png'}]},
+        'sponsors': {'name': 'sponsors', 'class': 'Material', 'Stages': [{'colorMap': 'levels/prefablevel/art/road.png'}]},  # its older equivalent
         'Sand': {'name': 'Sand', 'internalName': 'Sand', 'class': 'TerrainMaterial', 'baseColorBaseTex': 'levels/prefablevel/art/sand.png',
                  'baseColorBaseTexSize': 16, 'baseColorDetailTex': 'levels/prefablevel/art/sanddetail.png', 'baseColorDetailTexSize': 2,
                  'baseColorDetailStrength': [0.5, 0.2], 'detailDistances': [0, 0, 30, 60]},
@@ -397,6 +399,8 @@ def write_level2(root):
         {'class': 'TSStatic', '__parent': 'HiddenGroup', 'shapeName': 'levels/prefablevel/art/box.dae', 'position': [32, 30, 10]},
         {'class': 'TSStatic', 'shapeName': 'levels/prefablevel/art/matbox.dae', 'position': [-30, 30, 10]},
         {'class': 'TSStatic', 'shapeName': '/art/shapes/moved/namebox.dae', 'position': [-32, 30, 10]},
+        {'class': 'TSStatic', 'shapeName': 'levels/prefablevel/art/board.dae', 'position': [-34, 30, 10]},
+        {'class': 'DecalRoad', 'Material': 'road_mat', 'hidden': True, 'nodes': [[-12, 12, 0, 2], [12, 12, 0, 2]]},  # a layout scripts show
         {'class': 'MeshRoad', 'topMaterial': 'road_mat', 'sideMaterial': 'road_mat', 'bottomMaterial': 'road_mat',
          'nodes': [[-10, -10, 12, 4, 1, 0, 0, 1], [10, -10, 12, 4, 1, 0, 0, 1]]},
         {'class': 'MeshRoad', 'topMaterial': 'road_invisible', 'sideMaterial': 'road_invisible', 'bottomMaterial': 'road_invisible',
@@ -449,6 +453,12 @@ def test_level2(tmp):
     check('dup_mat' not in rep['materials_untextured'] and 'byname_mat' not in rep['materials_untextured'],
           'textured: the copy of dup_mat whose map is there, byname_mat by its file name (%s)' % rep['materials_untextured'])
     check('/levels/somewhere_else/art/byname.color.png' in rep['textures_found_by_file_name'], 'a colour map found by its file name is reported')
+    check(rep['materials_substituted'] == ['sponsorboards -> sponsors'] and 'sponsorboards' not in rep['materials_unknown'],
+          "a newer BeamNG's material the data lacks is drawn with its older equivalent: %s" % rep['materials_substituted'])
+    names = rep['material_names']
+    board = [i for i, nm in enumerate(names) if nm == 'sponsorboards']
+    check(board and m['materials']['tex'][board[0]] >= 0, 'and textured (material %s)' % board)
+    check(rep['skipped'].get('DecalRoad hidden') == 1 and rep['roads'] == 1, 'a hidden decal road is not drawn: %s, %d drawn' % (rep['skipped'], rep['roads']))
     check(rep['shapes_found_by_file_name'].get('/art/shapes/moved/namebox.dae', '').endswith('namebox.dae') and has_box(boxes, [31.5, 10, 29.5], [32.5, 11, 30.5]),
           'a shape found by its file name: %s' % rep['shapes_found_by_file_name'])
     tm = m['terrain']['materials'] if m['terrain'] else None
