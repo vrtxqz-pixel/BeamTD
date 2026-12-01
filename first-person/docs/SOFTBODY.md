@@ -211,6 +211,36 @@ difference is in BeamNG's closed physics core, so v80 changes ours (`substep`, `
   torn off: the Covet at Low and 50 km/h loses a low front part (17 nodes, 8.5 kg) that stays at the wall
   while the car rolls back.
 
+## Far from the origin: no damage from standing or driving (v82)
+
+On a BeamNG map the cars bent while parked and while driving and steering (Pepper Valley on the phone,
+after v81): with nothing hit, the steering rack's mounts (the Covet's 5 MN/m beams at the rack ends, 25 kN
+of beamDeform) folded by centimetres, and v80's Damage setting then left those beams weak, so every
+further turn bent them more. The cause was float precision, not the damage rule:
+
+- **Positions.** A float 1.5 km from the origin moves in 0.12 mm steps (Pepper Valley's highway, 5.6 km
+  out: 0.5 mm). At 3,400 substeps a second a node there could not move slower than about 0.2 m/s: it
+  stuck, then jumped a step, and the tie rods (7 MN/m) felt each step as about 800 N. Each car's nodes are
+  now kept relative to an anchor (`Car::anchor`, whole metres): 0 within 64 m of the origin (every voxel
+  level, every test there: unchanged), else the spawn point, moved with the car once it is 128 m away
+  (`rebase`, exact). `nodeP`, `bounds`, `origin`, impacts and the drawn nodes are in the world's frame;
+  the beams, hydros, torsion bars and rails work in the car's (`nodeL`). The voxel grid is shifted into
+  the car's frame for its substeps; the map's triangles stay in the world's, their depths worked out in
+  double (`nearestOffsetMapTri`, `mapNode`).
+- **The tyre's depth.** Its damper takes its rate from the change of the depth over a substep, so 0.1 mm
+  of rounding read as 0.4 m/s, and on Grid Map's 20 km^2 ground triangle (float nearest points: mm off)
+  as metres a second. With the anchor and the double-precision depths it is exact again. (Taking the rate
+  from the hub's velocity instead was tried: it removed the twitch a tyre gets crossing a voxel cell's
+  edge, which the crash tuning relies on; the Pessima's wreck then went 0.37 m deeper into the test wall
+  and stuck there.)
+
+Measured with a probe on the converted maps (`logs/first-person/v82/`): standing after spawn, v81 bent
+beams at 8 of 12 car-and-spot cases on Pepper Valley and Grid Map's far ground (up to 49 beams, 82 mm; at
+Pepper Valley's south highway the Covet bent 131 and broke 3); v82 none. 12 s at 60 km/h with lane
+changes and a firm stop there: none. On the voxel ground nothing changes: full-lock figure-eights bend
+nothing, a 10 cm kerb at 34 km/h and the figure-eights after it bend one beam by 0.1 mm. The cars do not
+collide with their own parts (only with other cars and the world); that is unchanged.
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the

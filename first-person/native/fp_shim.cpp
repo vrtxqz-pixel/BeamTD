@@ -2628,7 +2628,7 @@ bool (*gModView)(float* m);  // modrt::view: a mod script's camera, set in insta
 Mat4Ret h_view(const void* cam) {
     Mat4Ret r = o_view(cam);
     if (gActive && cam == gCam && gModView && gModView(r.m)) return r;
-    if (gActive && cam == gCam && !cs::idle(gShake)) cs::applyToView(gShake, r.m);
+    if (gActive && cam == gCam && !gDriving() && !cs::idle(gShake)) cs::applyToView(gShake, r.m);
     return r;
 }
 
@@ -2997,7 +2997,10 @@ void h_updateShooting(void* app, int w, int h, float fovDeg) {
         if (aim(fa)) gFocus += (fmaxf(fa.dist, 0.3f) - gFocus) * fminf(1.0f, fdt * 7.0f);
     }
     wv::update(gAnim, fdt, gSpeed, gGrounded, gLanded, gYawDelta, gPitchDelta);
-    cs::update(gShake, fdt, gAnim.walk, gAnim.bob);
+    // In a car (either kind, driving or riding) the view does not shake: the walking sway followed the
+    // car's speed (gSpeed), and its crashes, carving and blasts kicked it.
+    if (gDriving()) gShake = cs::Shake();
+    else cs::update(gShake, fdt, gAnim.walk, gAnim.bob);
     tickHealth(fdt);
     for (PendingSwing& s : gSwings) {
         if (!s.used) continue;

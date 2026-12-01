@@ -1168,7 +1168,7 @@ inline const char* debugCommand(const char* cmd) {
                              c.beamsBroken, c.deformation, c.asleep, gGridMs, gStepMs, gPoseMs, sbgl::gDrawn, sbgl::gTris, gSbDrive == ci);
             if (n > 0 && n < (int)sizeof out)
                 snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d steer %.2f carhits %d box %.2f %.2f %.2f %.2f %.2f %.2f",
-                         sqrtf(v2max), fast, c.x[fast], c.y[fast], c.z[fast], inside, c.steerState, gCarHits[ci], blo.x, blo.y, blo.z, bhi.x, bhi.y, bhi.z);
+                         sqrtf(v2max), fast, sb::nodeP(c, fast).x, sb::nodeP(c, fast).y, sb::nodeP(c, fast).z, inside, c.steerState, gCarHits[ci], blo.x, blo.y, blo.z, bhi.x, bhi.y, bhi.z);
         } else {
             snprintf(out, sizeof out, "no car %d (catalog %d)", ci, gNCat);
         }
