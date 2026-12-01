@@ -51,6 +51,10 @@ SUBSTITUTES = {'m_metal_wall_corrugate': 'corrugated_modern', 'sponsorboards': '
                'barrier_plastic': 'hr_plasticbarrier', 'm_billboardsigns_dealers': 'billboards', 'industrial_trim': 'trim_industrial',
                'm_plastic_trim': 'm_plastic_trim_01', 'm_metal_trim_01': 'ind_metal_trim'}
 PLAIN, GLOSSY = (0.02, 0.2, 0.0, 0.0), (0.6, 1.0, 0.0, 0.0)  # G-buffer material (reflectivity, shininess, metal, emissive)
+# A translucent material with an opacity map is blended as glass; only these names are also glossy. The rest
+# are ground overlays (Pepper Valley's tyre marks, dirt edges, worn asphalt, sand drifts, road lines): glossy,
+# they mirrored the sky as flat white patches on the phone.
+GLASSY = re.compile(r'glass|window|windshield', re.I)
 
 
 def e3(p):
@@ -461,8 +465,10 @@ class Out:
                     ce = True  # drawn: neither unknown nor untextured
         f = (F_GLASS if flags & br.FLAG_GLASS else 0) | (F_CUTOUT if flags & br.FLAG_CUTOUT else 0) | (F_TWO_SIDED if flags & br.FLAG_TWO_SIDED else 0)
         f |= extra
-        if f & F_DECAL and rgba is not None and rgba[..., 3].min() < 0.5:
-            f |= F_CUTOUT  # BeamNG blends a decal road by its alpha (markings, edges): the game keeps its opaque part
+        # BeamNG blends a decal road by its alpha: a translucent one with an opacity map is blended here too
+        # (dithered into the G-buffer, blended on the mesh renderer); of the others the game keeps the opaque part
+        if f & F_DECAL and not f & F_GLASS and rgba is not None and rgba[..., 3].min() < 0.5:
+            f |= F_CUTOUT
         if self.mats.info(name) is None and not ce and not extra & F_WATER:
             self.missing_tex.add(name)
         elif rgba is None and not ce and not extra & F_WATER:
@@ -470,7 +476,7 @@ class Out:
         # alpha only means something for glass and cutouts: the rest are stored as plain RGB (a
         # material's alpha of 0 read back black on some ETC2 decoders, Mesa's among them)
         ti = self.texture(rgba, opaque=not f & (F_GLASS | F_CUTOUT)) if rgba is not None else -1
-        base = GLOSSY if f & (F_GLASS | F_WATER) else PLAIN
+        base = GLOSSY if f & F_WATER or (f & F_GLASS and not f & F_DECAL and GLASSY.search(name or '')) else PLAIN
         self.materials.append((ti, f, tuple(colour), base))
         self.mat_ids[key] = len(self.materials) - 1
         return self.mat_ids[key]

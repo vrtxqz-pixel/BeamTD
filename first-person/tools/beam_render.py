@@ -113,6 +113,8 @@ def _bake(materials, name, paint, cap, opacity_maps=False):
 
     def stage_colour(st, i):
         dc = st.get('diffuseColor')
+        if opacity_maps and not (isinstance(dc, list) and dc):
+            dc = st.get('baseColorFactor')  # BeamNG 1.5's (the maps): Pepper Valley's decals and some asphalt
         dcv = np.array((list(dc) + [1, 1, 1, 1])[:3], dtype=np.float32) if isinstance(dc, list) and dc else np.ones(3, dtype=np.float32)
         if lost[i]:
             dcv = dcv * 0.3  # a missing map: a dark neutral, not the white under it
@@ -133,6 +135,11 @@ def _bake(materials, name, paint, cap, opacity_maps=False):
     alpha = np.ones((h, w), dtype=np.float32)
     pm = np.zeros((h, w), dtype=np.float32)
     opa = _resize(op, w, h)[..., 0].copy() if op is not None else None  # its first channel
+    if opa is not None:
+        try:
+            opa *= min(max(float(stages[0].get('opacityFactor', 1.0)), 0.0), 1.0)  # a decal's strength (Pepper Valley 0.44-0.85)
+        except (TypeError, ValueError):
+            pass
     for i, st in enumerate(stages):
         idf = 1.0 if st.get('instanceDiffuse') else 0.0
         if imgs[i] is None:

@@ -85,6 +85,19 @@ What it needed beyond Grid Map:
   nothing for it: Pepper Valley's corrugated sheds (`corrugated_modern`), sponsor boards (Hirochi's
   `sponsors`), concrete, plastic barriers (Hirochi's), dealer billboards and two trims; the report lists
   them (`materials_substituted`) and every material's name by index (`material_names`).
+- **Ground overlays are matte** (v83): 38 of Pepper Valley's decal road materials (tyre marks, dirt
+  edges, worn and patched asphalt, sand drifts, erosion, mud, the road lines) are translucent with an
+  opacity map, so the glass rule above made them glass, and glass is glossy: in the game's lighting they
+  mirrored the sky as flat white and blue patches across the roads and the gas station (the desktop map
+  renderer has no reflections and showed them dark). A decal road is now blended by its opacity (dithered
+  into the G-buffer like the cars' glass, blended on the mesh renderer) with the plain material, not cut
+  out at half opacity; a translucent material is glossy only when its name says glass, window or
+  windshield (Pepper Valley's `m_dirt_road` on a mesh was the other). Its stage's `baseColorFactor`
+  tints it and `opacityFactor` scales its opacity (BeamNG 1.5; both read for the maps only, the cars
+  are unchanged): the decals are 0.44-0.85 strong, and `street_asphalt1`, with no colour map, was white.
+- **20 terrain materials** (v83): the terrain shader blended 16; Pepper Valley's last four (`RLS_SAND`,
+  `rlsasphalt`, `asphalt2`, `rls_concrete`, 20,000 m^2 around the airport and the city) drew as
+  `RLS_MYMUDBOUNTY`. Now 32 (`kTerMats`, `native/bmap_gl.h`).
 
 Result (v82): 254.7 MB (`kMaxMesh` is 256 MiB), packed to a 139.3 MB `.tdmod`; 231 textures, 202
 materials, 6,162 meshes in 5,442 shapes, 725,383 instances (632,289 colliding through 243 shapes), 5,085

@@ -500,6 +500,36 @@ def test_opacity_map(tmp):
     check(rgba is not None and rgba[..., 3].min() > 0.99, "without opacity_maps (the cars) the colour map's alpha, as before")
 
 
+# ---- v83: ground overlays (Pepper Valley's tyre marks, dirt edges, lines) are blended and matte -------
+def test_decal_overlay(tmp):
+    import beam_level as BLV
+    import beam_mesh as BM
+    d = os.path.join(tmp, 'overlay')
+    os.makedirs(d)
+    Image.new('RGBA', (8, 8), (200, 200, 200, 255)).save(os.path.join(d, 'marks_b.color.png'))
+    op = Image.new('L', (8, 8), 0)
+    op.paste(255, (4, 0, 8, 8))
+    op.save(os.path.join(d, 'marks_o.data.png'))
+    stage = {'baseColorMap': 'marks_b.color.png', 'opacityMap': 'marks_o.data.png', 'baseColorFactor': [0.5, 0.5, 0.5, 0.8],
+             'opacityFactor': 0.6}
+    json.dump({'m_tread_marks': {'name': 'm_tread_marks', 'mapTo': 'm_tread_marks', 'version': 1.5, 'translucent': True,
+                                 'Stages': [stage, {}, {}, {}]},
+               'm_window_glass': {'name': 'm_window_glass', 'mapTo': 'm_window_glass', 'version': 1.5, 'translucent': True,
+                                  'Stages': [dict(stage), {}, {}, {}]}},
+              open(os.path.join(d, 'main.materials.json'), 'w'))
+    out = BLV.Out(BM.Materials([d], [tmp]), 64)
+    ti, f, _, base = out.materials[out.material('m_tread_marks', BLV.F_DECAL)]
+    check(f & BLV.F_GLASS and not f & BLV.F_CUTOUT and tuple(base) == BLV.PLAIN,
+          'a translucent decal road is blended by its opacity and matte, not glossy (it mirrored the sky white): flags %d' % f)
+    from beam_render import bake
+    rgba, _, _ = bake(out.mats, 'm_tread_marks', (1, 1, 1, 1), 64, opacity_maps=True)
+    check(abs(float(rgba[..., 0].max()) - 0.5 * 200 / 255) < 0.02 and abs(float(rgba[..., 3].max()) - 0.6) < 0.02 and rgba[..., 3].min() < 0.01,
+          "its baseColorFactor tints it and opacityFactor scales its opacity (BeamNG 1.5): colour %.2f, opacity %.2f" % (
+              rgba[..., 0].max(), rgba[..., 3].max()))
+    _, f, _, base = out.materials[out.material('m_window_glass')]
+    check(f & BLV.F_GLASS and tuple(base) == BLV.GLOSSY, 'a window (glass by its name) stays glossy')
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         got = test_level(tmp)
@@ -509,6 +539,7 @@ def main():
             test_mod(mod, data)
         test_level2(tmp)
         test_opacity_map(tmp)
+        test_decal_overlay(tmp)
     for p in sys.argv[1:]:
         test_converted(p)
     print('test_beam_level: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))

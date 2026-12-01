@@ -23,7 +23,8 @@
 namespace bmgl {
 
 const int kChunk = 64, kLods = 7;  // 64 x 64 squares a chunk; every 1st .. 64th vertex
-const int kTerMats = 16;           // terrain materials the shader blends (more: their average colour)
+const int kTerMats = 32;           // terrain materials the shader blends (Pepper Valley has 20; 16 drew its
+                                   // rlsasphalt, asphalt2 and rls_concrete as mud)
 
 
 struct View {  // the player's choices (Pause > Map), and what the last frame drew (the harness)
@@ -165,11 +166,11 @@ uniform highp usampler2D uLayer;
 uniform mediump sampler2DArray uDiff, uDet;
 uniform int uArrays, uHoles;
 uniform vec4 uTer;
-uniform vec4 uMatA[16];  // 1 / diffuse size, 1 / detail size, detail strength, 1 / detail distance
-uniform vec4 uMatC[16];  // average colour (sRGB), has a diffuse texture
+uniform vec4 uMatA[32];  // 1 / diffuse size, 1 / detail size, detail strength, 1 / detail distance
+uniform vec4 uMatC[32];  // average colour (sRGB), has a diffuse texture
 uniform vec3 uEye;
 vec3 matColour(uint m, vec2 bxy, float dist) {
-    int i = int(min(m, 15u));
+    int i = int(min(m, 31u));
     vec4 a = uMatA[i];
     vec3 c = pow(uMatC[i].rgb, vec3(2.2));
     if (uArrays != 0) {
