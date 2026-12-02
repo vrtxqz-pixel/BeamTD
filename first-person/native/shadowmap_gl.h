@@ -37,6 +37,12 @@ const int kMaxSun = 4;
 SunProg gSuns[kMaxSun];
 int gNSun = 0;
 int gUsedSun = -1;  // index into gSuns of the program the engine switched to last (onUseProgram)
+// The engine's sun pass linked without the patch (h_glShaderSource fell back to the engine's own text:
+// our fix did not compile on this GPU) reads no shadow maps; v88 notes such programs so the overlay
+// can say so instead of "4 maps to 800 m" over a picture without them.
+GLuint gPlain[kMaxSun];
+int gNPlain = 0;
+int gLastSun = 0;  // the engine's last sun-pass program: 1 patched, -1 not patched, 0 none seen
 GLuint gShaders[8];  // the patched sun shaders the engine compiled (newest last)
 int gNShaders = 0;
 // The traced ambient pass (shader_fix.h's AO fix): the screen-space AO it multiplies by, on BeamNG maps
@@ -61,10 +67,11 @@ int gLastMode = -1;
 float gMs = 0, gMsWorst = 0;  // FPS overlay: this frame's shadow-map time
 struct Stats { int cascades, draws, tris; } gStats;
 // What the FPS overlay says (FpShadowMapInfo): on, or why not.
-enum Status { ST_OFF = 0, ST_ON = 1, ST_NO_SUN_PASS = 2, ST_SUN_LOW = 3, ST_GPU = 4, ST_NO_VIEW = 5 };
+enum Status { ST_OFF = 0, ST_ON = 1, ST_NO_SUN_PASS = 2, ST_SUN_LOW = 3, ST_GPU = 4, ST_NO_VIEW = 5, ST_UNPATCHED = 6 };
 int gStatus = ST_OFF;
 int gLive = 0;    // cascades in use (3, or 4 with the far one)
 float gFar = 0;   // m: how far the shadows reach
+float gSunEl = 0;  // degrees: the sun's height above the horizon as the engine last drew it (the overlay)
 
 // ---- the engine's sun program (hooked glShaderSource / glLinkProgram) ------------------------------
 inline void remember(GLuint* list, int& n, GLuint s) {
@@ -87,6 +94,25 @@ inline int findSun(GLuint p) {
     for (int i = 0; i < gNSun; ++i)
         if (gSuns[i].p == p) return i;
     return -1;
+}
+inline int findPlain(GLuint p) {
+    for (int i = 0; i < gNPlain; ++i)
+        if (gPlain[i] == p) return i;
+    return -1;
+}
+inline void notePlain(GLuint p, bool plain) {
+    const int i = findPlain(p);
+    if (!plain) {
+        if (i >= 0) gPlain[i] = gPlain[--gNPlain];
+        return;
+    }
+    if (i >= 0) return;
+    if (gNPlain == kMaxSun) {
+        memmove(gPlain, gPlain + 1, sizeof(GLuint) * (kMaxSun - 1));
+        --gNPlain;
+    }
+    gPlain[gNPlain++] = p;
+    LOG("shadow maps: the engine's sun pass, program %u, is not patched: it reads no shadow maps", p);
 }
 inline void dropSun(int i) {
     memmove(gSuns + i, gSuns + i + 1, sizeof(SunProg) * (size_t)(gNSun - i - 1));
@@ -142,8 +168,15 @@ inline void noteLink(GLuint p) {
     }
     if (!ok || s.sm < 0 || s.misc < 0) {  // not a sun pass (or the compiler dropped the maps): nothing to set
         if (at >= 0) dropSun(at);
+        // the engine's own sun pass (its uniforms: no other pass has uLightDir, uLightLength and uNormal)
+        // linked without the patch
+        GLint linked = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &linked);
+        notePlain(p, linked && glGetUniformLocation(p, "uLightDir") >= 0 && glGetUniformLocation(p, "uLightLength") >= 0 &&
+                         glGetUniformLocation(p, "uNormal") >= 0 && glGetUniformLocation(p, "uVpInvMatrix") >= 0);
         return;
     }
+    notePlain(p, false);
     // the sampler on its own unit before the engine ever draws with it: left on unit 0 it would
     // share a unit with a 2D sampler, and GL refuses to draw with two sampler types on one unit
     GLint prev = 0;
@@ -258,10 +291,14 @@ inline void bindMaps() {
 // The engine switching to a sun program (hooked glUseProgram): noted as the one drawn with, and the
 // maps on their unit again, in case anything bound another texture there since render().
 inline void onUseProgram(GLuint p) {
-    if (!p || !gNSun) return;
+    if (!p || (!gNSun && !gNPlain)) return;
     const int i = findSun(p);
-    if (i < 0) return;
+    if (i < 0) {
+        if (findPlain(p) >= 0) gLastSun = -1;
+        return;
+    }
     gUsedSun = i;
+    gLastSun = 1;
     if (gApplied && gGpu.tex) bindMaps();
 }
 
@@ -346,12 +383,15 @@ inline void render(int mode, const float* stable, Casters casters, double (*now)
     const SunProg* sp = sunProg();
     float sun[3] = {0, 0, 0};
     if (sp && sp->lightDir >= 0) glGetUniformfv(sp->p, sp->lightDir, sun);  // last frame's sun
+    const float sl = sqrtf(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+    gSunEl = sl > 1e-6f ? asinf(fmaxf(-1.0f, fminf(1.0f, sun[1] / sl))) * 57.29578f : 0.0f;
     int why = ST_ON;
-    if (!sp) {
+    if (gLastSun < 0) {
+        why = ST_UNPATCHED;  // last frame's sun pass drew with the engine's own program: nothing reads the maps
+    } else if (!sp) {
         why = ST_NO_SUN_PASS;  // the sun pass was not patched: nothing would read the maps
     } else if (!smap::plan(gPlan, mode, stable, sun, farCap)) {
-        const float l = sqrtf(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
-        why = l > 1e-6f && sun[1] < 0.02f * l ? ST_SUN_LOW : ST_NO_VIEW;
+        why = sl > 1e-6f && sun[1] < 0.02f * sl ? ST_SUN_LOW : ST_NO_VIEW;
     } else if (!ensure(gPlan.res)) {
         why = ST_GPU;
     }

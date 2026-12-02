@@ -3494,7 +3494,6 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
     }
     bmgl::gShadowStats = bmgl::ShadowStats{0, 0, 0};
     sbgl::gDepthDrawn = 0;
-    sbgl::gContactStrength = gShadowMaps != smap::OFF && smgl::gApplied ? sbgl::kShadowStrengthMapped : sbgl::kShadowStrength;
     // the far cascade on a BeamNG map, out to its draw distance (nothing past it is drawn)
     float farCap = bmapg::g.active ? bmgl::gView.drawDist : 0.0f;
     if (gFarTest > 0) farCap = gFarTest;
@@ -3505,15 +3504,16 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
 // The harness: "shadowmaps 0|1|2" sets the mode, "shadowmaps stat" tells what the last frame drew;
 // "far m" caps the reach (0: the draw distance); "casters m" draws only some casters (1 the map's
 // terrain, 2 its instances, 4 the cars: which of them casts a shadow); "glerror" leaves a GL error pending and "lose"
-// deletes the maps behind their back (as a lost context does) - shadow maps must come back from both.
+// deletes the maps behind their back (as a lost context does) - shadow maps must come back from both;
+// "unpatch" takes the sun programs for unpatched ones (the overlay must say so).
 inline const char* debugCommand(const char* cmd) {
     static char out[320];
     if (!strcmp(cmd, "stat")) {
         snprintf(out, sizeof out,
-                 "mode %d sun %u res %d cascades %d draws %d inst %d chunks %d cars %d ms %.2f sundir %.3f %.3f %.3f maps %d far %.0f status %d known %d",
+                 "mode %d sun %u res %d cascades %d draws %d inst %d chunks %d cars %d ms %.2f sundir %.3f %.3f %.3f maps %d far %.0f status %d known %d el %.1f last %d plain %d",
                  gShadowMaps, smgl::sunProgram(), smgl::gGpu.res, smgl::gStats.cascades, bmgl::gShadowStats.draws,
                  bmgl::gShadowStats.inst, bmgl::gShadowStats.chunks, sbgl::gDepthDrawn, smgl::gMs, smgl::gPlan.sun[0], smgl::gPlan.sun[1],
-                 smgl::gPlan.sun[2], smgl::gLive, smgl::gFar, smgl::gStatus, smgl::gNSun);
+                 smgl::gPlan.sun[2], smgl::gLive, smgl::gFar, smgl::gStatus, smgl::gNSun, smgl::gSunEl, smgl::gLastSun, smgl::gNPlain);
         return out;
     }
     if (!strncmp(cmd, "far ", 4)) {
@@ -3537,21 +3537,37 @@ inline const char* debugCommand(const char* cmd) {
         snprintf(out, sizeof out, "shadow maps: their GL objects deleted behind their back");
         return out;
     }
+    if (!strcmp(cmd, "unpatch")) {  // as if the engine's sun pass had linked without the patch
+        GLint prev = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
+        while (smgl::gNSun) {
+            const GLuint p = smgl::gSuns[smgl::gNSun - 1].p;
+            glUseProgram(p);
+            glUniform4f(smgl::gSuns[smgl::gNSun - 1].misc, 0, 0, 0, 0);
+            smgl::dropSun(smgl::gNSun - 1);
+            smgl::notePlain(p, true);
+        }
+        glUseProgram((GLuint)prev);
+        smgl::gApplied = false;
+        snprintf(out, sizeof out, "shadow maps: the sun programs taken for unpatched ones (%d)", smgl::gNPlain);
+        return out;
+    }
     int m = atoi(cmd);
-    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2, stat, far m, casters m, glerror or lose";
+    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2, stat, far m, casters m, glerror, lose or unpatch";
     gShadowMaps = m;
     snprintf(out, sizeof out, "shadow maps %d", m);
     return out;
 }
 }  // namespace smapg
 // The FPS overlay's shadow-map line (hud.lua): smgl::Status, the cascades in use, how far they reach
-// (m), and the GL error or framebuffer status when the GPU refused the maps.
+// (m), the GL error or framebuffer status when the GPU refused the maps, the sun's height (degrees).
 int lua_FpShadowMapInfo(lua_State* L) {
     l_pushnumber(L, smgl::gStatus);
     l_pushnumber(L, smgl::gLive);
     l_pushnumber(L, smgl::gFar);
     l_pushnumber(L, smgl::gFailedErr);
-    return 4;
+    l_pushnumber(L, smgl::gSunEl);
+    return 5;
 }
 #include "daylight_glue.h"
 // The driven car's headlights (the HUD's button: low, then high beam), as the engine's lights for this
@@ -4444,11 +4460,12 @@ void h_glUseProgram(GLuint p) {
     o_glUseProgram(p);
     smgl::onUseProgram(p);
 }
-// (the program holding the patched sun shader gets its shadow-map uniforms: shadowmap_gl.h)
+// (the program holding the patched sun shader gets its shadow-map uniforms, and the engine's sun pass
+// linked without the patch is noted: shadowmap_gl.h)
 void h_glLinkProgram(GLuint p) {
     o_glLinkProgram(p);
     us::onLink(p);
-    if (smgl::gNShaders || smgl::gNAoShaders) smgl::noteLink(p);
+    smgl::noteLink(p);
 }
 void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (!us::draw(o_glDrawArrays, mode, first, count)) o_glDrawArrays(mode, first, count);

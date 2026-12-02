@@ -1187,9 +1187,6 @@ inline const char* debugCommand(const char* cmd) {
         gAuto = sscanf(cmd + 6, "%f %f %f %d", &gAutoT, &gAutoS, &gAutoB, &gAutoCar) >= 2;
         if (gAutoCar < 0 || gAutoCar >= kMaxCars) gAutoCar = 0;
         snprintf(out, sizeof out, "autopilot %d: car %d throttle %.2f steer %.2f brake %.2f", gAuto, gAutoCar, gAutoT, gAutoS, gAutoB);
-    } else if (!strncmp(cmd, "shadow ", 7)) {
-        sbgl::gShadowOn = atoi(cmd + 7) != 0;
-        snprintf(out, sizeof out, "contact shadow %s", sbgl::gShadowOn ? "on" : "off");
     } else if (!strncmp(cmd, "glass", 5)) {  // "glass [i]": car i's windows and lenses, gone or whole
         int i = atoi(cmd + 5);
         if (i < 0 || i >= kMaxCars || !gCars[i].used) { snprintf(out, sizeof out, "no car %d", i); return out; }

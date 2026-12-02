@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v87"
+FP_BUILD = "v88"
 
 function init()
 	villageColorSync()
@@ -361,13 +361,14 @@ function draw()
 				str = str .. "\n" .. string.format("Moving shadows: %.1f ms (worst %.0f)", p[18], p[19])
 			end
 			-- Ours (v85): the shadow maps' CPU time (shadowmap_gl.h), when they are on; v86: how far
-			-- they reach, or why they are off (FpShadowMapInfo: smgl::Status).
+			-- they reach, or why they are off (FpShadowMapInfo: smgl::Status); v88: the sun's height,
+			-- and an engine sun pass that runs without the patch.
 			if p[20] ~= nil and GetInt("options.fp.shadowmaps") > 0 then
 				local line = string.format("Shadow maps: %.1f ms (worst %.0f)", p[20], p[21])
 				if FpShadowMapInfo ~= nil then
-					local st, maps, far, err = FpShadowMapInfo()
+					local st, maps, far, err, sun = FpShadowMapInfo()
 					if st == 1 then
-						line = line .. string.format(", %d maps to %d m", maps, far)
+						line = line .. string.format(", %d maps to %d m, sun %d degrees up", maps, far, math.floor((sun or 0) + 0.5))
 					elseif st == 2 then
 						line = "Shadow maps: off (the sun pass was not found)"
 					elseif st == 3 then
@@ -376,6 +377,8 @@ function draw()
 						line = string.format("Shadow maps: off (the GPU refused them: 0x%04x)", err)
 					elseif st == 5 then
 						line = "Shadow maps: off (no camera)"
+					elseif st == 6 then
+						line = "Shadow maps: off (the sun pass is not patched on this GPU)"
 					end
 				end
 				str = str .. "\n" .. line

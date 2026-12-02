@@ -154,7 +154,8 @@ look for occluders in its voxel volume only, and a BeamNG map's volume is one vo
   and the soft-body cars. The engine's
   sun pass is patched as it compiles (`native/shader_fix.h`) to multiply the sun by four filtered
   lookups; a pixel fully in the maps' shadow skips the engine's ray march. The far cascades are redrawn
-  every second and fourth frame. The cars' contact shadow is lighter with them on (0.35, was 0.6).
+  every second and fourth frame. The cars cast their shadow through the maps alone (v88: their
+  contact shadow, a fake dark patch under them, is gone).
 - **Ambient occlusion**: with Ray tracing off the engine's own screen-space AO already darkens the
   map; with it on, its traced AO saw nothing on a BeamNG map, so the traced ambient pass is patched to
   multiply by the same screen-space AO (6 samples) while a BeamNG map is loaded.
@@ -209,6 +210,27 @@ blobs on Pepper Valley's open desert with nothing above them (Shadow maps High, 
   frame on High and 3.2 -> 5.1 ms on On (llvmpipe, relative only); the instances stay a level coarser.
   Harness (`rh_shadowmaps.py`, terrain alone, High against Off): 1.36% of the open ground darker before
   (1.78% at 1200 x 540), none after.
+
+### v88: no fake shadow under the cars; Pause > Sky checked again
+
+The phone test of v87: "it works, but the shadow mapping doesnot work with custom sky. also i noticed
+theres a fake shadow under every softbody cars, remove it".
+- **The cars' contact shadow is gone** (`softbody_gl.h`): the dark patch drawn on a plane through the
+  tyres since v72, when nothing else shadowed a car. The cars cast their shadow through the shadow maps
+  only; with Shadow maps Off they cast none. `test_softbody_gl`: nothing is drawn under the car.
+- **Pause > Sky**, not reproduced on the desktop engine again, now at the panel's own settings (its
+  default 10:00 / heading 0 / height 55, the four presets, headings 90 / 180 / 270, brightness 50% and
+  200%), on the GPU and the CPU sky paths: shadow maps on at every one ("4 maps to 800 m"). With the sun
+  in the same place (Noon, heading 0, is the level's sun) the shadows are as dark under either sky (High
+  / Off 0.65 against 0.67, linear). At the Sunrise and Sunset presets the sun stands 4 degrees up: what
+  it lights on flat ground is a seventh of the sky light, so the shadows there all but vanish (the maps
+  are on; it is the light).
+- **The overlay says more** (`hud.lua`, `FpShadowMapInfo`): on, the sun's height ("4 maps to 800 m,
+  sun 45 degrees up"); off with "the sun pass is not patched on this GPU" when the engine draws its sun
+  pass with a program that does not hold the patch (`shadowmap_gl.h` `gPlain`: `h_glShaderSource`
+  falls back to the engine's own text when the fix does not compile on a GPU, and before v88 the
+  overlay then still said "4 maps to 800 m"). Harness: `shadowmaps unpatch` takes the sun programs for
+  unpatched ones; `rh_shadowmaps.py` checks both.
 
 ## Roads for the minimap (NAV1, v84)
 
