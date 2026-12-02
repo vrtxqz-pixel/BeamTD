@@ -14,7 +14,7 @@ Converted cars and BeamNG's data are never kept in git.
 | Render mesh: vertices bound to nodes, texture stages baked to ETC2, the MSH1 section | `tools/beam_render.py` |
 | Converter: physics tables, substep rate, the mesh, the file | `tools/beam_convert.py` |
 | Simulation (engine independent): beams with plastic deformation and breaking, shocks, support beams, steering hydros, anti-roll bars, rails, tyres, automatic gearbox; car against car on BeamNG's collision triangles; rays for the player | `native/softbody.h` |
-| Drawing: the mesh bent on the GPU, into the engine's G-buffer or forward; contact shadow | `native/softbody_gl.h` |
+| Drawing: the mesh bent on the GPU, into the engine's G-buffer or forward | `native/softbody_gl.h` |
 | The game: spawning, world collision, cars run together, the player against cars, driving, camera, blasts, the draw hooks | `native/softbody_glue.h` (included by `native/fp_shim.cpp`) |
 
 - **Physics.** Symplectic Euler at the rate the converter picks for the car's stiffest mode
@@ -331,7 +331,7 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   rays; `test_softbody car.sbc out.ppm` draws the crashed mesh from the side),
   `tools/test_softbody_gl.cpp` (the renderer on headless Mesa with a synthetic car: G-buffer
   outputs, a texture, glass, a cutout, a two-sided panel from behind and a one-sided one culled,
-  bending and motion, the forward path, the contact shadow, every GL state put back; needs no
+  bending and motion, the forward path, nothing drawn under the car, every GL state put back; needs no
   BeamNG data) and `tools/harness/rh_softbody.py`
   in the real x86_64 engine on both renderers, with a third run for the collisions: the player walks
   into a parked car and stops, a car driven into the standing player shoves them, one car driven
@@ -367,9 +367,10 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   is done once a frame. A car rammed into a hole it broke can still wedge there.
 - About 4 ms of a desktop core per car per frame for the physics at 3,400 Hz; at most 3 cars.
   Drawing is 54k-80k triangles per car. Phone cost is untested.
-- The car casts only its contact shadow (it is not in the voxel shadow volume); the ground under it
-  is darkened on a plane through its tyres, so on a step or a slope's edge the patch can float or be
-  cut off. Since v76 the windows are see-through glass (before, opaque as the engine's own glass).
+- The car is not in the engine's voxel shadow volume: it casts a shadow only through the shadow maps
+  (Options > Graphics > Shadow maps). Its contact shadow, a dark patch on a plane through its tyres,
+  was removed in v88 at the user's request ("a fake shadow under every softbody car"); with shadow
+  maps Off a car casts none. Since v76 the windows are see-through glass (before, opaque as the engine's own glass).
 - Glass breaks by BeamNG's trigger ratios, so it follows the Damage setting: at Normal (v80's default) a
   50 km/h wall crash cracks the windshields of all three cars, as those ratios expect; at Low (BeamNG's
   beam values in this physics) the Covet's needs between 50 and 90 km/h. BeamNG's ratios are kept as

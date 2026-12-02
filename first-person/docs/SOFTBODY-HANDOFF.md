@@ -147,7 +147,7 @@ other, and the player walked through them; then "the steering speed too slow". P
 - Desktop: `test_softbody` passes for all three cars (settle, park, 0-80 km/h, steer, 50 km/h crash,
   the mesh whole and crumpled); `test_softbody_gl` passes on headless Mesa (G-buffer outputs, ETC2
   texture, glass, cutout, two-sided and culled one-sided panels, bending, motion, forward path,
-  contact shadow, every GL state put back).
+  nothing drawn under the car (v88: no contact shadow), every GL state put back).
 - `rh_softbody.py` in the real x86_64 engine passes for all three cars on both renderers: refused on
   clutter, spawned, settles undamaged, drawn as its BeamNG mesh (every triangle submitted) in the
   G-buffer and forward, full throttle 1.6 s (Covet 21.5 km/h, Pessima 20.1, D-Series 17.8), brakes

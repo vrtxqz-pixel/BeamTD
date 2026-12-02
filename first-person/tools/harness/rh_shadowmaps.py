@@ -214,8 +214,8 @@ dcam = (DESERT[0], DESERT[1] + 12.0, DESERT[2] - 17.0)  # 17 m short of it towar
 desert = ['+2 bmap load ' + mesh, '+3 bmap spawn', '+6 bmap view 1000 1', '+11 sky view 0 -35', '+28 sky view 0 -35']
 desert += ['+%d tp %.2f %.2f %.2f' % (f, dcam[0], dcam[1] - 1.65, dcam[2]) for f in range(8, 112)]
 lines = desert + ['+9 shadowmaps casters 1', '+9 shadowmaps 0', '+40 shot', '+41 shadowmaps 2', '+70 shadowmaps stat', '+71 shot',
-                  '+72 shadowmaps 1', '+100 shadowmaps stat', '+101 shot', '+104 end']
-rc, log5, shots5 = run('desert', level_assets(assets_off, 'off'), lines, 110)
+                  '+72 shadowmaps 1', '+100 shadowmaps stat', '+101 shot', '+102 shadowmaps unpatch', '+106 shadowmaps stat', '+108 end']
+rc, log5, shots5 = run('desert', level_assets(assets_off, 'off'), lines, 112)
 check(rc == 0 and len(shots5) == 3, 'open desert: the map runs, three frames (rc %d)' % rc)
 
 
@@ -235,5 +235,13 @@ if len(shots5) == 3:
     print('   open desert, the terrain alone casting: %.2f%% of the ground darker on High, %.2f%% on On (v86: 1.36%%, 0.07%%)' % (100 * sh, 100 * so))
     check(' status 1 ' in st and ' inst 0 ' in st and ' chunks 0 ' not in st, 'the terrain alone is drawn into the maps (%s)' % st[:60])
     check(sh < 0.004 and so < 0.004, 'the terrain casts no stray shadow on open ground, High and On (v86: dark streaks and blobs)')
+    # v88: the overlay's line - the engine draws its sun pass with the patched program, the sun's height
+    # (the level's sun: 0, 0.819, 0.574, 55 degrees); a sun pass without the patch is named, not "4 maps"
+    el = re.search(r' el (-?[\d.]+) last (-?\d+) plain (\d+)', st)
+    check(el is not None and abs(float(el.group(1)) - 55.0) < 0.5 and el.group(2) == '1' and el.group(3) == '0',
+          "the engine draws its sun pass patched; the sun's height for the overlay: %s" % (el.group(0) if el else '-'))
+    un = mod(log5, 106, 'shadowmaps stat')
+    check(' status 6 ' in un and ' last -1 ' in un and ' plain 0' not in un,
+          'a sun pass left without the patch is told apart: off, "not patched" (%s)' % un[un.find('status'):][:40])
 print('rh_shadowmaps: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)

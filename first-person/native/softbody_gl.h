@@ -363,97 +363,6 @@ inline bool visible(const float* vp, const float* lo, const float* hi) {
     return true;
 }
 
-// ---- contact shadow ----
-// The car is not in the engine's voxel shadow volume, so it casts no shadow of its own: a soft dark
-// patch on the ground plane under its tyres darkens what is below it - in the G-buffer the albedo
-// only (the engine's light then falls on darker ground), with the mesh renderer the colour.
-const char* kShadowVs = R"(#version 300 es
-precision highp float;
-uniform mat4 uVp;
-uniform vec3 uCorner[4];
-out vec2 vQ;
-void main() {
-    vQ = vec2(gl_VertexID == 1 || gl_VertexID == 3 ? 1.0 : -1.0, gl_VertexID >= 2 ? 1.0 : -1.0);
-    gl_Position = uVp * vec4(uCorner[gl_VertexID], 1.0);
-}
-)";
-const char* kShadowFs = R"(#version 300 es
-precision highp float;
-in vec2 vQ;
-uniform vec2 uInner;
-uniform float uStrength;
-layout(location=0) out vec4 outColor;
-void main() {
-    vec2 e = max(abs(vQ) - uInner, 0.0) / max(vec2(1.0) - uInner, vec2(1e-3));
-    float f = 1.0 - clamp(length(e), 0.0, 1.0);
-    outColor = vec4(vec3(1.0 - uStrength * f * f), 1.0);
-}
-)";
-struct ShadowProg { GLuint p, vao; GLint vp, corner, inner, strength; };
-ShadowProg gShadow;
-bool gShadowFailed;
-const float kShadowStrength = 0.6f, kShadowMargin = 0.35f;
-const float kShadowStrengthMapped = 0.35f;  // with shadow maps on the sun's shadow is real: the patch only darkens the contact
-float gContactStrength = kShadowStrength;   // shadowmap glue (fp_shim.cpp smapg::frame)
-bool gShadowOn = true;  // harness "sb shadow 0|1"
-
-// The patch for car c: corners (strip order) and the footprint's share of it. False when the car
-// is airborne or on its side or roof.
-inline bool shadowQuad(const sb::Car& c, float corners[12], float inner[2]) {
-    if (c.up.y < 0.5f) return false;
-    const sb::Def& d = *c.d;
-    bool ground = false;
-    float h0 = 1e30f;
-    for (int i = 0; i < d.nWheels; ++i) {
-        ground = ground || c.wContact[i];
-        sb::V3 hub = (sb::nodeP(c, d.wheels[i].n1) + sb::nodeP(c, d.wheels[i].n2)) * 0.5f;
-        h0 = fminf(h0, sb::dot(hub - c.origin, c.up) - d.wheels[i].radius);
-    }
-    if (!ground || h0 > 1e29f) return false;
-    float x0 = 1e30f, x1 = -1e30f, z0 = 1e30f, z1 = -1e30f;
-    for (int i = 0; i < c.n; ++i) {
-        sb::V3 q = sb::nodeP(c, i) - c.origin;
-        float x = sb::dot(q, c.right), z = sb::dot(q, c.fwd);
-        x0 = fminf(x0, x); x1 = fmaxf(x1, x); z0 = fminf(z0, z); z1 = fmaxf(z1, z);
-    }
-    float cx = (x0 + x1) * 0.5f, cz = (z0 + z1) * 0.5f;
-    float hx = (x1 - x0) * 0.5f + kShadowMargin, hz = (z1 - z0) * 0.5f + kShadowMargin;
-    inner[0] = 1.0f - kShadowMargin / hx;
-    inner[1] = 1.0f - kShadowMargin / hz;
-    for (int k = 0; k < 4; ++k) {
-        float sx = (k == 1 || k == 3) ? 1.0f : -1.0f, sz = k >= 2 ? 1.0f : -1.0f;
-        sb::V3 p = c.origin + c.right * (cx + sx * hx) + c.fwd * (cz + sz * hz) + c.up * (h0 + 0.03f);
-        corners[3 * k] = p.x; corners[3 * k + 1] = p.y; corners[3 * k + 2] = p.z;
-    }
-    return true;
-}
-
-inline bool shadowProgram() {
-    if (gShadow.p) return true;
-    if (gShadowFailed) return false;
-    GLuint v = compileShader(GL_VERTEX_SHADER, kShadowVs), f = compileShader(GL_FRAGMENT_SHADER, kShadowFs);
-    GLuint p = 0;
-    if (v && f) {
-        p = glCreateProgram();
-        glAttachShader(p, v);
-        glAttachShader(p, f);
-        glLinkProgram(p);
-        GLint ok = 0;
-        glGetProgramiv(p, GL_LINK_STATUS, &ok);
-        if (!ok) { glDeleteProgram(p); p = 0; }
-    }
-    if (v) glDeleteShader(v);
-    if (f) glDeleteShader(f);
-    if (!p) { gShadowFailed = true; LOG("soft-body car shadow: no program"); return false; }
-    gShadow.p = p;
-    gShadow.vp = glGetUniformLocation(p, "uVp");
-    gShadow.corner = glGetUniformLocation(p, "uCorner");
-    gShadow.inner = glGetUniformLocation(p, "uInner");
-    gShadow.strength = glGetUniformLocation(p, "uStrength");
-    glGenVertexArrays(1, &gShadow.vao);
-    return true;
-}
-
 // Every GL state the draw touches, put back afterwards.
 struct Saved {
     GLint prog, vao, abuf, unpackBuf, active, tex[2], sampler[2], align, rowLen, skipRows, skipPix, depthFunc, frontFace, cullMode;
@@ -590,7 +499,6 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
         glDrawElements(GL_TRIANGLES, (GLsizei)sm.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)(sm.first * sizeof(uint32_t)));
         gTris += (int)sm.count / 3;
     }
-    glDisable(GL_CULL_FACE);  // the contact shadow's quad has either winding
 }
 
 // A frame's drawing: begin (state saved, program and matrices set), drawSlot per car, end. vp: the
@@ -693,36 +601,6 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
         for (int i = 0; i < f.saved.nDraw; ++i) bufs[i] = (GLenum)f.saved.draw[i];
         glDrawBuffers(f.saved.nDraw, bufs);
         glDepthMask(GL_TRUE);
-    }
-    float corners[12], inner[2];
-    if (gShadowOn && shadowQuad(c, corners, inner) && shadowProgram()) {
-        // over what is drawn: multiplied into the albedo (the G-buffer's first target) or the colour
-        if (!f.forward) {
-            const GLenum first[5] = {GL_COLOR_ATTACHMENT0, GL_NONE, GL_NONE, GL_NONE, GL_NONE};
-            glDrawBuffers(f.saved.nDraw < 5 ? f.saved.nDraw : 5, first);
-        }
-        glUseProgram(gShadow.p);
-        glUniformMatrix4fv(gShadow.vp, 1, GL_FALSE, f.vp);
-        glUniform3fv(gShadow.corner, 4, corners);
-        glUniform2fv(gShadow.inner, 1, inner);
-        glUniform1f(gShadow.strength, gContactStrength);
-        glBindVertexArray(gShadow.vao);
-        glDepthMask(GL_FALSE);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(-1.0f, -2.0f);
-        glEnable(GL_BLEND);
-        glBlendEquation(GL_FUNC_ADD);
-        glBlendFunc(GL_DST_COLOR, GL_ZERO);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glDisable(GL_BLEND);
-        glDisable(GL_POLYGON_OFFSET_FILL);
-        glDepthMask(GL_TRUE);
-        if (!f.forward) {
-            GLenum bufs[8];
-            for (int i = 0; i < f.saved.nDraw; ++i) bufs[i] = (GLenum)f.saved.draw[i];
-            glDrawBuffers(f.saved.nDraw, bufs);
-        }
-        glUseProgram(f.pr->p);
     }
 }
 inline void end(Frame& f) { f.saved.restore(); }

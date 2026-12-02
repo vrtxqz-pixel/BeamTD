@@ -106,7 +106,7 @@ int main() {
     sb::WheelDef wheel = {};
     wheel.n1 = 0; wheel.n2 = 1; wheel.radius = 0.3f;
     d.wheels = &wheel;
-    d.nWheels = 1;  // on the ground: the contact shadow is drawn
+    d.nWheels = 1;  // on the ground (where v87 drew its contact shadow)
     d.nTex = 1; d.nMat = 6; d.nVert = (int)gV.size(); d.nIdx = (int)gI.size(); d.nSub = 6;
     sb::MeshTex tex = {};
     tex.w = tex.h = 4; tex.format = (int)sb::kEtc2Srgba; tex.levels = 3;
@@ -182,17 +182,15 @@ int main() {
     CHECK(glGetError() == GL_NO_ERROR, "no GL error");
     CHECK(sbgl::gDrawn == 1 && sbgl::gTris == 12, "drawn: %d cars, %d triangles", sbgl::gDrawn, sbgl::gTris);
     {
-        // the contact shadow: a patch at the tyres' ground plane (y -1.27) under the car, z -6.35..-4.65
+        // no contact shadow (removed in v88 at the user's request: "a fake shadow under every softbody
+        // car"): the ground plane under the car (y -1.27, where v87 drew a patch at 40%) stays as cleared
         unsigned char q[4];
         int sx, sy;
         win(vp, 0.0f, -1.27f, -5.5f, &sx, &sy);
         px(gb, 0, sx, sy, q);
-        CHECK(near3(q, 102, 102, 102, 6), "contact shadow darkens the albedo under the car to 40%%: %d %d %d", q[0], q[1], q[2]);
+        CHECK(near3(q, 255, 255, 255, 0), "no fake shadow under the car (albedo untouched): %d %d %d", q[0], q[1], q[2]);
         px(gb, 3, sx, sy, q);
-        CHECK(near3(q, 255, 255, 255, 0), "and nothing else (normal target untouched): %d %d %d", q[0], q[1], q[2]);
-        win(vp, 1.8f, -1.27f, -5.5f, &sx, &sy);
-        px(gb, 0, sx, sy, q);
-        CHECK(near3(q, 255, 255, 255, 0), "it fades out beyond the car: %d %d %d", q[0], q[1], q[2]);
+        CHECK(near3(q, 255, 255, 255, 0), "and nothing else there (normal target untouched): %d %d %d", q[0], q[1], q[2]);
     }
     after.save();
     if (memcmp(&before, &after, sizeof before)) {
