@@ -393,6 +393,8 @@ struct ShadowProg { GLuint p, vao; GLint vp, corner, inner, strength; };
 ShadowProg gShadow;
 bool gShadowFailed;
 const float kShadowStrength = 0.6f, kShadowMargin = 0.35f;
+const float kShadowStrengthMapped = 0.35f;  // with shadow maps on the sun's shadow is real: the patch only darkens the contact
+float gContactStrength = kShadowStrength;   // shadowmap glue (fp_shim.cpp smapg::frame)
 bool gShadowOn = true;  // harness "sb shadow 0|1"
 
 // The patch for car c: corners (strip order) and the footprint's share of it. False when the car
@@ -703,7 +705,7 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
         glUniformMatrix4fv(gShadow.vp, 1, GL_FALSE, f.vp);
         glUniform3fv(gShadow.corner, 4, corners);
         glUniform2fv(gShadow.inner, 1, inner);
-        glUniform1f(gShadow.strength, kShadowStrength);
+        glUniform1f(gShadow.strength, gContactStrength);
         glBindVertexArray(gShadow.vao);
         glDepthMask(GL_FALSE);
         glEnable(GL_POLYGON_OFFSET_FILL);
@@ -724,5 +726,55 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
     }
 }
 inline void end(Frame& f) { f.saved.restore(); }
+
+// ---- shadow maps (shadowmap_gl.h): a car as a caster, depth only -----------------------------------
+const char* kDepthFs = "#version 300 es\nprecision highp float;\nvoid main() {}\n";
+Prog gDepth;
+bool gDepthFailed;
+int gDepthDrawn;  // cars drawn into shadow-map cascades this frame (harness "shadowmaps stat")
+
+// Car c (slot ci, definition di) into a shadow-map cascade, its depth target bound and the state set:
+// its nodes as this frame draws them (carNodes is once a frame, so the G-buffer pass finds them
+// done), its opaque submeshes; glass lets the sun through.
+inline void drawDepth(const float* lightVp, int ci, int di, const sb::Def& d, const sb::Car& c, unsigned frame) {
+    if (ci < 0 || ci >= kMaxCarsGl || !defReady(di, d)) return;
+    if (!gDepth.p) {
+        if (gDepthFailed) return;
+        if (!makeProg(gDepth, kDepthFs)) {
+            gDepthFailed = true;
+            LOG("soft-body cars: no shadow-map program, they cast no shadow maps");
+            return;
+        }
+    }
+    DefGl& dg = gDef[di];
+    if (!dg.graphTried) {
+        dg.graphTried = true;
+        if (!sbs::graphBuild(dg.graph, d)) LOG("soft-body car %s: no softer crash creases (no reference nodes or out of memory)", d.name);
+    }
+    if (!carNodes(ci, c, frame, dg.graph.ok ? &dg.graph : nullptr)) return;
+    sb::V3 lo, hi;
+    sb::bounds(c, &lo, &hi);
+    const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};
+    if (!visible(lightVp, l, h)) return;
+    const CarGl& cg = gCar[ci];
+    glUseProgram(gDepth.p);
+    glUniformMatrix4fv(gDepth.vp, 1, GL_FALSE, lightVp);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, cg.nodes);
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(gDepth.nodes, 1);
+    glUniform1i(gDepth.nodeW, kNodeW);
+    glUniform1i(gDepth.nodeRows, cg.rows);
+    glBindVertexArray(dg.vao);
+    glDisable(GL_CULL_FACE);
+    ++gDepthDrawn;
+    for (int s = 0; s < d.nSub; ++s) {
+        const sb::SubMesh& sm = d.subs[s];
+        const int mi = sb::matNow(d, c, (int)sm.mat);
+        if (mi < 0 || (d.mats[mi].flags & sb::MAT_GLASS)) continue;
+        glDrawElements(GL_TRIANGLES, (GLsizei)sm.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)(sm.first * sizeof(uint32_t)));
+    }
+    glBindVertexArray(0);
+}
 
 }  // namespace sbgl

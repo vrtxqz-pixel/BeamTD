@@ -198,7 +198,7 @@ double nowSec() {
 // largest of the last 2 s. Timed code runs on the main thread; the contact
 // counters are also written by physics workers, so they are atomics.
 struct Perf {
-    enum { PHYS, BREAK, PARTICLES, PARTICLE_DRAW, WORLD_DRAW, SHADOWS, SLOTS };  // SHADOWS: shadow_motion.h batches
+    enum { PHYS, BREAK, PARTICLES, PARTICLE_DRAW, WORLD_DRAW, SHADOWS, SHADOWMAPS, SLOTS };  // SHADOWS: shadow_motion.h batches; SHADOWMAPS: shadowmap_gl.h
     float cur[SLOTS], last[SLOTS], worst[SLOTS], worstNext[SLOTS];
     float frameMs, frameMax, frameMaxNext;
     double lastSwap, windowStart;
@@ -1240,6 +1240,10 @@ namespace bmapg {
 inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
 inline void drawForward(const void* vp, const void* light);
 }  // namespace bmapg
+// native/shadowmap_gl.h through smapg (further down, after softbody_glue.h)
+namespace smapg {
+inline void frame(const void* cam, int w, int h, float fov, const void* stable);
+}  // namespace smapg
 // native/daylight_glue.h: the time of day, every frame at the swap
 namespace sky {
 inline void frame();
@@ -2553,6 +2557,9 @@ VoxelRenderFn o_voxelRender;
 long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a, const float* b, unsigned c,
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
+    smapg::frame(cam, w, h, fov, m0);  // the sun's shadow maps first: before anything of this frame's G-buffer
+    gPerf.addMs(Perf::SHADOWMAPS, t0);
+    t0 = nowSec();
     long ret = o_voxelRender(r, cam, w, h, fov, a, b, c, d, m0, m1, cull);
     bmapg::drawDeferred(cam, w, h, fov, m0, m1);  // a BeamNG map into the G-buffer, lit with the world
     sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
@@ -3098,6 +3105,12 @@ int lua_FpIsActive(lua_State* L) { l_pushboolean(L, gActive); return 1; }
 int lua_FpSetDof(lua_State* L) { gDof = l_toboolean(L, 1) != 0; return 0; }
 int lua_FpSetUpscale(lua_State* L) { us::gS.enabled = l_toboolean(L, 1) != 0; return 0; }
 int lua_FpSetMovingShadows(lua_State* L) { gMovingShadows = (int)l_tonumber(L, 1); return 0; }
+extern int gShadowMaps;
+int lua_FpSetShadowMaps(lua_State* L) {
+    const int m = (int)l_tonumber(L, 1);
+    gShadowMaps = m >= 0 && m <= 2 ? m : 0;
+    return 0;
+}
 // The desktop harness (tools/harness/render_run.cpp, RH_UPSCALE) switches it without the HUD.
 extern "C" __attribute__((visibility("default"))) void fp_set_upscale(int on) { us::gS.enabled = on != 0; }
 // ... and reads the SceneData physics runs on (lights, bodies) for its checks.
@@ -3111,7 +3124,8 @@ int lua_FpGetPerf(lua_State* L) {
     l_pushnumber(L, p.rawShown); l_pushnumber(L, p.keptShown);
     l_pushnumber(L, p.hitsShown); l_pushnumber(L, p.hitsKeptShown); l_pushnumber(L, p.hitsSkippedShown);
     l_pushnumber(L, p.last[Perf::SHADOWS]); l_pushnumber(L, p.worst[Perf::SHADOWS]);  // appended: older HUDs read the rest by position
-    return 7 + 2 * Perf::SHADOWS + 2;
+    l_pushnumber(L, p.last[Perf::SHADOWMAPS]); l_pushnumber(L, p.worst[Perf::SHADOWMAPS]);  // v85
+    return 7 + 2 * Perf::SHADOWS + 4;
 }
 int lua_FpSetTool(lua_State* L) {
     int t = (int)l_tonumber(L, 1);
@@ -3454,6 +3468,51 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
 }
 #include "bmap_glue.h"
 #include "softbody_glue.h"
+#include "shadowmap_gl.h"
+
+// ---- shadow maps (native/shadowmap_gl.h): Options > Graphics > Shadow maps -------------------------
+int gShadowMaps = smap::OFF;  // FpSetShadowMaps: Off (0, default), On (1), High (2)
+namespace smapg {
+inline double now() { return nowSec(); }
+inline void casters(const float* lightVp, const float* eye, int) {
+    if (bmapg::g.active) bmgl::drawShadow(bmapg::g.map, lightVp, eye);
+    sbg::drawShadowCasters(lightVp);
+}
+unsigned gLastSwap = ~0u;
+// At the start of VoxelRenderer::render (the G-buffer bound): once a drawn frame.
+inline void frame(const void* cam, int w, int h, float fov, const void* stable) {
+    if (gLastSwap == gSwaps || !stable) return;
+    GLint fb = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    if (!fb) return;  // not the deferred renderer's G-buffer
+    gLastSwap = gSwaps;
+    if (smgl::gAo.p) {
+        const Mat4Ret vp = h_viewProj(cam, w, h, fov);
+        smgl::setAo(bmapg::g.active, vp.m);
+    }
+    bmgl::gShadowStats = bmgl::ShadowStats{0, 0, 0};
+    sbgl::gDepthDrawn = 0;
+    sbgl::gContactStrength = gShadowMaps != smap::OFF && smgl::gSun.p ? sbgl::kShadowStrengthMapped : sbgl::kShadowStrength;
+    pthread_mutex_lock(&bmapg::gLock);
+    smgl::render(gShadowMaps, (const float*)stable, casters, now);
+    pthread_mutex_unlock(&bmapg::gLock);
+}
+// The harness: "shadowmaps 0|1|2" sets the mode, "shadowmaps stat" tells what the last frame drew.
+inline const char* debugCommand(const char* cmd) {
+    static char out[256];
+    if (!strcmp(cmd, "stat")) {
+        snprintf(out, sizeof out, "mode %d sun %u res %d cascades %d draws %d inst %d chunks %d cars %d ms %.2f sundir %.3f %.3f %.3f",
+                 gShadowMaps, smgl::gSun.p, smgl::gGpu.res, smgl::gStats.cascades, bmgl::gShadowStats.draws,
+                 bmgl::gShadowStats.inst, bmgl::gShadowStats.chunks, sbgl::gDepthDrawn, smgl::gMs, smgl::gPlan.sun[0], smgl::gPlan.sun[1], smgl::gPlan.sun[2]);
+        return out;
+    }
+    int m = atoi(cmd);
+    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2 or stat";
+    gShadowMaps = m;
+    snprintf(out, sizeof out, "shadow maps %d", m);
+    return out;
+}
+}  // namespace smapg
 #include "daylight_glue.h"
 // The driven car's headlights (the HUD's button: low, then high beam), as the engine's lights for this
 // frame: two warm lamps a little ahead of its nose, and on high beam a third further down the road.
@@ -3497,6 +3556,7 @@ void modWeather(float snow, const char* id);  // FpModWeather, further down
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
     if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
+    if (!strncmp(cmd, "shadowmaps ", 11)) return smapg::debugCommand(cmd + 11);
     if (!strncmp(cmd, "modplay", 7) && (!cmd[7] || cmd[7] == ' ')) {
         static char out[700];
         modWeather(0, cmd[7] ? cmd + 8 : "");
@@ -4263,6 +4323,7 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetDof", lua_FpSetDof);
     reg(L, "FpSetUpscale", lua_FpSetUpscale);
     reg(L, "FpSetMovingShadows", lua_FpSetMovingShadows);
+    reg(L, "FpSetShadowMaps", lua_FpSetShadowMaps);
     reg(L, "FpSetSky", lua_FpSetSky);
     reg(L, "FpSky", lua_FpSky);
     reg(L, "FpMapView", bmapg::luaGet);
@@ -4337,8 +4398,17 @@ void h_adUpdate(void* self, void* reg, double dt) {
 void (*o_glUseProgram)(GLuint);
 void (*o_glLinkProgram)(GLuint);
 void (*o_glDrawArrays)(GLenum, GLint, GLsizei);
-void h_glUseProgram(GLuint p) { us::onUseProgram(p); o_glUseProgram(p); }
-void h_glLinkProgram(GLuint p) { o_glLinkProgram(p); us::onLink(p); }
+void h_glUseProgram(GLuint p) {
+    us::onUseProgram(p);
+    o_glUseProgram(p);
+    smgl::onUseProgram(p);
+}
+// (the program holding the patched sun shader gets its shadow-map uniforms: shadowmap_gl.h)
+void h_glLinkProgram(GLuint p) {
+    o_glLinkProgram(p);
+    us::onLink(p);
+    if (smgl::gNShaders || smgl::gNAoShaders) smgl::noteLink(p);
+}
 void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (!us::draw(o_glDrawArrays, mode, first, count)) o_glDrawArrays(mode, first, count);
 }
@@ -4346,12 +4416,37 @@ void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 // ---- the engine's shaders corrected as they compile (native/shader_fix.h) ----
 void (*o_glShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*);
 void h_glShaderSource(GLuint s, GLsizei n, const GLchar* const* str, const GLint* len) {
-    if (char* fixed = sfix::patchParts(n, str, len)) {
+    sfix::Which which = sfix::NONE;
+    if (char* fixed = sfix::patchParts(n, str, len, &which)) {
+        // a fix that does not compile here falls back to the engine's own text (a GPU's compiler
+        // refusing it must not cost the pass); the check compiles it once in a scratch shader
+        GLint type = 0, ok = 0;
+        glGetShaderiv(s, GL_SHADER_TYPE, &type);
+        GLuint probe = type ? glCreateShader((GLenum)type) : 0;
         const GLchar* one = fixed;
-        o_glShaderSource(s, 1, &one, nullptr);
+        if (probe) {
+            glShaderSource(probe, 1, &one, nullptr);
+            glCompileShader(probe);
+            glGetShaderiv(probe, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+                char log[512] = "";
+                glGetShaderInfoLog(probe, sizeof log, nullptr, log);
+                LOG("shader %u: our fix does not compile on this GPU, left as the engine wrote it: %s", s, log);
+            }
+            glDeleteShader(probe);
+        }
+        if (ok) {
+            o_glShaderSource(s, 1, &one, nullptr);
+            if (which & sfix::SUN) smgl::noteShader(s);
+            if (which & sfix::AO) smgl::noteAoShader(s);
+            LOG("engine shader %u:%s%s%s%s", s, (which & sfix::SMOOTH) ? " normal smoothing shader fixed (the line across the ground 4 m ahead)" : "",
+                (which & (sfix::BOX | sfix::BOX2)) ? " rays skip the voxel volume's box when they miss it" : "",
+                (which & sfix::SUN) ? " sun shadow maps (Options > Graphics > Shadow maps)" : "",
+                (which & sfix::AO) ? " screen-space AO for BeamNG maps with Ray tracing on" : "");
+            free(fixed);
+            return;
+        }
         free(fixed);
-        LOG("normal smoothing shader %u fixed (the line across the ground 4 m ahead)", s);
-        return;
     }
     o_glShaderSource(s, n, str, len);
 }
