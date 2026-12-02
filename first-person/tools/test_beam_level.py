@@ -529,8 +529,8 @@ def test_decal_overlay(tmp):
               open(os.path.join(d, 'main.materials.json'), 'w'))
     out = BLV.Out(BM.Materials([d], [tmp]), 64)
     ti, f, _, base = out.materials[out.material('m_tread_marks', BLV.F_DECAL)]
-    check(f & BLV.F_GLASS and not f & BLV.F_CUTOUT and tuple(base) == BLV.PLAIN,
-          'a translucent decal road is blended by its opacity and matte, not glossy (it mirrored the sky white): flags %d' % f)
+    check(f & BLV.F_GLASS and not f & BLV.F_CUTOUT and base[0] < 0.01 and base[1] <= 0.1 and tuple(base) != BLV.GLOSSY,
+          'a translucent decal road is blended by its opacity and matte, not glossy (it mirrored the sky white): flags %d, material %s' % (f, tuple(base)))
     from beam_render import bake
     rgba, _, _ = bake(out.mats, 'm_tread_marks', (1, 1, 1, 1), 64, opacity_maps=True)
     check(abs(float(rgba[..., 0].max()) - 0.5 * 200 / 255) < 0.02 and abs(float(rgba[..., 3].max()) - 0.6) < 0.02 and rgba[..., 3].min() < 0.01,

@@ -6,7 +6,8 @@
 // (reflectivity, shininess, metallic, emissive), normal and motion, so the engine lights and fogs it
 // like everything else. With the mesh renderer (Graphics VeryLow) it is drawn forward before the
 // particles with the particles' light (ParticleRenderer::ForwardLight) and the mesh renderer's tone
-// curve. The map is not in the engine's voxel shadow volume: it casts no shadows.
+// curve. The map is not in the engine's voxel shadow volume: on its own it casts no shadows; with
+// Options > Graphics > Shadow maps (v85, shadowmap_gl.h) drawShadow draws it into the sun's maps.
 //
 // What is drawn each frame:
 //  - instances (BeamNG's TSStatics, forest items, roads, water): each tested against the view and
@@ -47,7 +48,7 @@ struct Gpu {
     const bmap::Map* map;
     unsigned gen;       // the map's load (bmap_glue.h): another load, another upload
     bool ready, failed;
-    GLuint vao, vbo, ibo, inst;
+    GLuint vao, vbo, ibo, inst, shInst;  // shInst: the shadow maps' instance rows (shadowmap_gl.h)
     uint32_t* idxBase;  // per mesh: its first index in ibo
     GLuint* tex;        // per texture (0: a terrain texture, in the arrays)
     float* rows;        // per frame: the visible instances' rows, by bucket
@@ -73,6 +74,7 @@ struct Gpu {
     float* chunkY;       // per chunk: lowest, highest
     bool arrays, holes;
     float matA[kTerMats * 4], matC[kTerMats * 4];
+    float pixelScale;    // the last frame's on-screen size scale (the shadow maps choose detail with it)
 };
 Gpu gGpu;
 Prog gMeshDef, gMeshFwd, gTerDef, gTerFwd;
@@ -196,7 +198,7 @@ void surface(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
     if (m00 == m10 && m00 == m01 && m00 == m11) albedo = matColour(m00, bxy, dist);
     else albedo = matColour(m00, bxy, dist) * ((1.0 - f.x) * (1.0 - f.y)) + matColour(m10, bxy, dist) * (f.x * (1.0 - f.y)) +
                   matColour(m01, bxy, dist) * ((1.0 - f.x) * f.y) + matColour(m11, bxy, dist) * (f.x * f.y);
-    mat = vec4(0.02, 0.2, 0.0, 0.0);
+    mat = vec4(0.0, 0.03, 0.0, 0.0);  // matte: BeamNG's ground is rough (it was 0.02, 0.2: a sheen of sky at a glance)
     alpha = 1.0;
     n = normalize(vNormal);
 }
@@ -575,6 +577,7 @@ inline bool upload(Gpu& g, const bmap::Map& m) {
     glGenBuffers(1, &g.vbo);
     glGenBuffers(1, &g.ibo);
     glGenBuffers(1, &g.inst);
+    glGenBuffers(1, &g.shInst);
     glBindVertexArray(g.vao);
     glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(verts * sizeof(bmap::Vert) + 4), nullptr, GL_STATIC_DRAW);
@@ -635,8 +638,8 @@ inline bool upload(Gpu& g, const bmap::Map& m) {
 inline void release(Gpu& g) {
     if (g.vao) glDeleteVertexArrays(1, &g.vao);
     if (g.tVao) glDeleteVertexArrays(1, &g.tVao);
-    GLuint bufs[5] = {g.vbo, g.ibo, g.inst, g.tVbo, g.tIbo};
-    glDeleteBuffers(5, bufs);
+    GLuint bufs[6] = {g.vbo, g.ibo, g.inst, g.tVbo, g.tIbo, g.shInst};
+    glDeleteBuffers(6, bufs);
     if (g.tex && g.map) glDeleteTextures((GLsizei)g.map->nTex, g.tex);
     GLuint tx[4] = {g.tHeight, g.tLayer, g.tDiff, g.tDet != g.tDiff ? g.tDet : 0};
     glDeleteTextures(4, tx);
@@ -799,6 +802,13 @@ inline int gather(Gpu& g, const bmap::Map& m, const Frustum& fr, const float* ey
     return n;
 }
 
+// The G-buffer material a map material is drawn with. Maps converted before v85 gave every material
+// but glass and water one constant, PLAIN (0.02, 0.2): with the engine's Fresnel (its reflection
+// pass) the sky's reflection replaced up to 28% of a surface's colour at a glance, the grey, mirror-
+// like ground. Those draw matte; maps converted since carry each BeamNG material's own roughness.
+const float kPlain[4] = {0.02f, 0.2f, 0.0f, 0.0f}, kMatte[4] = {0.0f, 0.04f, 0.0f, 0.0f};
+inline const float* surfaceOf(const float* base) { return memcmp(base, kPlain, sizeof kPlain) == 0 ? kMatte : base; }
+
 // The buckets' submeshes: glass or not (pass), each with its material.
 inline void drawMeshes(Gpu& g, const bmap::Map& m, const Prog& pr, bool glassPass) {
     glUseProgram(pr.p);
@@ -824,7 +834,7 @@ inline void drawMeshes(Gpu& g, const bmap::Map& m, const Prog& pr, bool glassPas
             glUniform1i(pr.hasTex, mt.tex >= 0 && g.tex[mt.tex] ? 1 : 0);
             glUniform1i(pr.flags, (GLint)mt.flags);
             glUniform4fv(pr.colour, 1, mt.colour);
-            glUniform4fv(pr.base, 1, mt.base);
+            glUniform4fv(pr.base, 1, surfaceOf(mt.base));
             glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)su.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)((g.idxBase[b / 2] + su.first) * 4), g.count[b]);
             ++gStats.draws;
             gStats.tris += (int)(su.count / 3) * g.count[b];
@@ -876,6 +886,7 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
         float H = (float)(viewport[3] > 0 ? viewport[3] : 1);
         float f = sqrtf(stable[1] * stable[1] + stable[5] * stable[5] + stable[9] * stable[9]);  // 1 / tan(fov y / 2)
         float pixelScale = f * H * 0.5f * (H / 300.0f) * gView.detail;
+        g.pixelScale = pixelScale;
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
@@ -933,6 +944,138 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlign);
     saved.restore();
+}
+
+// ---- shadow maps (shadowmap_gl.h): the map's casters, depth only --------------------------------
+const char* kMeshDepthVs = R"(#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=2) in vec2 aUv;
+layout(location=3) in vec4 aR0;
+layout(location=4) in vec4 aR1;
+layout(location=5) in vec4 aR2;
+uniform mat4 uVp;
+out vec2 vUv;
+void main() {
+    vec4 l = vec4(aPos, 1.0);
+    vUv = aUv;
+    gl_Position = uVp * vec4(dot(aR0, l), dot(aR1, l), dot(aR2, l), 1.0);
+}
+)";
+const char* kMeshDepthFs = BM_HEAD R"(in vec2 vUv;
+uniform sampler2D uTex;
+uniform int uFlags;
+void main() {
+    if ((uFlags & 2) != 0 && texture(uTex, vUv).a < 0.5) discard;
+}
+)";
+const char* kTerDepthVs = R"(#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in ivec4 aCell;
+uniform ivec2 uChunk;
+uniform float uSkirt;
+uniform highp usampler2D uHeight;
+uniform vec4 uTer;
+uniform vec2 uH;
+uniform mat4 uVp;
+void main() {
+    ivec2 g = min(uChunk + aCell.xy, ivec2(int(uTer.w) - 1));
+    float h = uH.x + float(texelFetch(uHeight, g, 0).r) * uH.y - (aCell.z != 0 ? uSkirt : 0.0);
+    gl_Position = uVp * vec4(uTer.x + float(g.x) * uTer.z, h, uTer.y + float(g.y) * uTer.z, 1.0);
+}
+)";
+const char* kTerDepthFs = BM_HEAD "void main() {}\n";
+Prog gMeshDepth, gTerDepth;
+bool gDepthFailed;
+struct ShadowStats { int inst, draws, chunks; };
+ShadowStats gShadowStats;
+
+inline bool depthPrograms() {
+    if (gMeshDepth.p && gTerDepth.p) return true;
+    if (gDepthFailed) return false;
+    if (!link(gMeshDepth, kMeshDepthVs, kMeshDepthFs) || !link(gTerDepth, kTerDepthVs, kTerDepthFs)) {
+        if (gMeshDepth.p) glDeleteProgram(gMeshDepth.p);
+        if (gTerDepth.p) glDeleteProgram(gTerDepth.p);
+        gMeshDepth = Prog();
+        gTerDepth = Prog();
+        gDepthFailed = true;
+        LOG("BeamNG map: no shadow-map programs, the map casts no shadow maps");
+        return false;
+    }
+    return true;
+}
+
+// The map's casters into one shadow-map cascade (its depth target bound and cleared, the state set
+// by shadowmap_gl.h): the terrain chunks and the instances in the cascade's box, at the detail the
+// camera sees them at (instances a level coarser); decals, glass and water cast nothing, cutouts
+// (leaves, fences) by their texture's alpha. eye and pixelScale are the camera's (draw()).
+inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* eye) {
+    Gpu& g = gGpu;
+    if (!g.ready || !depthPrograms()) return;
+    Frustum fr;
+    frustumOf(lightVp, fr);
+    glDisable(GL_CULL_FACE);  // open meshes (cards, roofs seen from below) block the sun from either side
+    if (m.ter.n && gView.terrain) {
+        const bmap::Terrain& t = m.ter;
+        glUseProgram(gTerDepth.p);
+        glUniformMatrix4fv(gTerDepth.vp, 1, GL_FALSE, lightVp);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, g.tHeight);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1i(gTerDepth.height, 2);
+        glUniform4f(gTerDepth.ter, t.org[0], t.org[2], t.sq, (float)t.n);
+        glUniform2f(gTerDepth.h, t.hmin, t.hscale);
+        glBindVertexArray(g.tVao);
+        const float span = kChunk * t.sq;
+        const float lod0 = 48.0f * gView.detail;
+        for (int cz = 0; cz < g.chunks; ++cz)
+            for (int cx = 0; cx < g.chunks; ++cx) {
+                const float* y = g.chunkY + 2 * (cz * g.chunks + cx);
+                float lo[3] = {t.org[0] + cx * span, y[0] - 50.0f, t.org[2] + cz * span}, hi[3] = {lo[0] + span, y[1], lo[2] + span};
+                if (!boxIn(fr, lo, hi)) continue;
+                float d = boxDist(eye, lo, hi);
+                int L = 1;  // a level coarser than the view's at the same distance
+                while (L < kLods - 1 && d > lod0 * (float)(1 << L)) ++L;
+                glUniform2i(gTerDepth.chunk, cx * kChunk, cz * kChunk);
+                glUniform1f(gTerDepth.skirt, (float)(1 << L) * t.sq + 0.5f);
+                glDrawElements(GL_TRIANGLES, g.tCount[L], GL_UNSIGNED_SHORT, (const void*)(uintptr_t)(g.tFirst[L] * 2));
+                ++gShadowStats.chunks;
+                ++gShadowStats.draws;
+            }
+    }
+    if (!gView.meshes || !m.nInst || g.pixelScale <= 0) return;
+    const int n = gather(g, m, fr, eye, g.pixelScale * 0.5f);
+    gShadowStats.inst += n;
+    if (!n) return;
+    glBindBuffer(GL_ARRAY_BUFFER, g.shInst);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(float) * 12 * (size_t)n), g.rows, GL_STREAM_DRAW);
+    glUseProgram(gMeshDepth.p);
+    glUniformMatrix4fv(gMeshDepth.vp, 1, GL_FALSE, lightVp);
+    glUniform1i(gMeshDepth.tex, 0);
+    glBindVertexArray(g.vao);
+    glActiveTexture(GL_TEXTURE0);
+    const int nb = 2 * (int)m.nMesh;
+    for (int b = 0; b < nb; ++b) {
+        if (!g.count[b]) continue;
+        const bmap::Mesh& e = m.mesh[b / 2];
+        bool set = false;
+        for (uint32_t k = 0; k < e.nSub; ++k) {
+            const bmap::Sub& su = e.sub[k];
+            const bmap::Mat& mt = m.mat[su.mat];
+            if (mt.flags & (bmap::F_GLASS | bmap::F_DECAL | bmap::F_WATER)) continue;
+            if (!set) {
+                for (int r = 0; r < 3; ++r) glVertexAttribPointer(3 + r, 4, GL_FLOAT, GL_FALSE, 48, (const void*)(uintptr_t)(48 * (size_t)g.first[b] + 16 * r));
+                set = true;
+            }
+            const bool cut = (mt.flags & bmap::F_CUTOUT) && mt.tex >= 0 && g.tex[mt.tex];
+            if (cut) glBindTexture(GL_TEXTURE_2D, g.tex[mt.tex]);
+            glUniform1i(gMeshDepth.flags, cut ? 2 : 0);
+            glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)su.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)((g.idxBase[b / 2] + su.first) * 4), g.count[b]);
+            ++gShadowStats.draws;
+        }
+    }
+    glBindVertexArray(0);
 }
 
 // The map went (or another came): its GL objects go with the next frame on the GL thread.

@@ -68,6 +68,26 @@ inline void restore() {
     gApplied = false;
 }
 
+// BeamNG maps (v85): their sky light at kBeamAmbient of the level's (or Pause > Sky's), so the sun
+// outweighs it as it does in BeamNG and the shadow maps' shadows read (the engine's sky light was as
+// strong as the sun on them: everything evenly lit, flat). With Ray tracing on, the volumetric
+// light (god rays) at kBeamFog: it marches the voxel volume for what shades the air, and on a
+// BeamNG map nothing does, so it laid an even haze over the whole picture. Written every frame
+// while a BeamNG map is loaded, put back once after.
+const float kBeamAmbient = 0.6f, kBeamFog = 0.35f;
+bool gBeamLit;
+inline void beamLight() {
+    float* e = env();
+    if (!e) return;
+    const bool on = bmapg::g.active;
+    if (!on && !gBeamLit) return;
+    const float* base = gSet.on && gHaveState ? &gState.ambient.x : gOrig + 11;
+    for (int i = 0; i < 3; ++i) e[11 + i] = base[i] * (on ? kBeamAmbient : 1.0f);
+    const float fog = gSet.on && gHaveState ? gState.fogScale : gOrig[17];
+    e[17] = fog * (on ? kBeamFog : 1.0f);
+    gBeamLit = on;
+}
+
 // Every frame (eglSwapBuffers, the GL thread, after the frame): a level just loaded gives its own
 // environment; then ours is written over it, the cubemap rendered again when the setting moved
 // (at most 5 times a second while a slider is dragged, twice on the CPU path).
@@ -84,7 +104,11 @@ inline void frame() {
         gOrigTex = skyTex();
         memcpy(gOrigSky, skyF(), sizeof gOrigSky);
     }
-    if (!gSet.on) { restore(); return; }
+    if (!gSet.on) {
+        restore();
+        beamLight();
+        return;
+    }
     double now = nowSec();
     if (!gHaveState || (!same(gSet, gMade) && now - gMadeAt > (dlgl::gGl.cpu ? 0.5 : 0.2))) {
         dl::compute(gSet, &gState);
@@ -107,6 +131,7 @@ inline void frame() {
     k[kSkyRot] = -kPi;
     gApplied = true;
     ++gApplies;
+    beamLight();
 }
 
 // The level's own sun as settings (Pause > Sky's "Level's sun"): the hour and heading that put the

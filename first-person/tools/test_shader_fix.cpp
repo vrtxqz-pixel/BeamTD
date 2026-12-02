@@ -101,6 +101,167 @@ static float angleDeg(V a, V b) {
     return acosf(d) * 57.29578f;
 }
 
+// ---- v85: the sun's shadow maps, the volume's box, AO with Ray tracing on ----------------------------
+// The engine's text around the pieces (render_run RH_SHADER_DUMP): the volume functions every lit pass
+// includes (bodies cut short), the sun pass's main and the traced ambient pass's main.
+static const char* kVolume = R"(uniform usampler3D uVolTex;
+uniform vec3 uVolResolution;
+uniform float uVolTexelSize;
+uniform vec3 uVolOffset;
+uniform int uVolMaxLod;
+uniform int uVolProbe;
+float raycastShadowVolumeSparse(vec3 origin, vec3 dir, float dist)
+{
+    origin -= uVolOffset;
+    float step = uVolTexelSize;
+    vec3 invRes = vec3(1.0) / uVolResolution;
+    return dist;
+}
+float raycastShadowVolumeSuperSparse(vec3 origin, vec3 dir, float dist)
+{
+    origin -= uVolOffset;
+    float step = uVolTexelSize;
+    return dist;
+}
+)";
+static const char* kSunMain = R"(in vec2 vUv;
+uniform sampler2D uDepth;
+uniform sampler2D uNormal;
+uniform mat4 uVpInvMatrix;
+uniform vec3 uCameraPos;
+uniform vec3 uLightColor;
+uniform vec3 uLightDir;
+uniform float uLightLength;
+uniform float uLightSpread;
+layout(location=0) out vec4 glFragColor;
+float raycastDirectional(vec3 pos, vec3 normal, vec3 dir, float dist) {
+    pos += dir * uVolTexelSize * 0.5;
+    pos += normal * uVolTexelSize * (0.6 * (1.0 - max(0.0, dot(dir, normal))));
+    return raycastShadowVolumeSparse(pos, dir, dist);
+}
+void main() {
+    float depth = texture(uDepth, vUv).r;
+    if (depth >= 1.0) discard;
+    vec3 normal = normalize(texture(uNormal, vUv).xyz * 2.0 - 1.0);
+
+    vec4 wc = uVpInvMatrix * vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+    vec3 worldPos = wc.xyz / wc.w;
+    vec3 dir = normalize(uLightDir);
+    float incoming = dot(dir, normal);
+    if (incoming <= 0.0) discard;
+    float hitDist = raycastDirectional(worldPos, normal, dir, uLightLength);
+    float t = smoothstep(0.8, 1.0, hitDist / uLightLength) * incoming;
+    if (t <= 0.0) discard;
+    glFragColor = vec4(uLightColor * t, 1.0);
+}
+)";
+static const char* kAmbMain = R"(vec3 ambientLight(vec3 pos, vec3 normal, vec3 ambientAvg) {
+    return ambientAvg * raycastShadowVolumeSuperSparse(pos, normal, 24.0) / 24.0;
+}
+in vec2 vUv;
+uniform sampler2D uDepth;
+uniform sampler2D uNormal;
+uniform mat4 uVpInvMatrix;
+uniform vec3 uCameraPos;
+uniform vec3 uAmbientColorAvg;
+layout(location=0) out vec4 glFragColor;
+void main() {
+    float depth = texture(uDepth, vUv).r;
+    if (depth >= 1.0) discard;
+    vec3 normal = normalize(texture(uNormal, vUv).xyz * 2.0 - 1.0);
+    vec4 wc = uVpInvMatrix * vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+    vec3 worldPos = wc.xyz / wc.w;
+    blueNoiseInit(gl_FragCoord.xy);
+    glFragColor = vec4(ambientLight(worldPos, normal, uAmbientColorAvg), 1.0);
+}
+)";
+
+// The box test's GLSL, in C: true when the ray (origin relative to the volume's corner) never enters
+// the box 0..ext within dist.
+static bool boxMiss(const float o[3], const float d[3], const float ext[3], float dist) {
+    float enter = 0, leave = dist;
+    for (int k = 0; k < 3; ++k) {
+        float dk = fabsf(d[k]) < 1e-6f ? 1e-6f : d[k];
+        float a = -o[k] / dk, b = (ext[k] - o[k]) / dk;
+        enter = fmaxf(enter, fminf(a, b));
+        leave = fminf(leave, fmaxf(a, b));
+    }
+    return enter > leave;
+}
+
+static void v85Fixes() {
+    char sun[16384], amb[16384], lamp[8192];
+    snprintf(sun, sizeof sun, "%s%s%s", kHead, kVolume, kSunMain);
+    snprintf(amb, sizeof amb, "%s%s%s", kHead, kVolume, kAmbMain);
+    snprintf(lamp, sizeof lamp, "%s%s", kHead, kVolume);
+    sfix::Which w = sfix::NONE;
+    char* s = sfix::patch(sun, &w);
+    check(s && w == (sfix::SUN | sfix::BOX | sfix::BOX2), "the sun pass: shadow maps and the volume's box both fixed");
+    if (s) {
+        const char* glsl = strstr(s, "uniform highp sampler2DArrayShadow uFpSm;");
+        const char* dirl = strstr(s, sfix::kSunMark);
+        check(glsl && dirl && glsl < dirl && sfix::count(s, "float fpShadow(") == 1, "fpShadow declared once, before raycastDirectional (uCameraPos is above it)");
+        check(strstr(s, "    float fpSm = fpShadow(worldPos, normal, incoming);\n    if (fpSm <= 0.0) discard;\n") &&
+                  strstr(s, "* incoming * fpSm;"), "the sun is multiplied by the maps; a pixel they shade fully skips the march");
+        check(sfix::count(s, "fpD = mix(dir") == 2, "both volume marches test the box first");
+        check(strncmp(s, kHead, strlen(kHead)) == 0, "the header is unchanged");
+        check(sfix::patch(s) == nullptr, "a sun shader already fixed is left alone");
+    }
+    free(s);
+    char* a = sfix::patch(amb, &w);
+    check(a && w == (sfix::AO | sfix::BOX | sfix::BOX2), "the traced ambient pass: AO and the volume's box fixed");
+    if (a) {
+        const char* f = strstr(a, "float fpAo(");
+        const char* m = strstr(a, "void main() {");
+        check(f && m && f < m && strstr(a, "uniform sampler2D uDepth;") < f, "fpAo declared after uDepth, before main");
+        check(strstr(a, "glFragColor = vec4(ambientLight(worldPos, normal, uAmbientColorAvg) * fpAo(worldPos, normal), 1.0);") != nullptr,
+              "the ambient light is multiplied by the screen-space AO");
+        check(sfix::patch(a) == nullptr, "an ambient shader already fixed is left alone");
+    }
+    free(a);
+    char* l = sfix::patch(lamp, &w);
+    check(l && w == (sfix::BOX | sfix::BOX2), "any other pass marching the volume: only the box test");
+    free(l);
+    char changed[16384];
+    snprintf(changed, sizeof changed, "%s", sun);
+    char* p = strstr(changed, "smoothstep(0.8, 1.0, hitDist");
+    if (p) memcpy(p, "smoothstep(0.7, 1.0, hitDist", strlen("smoothstep(0.7, 1.0, hitDist"));
+    char* c = sfix::patch(changed, &w);
+    check(c && w == (sfix::BOX | sfix::BOX2) && !strstr(c, "fpShadow"), "a changed sun pass (a piece missing): no shadow maps, the box still");
+    free(c);
+
+    // the box test misses only rays that never enter the box (dense samples along each)
+    unsigned seed = 12345;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };
+    const float ext[3] = {1.5f, 1.5f, 1.5f};
+    int wrongMiss = 0, missed = 0, insideMiss = 0;
+    for (int i = 0; i < 20000; ++i) {
+        float o[3], d[3];
+        for (int k = 0; k < 3; ++k) o[k] = (rnd() - 0.5f) * 60.0f, d[k] = rnd() - 0.5f;
+        if (i % 7 == 0) d[i % 3] = 0.0f;  // axis-parallel rays (a zero component)
+        float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l < 1e-3f) continue;
+        for (int k = 0; k < 3; ++k) d[k] /= l;
+        if (i % 5 == 0)
+            for (int k = 0; k < 3; ++k) o[k] = rnd() * ext[k];  // starts inside
+        const float dist = 40.0f;
+        const bool miss = boxMiss(o, d, ext, dist);
+        bool inside = o[0] >= 0 && o[0] <= ext[0] && o[1] >= 0 && o[1] <= ext[1] && o[2] >= 0 && o[2] <= ext[2];
+        if (miss && inside) ++insideMiss;
+        if (!miss) continue;
+        ++missed;
+        for (float t = 0; t <= dist; t += 0.005f) {
+            float q[3] = {o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t};
+            if (q[0] > 0.01f && q[0] < ext[0] - 0.01f && q[1] > 0.01f && q[1] < ext[1] - 0.01f && q[2] > 0.01f && q[2] < ext[2] - 0.01f) {
+                ++wrongMiss;
+                break;
+            }
+        }
+    }
+    printf("     box test: %d of 20000 rays skip the march, %d of them wrongly, %d starting inside\n", missed, wrongMiss, insideMiss);
+    check(missed > 15000 && wrongMiss == 0 && insideMiss == 0, "a ray skips the march only when it never enters the volume's box");
+}
+
 int main(int argc, char** argv) {
     char src[8192];
     snprintf(src, sizeof src, "%s%s", kHead, kBody);
@@ -178,9 +339,14 @@ int main(int argc, char** argv) {
             bool all = bin && has(sfix::kSmoothMark);
             for (const auto& e : sfix::kSmooth) all = all && has(e.find);
             check(all, "the engine library's shader text holds every piece the fix replaces");
+            bool v85 = bin && has(sfix::kSunMark) && has(sfix::kBoxMark) && has(sfix::kBox2Mark) && has(sfix::kAoMark);
+            for (const auto& e : sfix::kSun) v85 = v85 && has(e.find);
+            for (const auto& e : sfix::kAo) v85 = v85 && has(e.find);
+            check(v85, "... and every piece the sun shadow-map, volume-box and AO fixes look for (v85)");
             free(bin);
         }
     }
+    v85Fixes();
     free(fixed);
     printf("%s: %d failed\n", gFails ? "FAILED" : "OK", gFails);
     return gFails ? 1 : 0;

@@ -1403,6 +1403,12 @@ inline void drawCars(bool forward, const float* vp, const float* stable, const f
     sbgl::end(f);
 }
 
+// The cars into a shadow-map cascade (shadowmap_gl.h, before this frame's G-buffer pass).
+inline void drawShadowCasters(const float* lightVp) {
+    for (int i = 0; i < kMaxCars; ++i)
+        if (gCars[i].used && gDefOk[gCars[i].cat]) sbgl::drawDepth(lightVp, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car, gSwaps);
+}
+
 // After VoxelRenderer::render: the G-buffer is bound with the world in it.
 inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old) {
     GLint fb = 0, db = GL_NONE;

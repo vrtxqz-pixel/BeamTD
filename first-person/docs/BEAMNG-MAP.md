@@ -133,6 +133,39 @@ chunks a frame.
   physics cannot change it. That also means the engine's own bodies (debris, props, bombs, the
   engine's vehicles) do not meet it and fall through it.
 
+## Lighting, materials and shadows (v85)
+
+The engine lights the map from its G-buffer, but its sun, sky (ambient), reflection and fog passes
+look for occluders in its voxel volume only, and a BeamNG map's volume is one voxel. What v85 changes:
+
+- **Materials** (`tools/beam_level.py` `surface_params`, `gbuffer_material`): each material's G-buffer
+  values come from BeamNG's own data: a 1.5 material's `roughnessMap` mean or `roughnessFactor` and
+  `metallicMap` / `metallicFactor`, an older one's specular strength and `specularPower`; shininess is
+  (1 - roughness)^2, reflectivity 0.04 of it plus up to 0.6 for metal. Before, every material was one
+  constant (0.02, 0.2): with the engine's Fresnel, up to 28% of every surface's colour became the sky
+  at a glance (the grey, mirror-like ground, worse with Ray tracing on). Maps converted earlier draw
+  their old constant matte (`bmap_gl.h` `surfaceOf`); the terrain is matte (0, 0.03). Reconverting
+  changes only the material table (Pepper Valley: 3 of 62,204 4 KB pages; Grid Map: 1).
+- **Shadow maps** (Options > Graphics > Shadow maps: Off, On, High; experimental, Off by default;
+  `native/shadowmap.h`, `native/shadowmap_gl.h`): three cascades from the sun (10 / 35 / 120 m from the
+  eye at 1024 x 1024; High 14 / 50 / 220 m at 2048), drawn before the G-buffer pass from the map's
+  instances and terrain (`drawShadow`: the cascade's box, a detail level coarser than the view;
+  decals, glass and water cast nothing; cutouts by their alpha) and the soft-body cars. The engine's
+  sun pass is patched as it compiles (`native/shader_fix.h`) to multiply the sun by four filtered
+  lookups; a pixel fully in the maps' shadow skips the engine's ray march. The far cascades are redrawn
+  every second and fourth frame. The cars' contact shadow is lighter with them on (0.35, was 0.6).
+- **Ambient occlusion**: with Ray tracing off the engine's own screen-space AO already darkens the
+  map; with it on, its traced AO saw nothing on a BeamNG map, so the traced ambient pass is patched to
+  multiply by the same screen-space AO (6 samples) while a BeamNG map is loaded.
+- **Light balance** (`native/daylight_glue.h` `beamLight`): on a BeamNG map the sky light is 0.6 of
+  the level's (or Pause > Sky's), so the sun outweighs it as in BeamNG, and the volumetric light (god
+  rays, Ray tracing on) 0.35, as nothing on the map shades it.
+- **Speed**: every engine pass that marches the voxel volume (sun, ambient, reflections, lamps, god
+  rays) first tests the volume's box and returns at once for a ray that never enters it, and matte
+  materials let the reflection pass stop early. Pepper Valley's gas station at 1200 x 540 on the desktop
+  renderer (llvmpipe; relative only): Ray tracing on 697 -> 352 ms a frame (shadow maps and AO on),
+  Ray tracing off 445 -> 227 ms (256 ms with shadow maps On).
+
 ## Roads for the minimap (NAV1, v84)
 
 The converter also writes the level's AI road network, which BeamNG's Navigation app draws as its

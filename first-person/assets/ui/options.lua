@@ -35,6 +35,8 @@ function villageColorSync()
         SetInt("options.fp.shadowsversion", 1)
     end
     if FpSetMovingShadows ~= nil then FpSetMovingShadows(GetInt("options.gfx.movingshadows")) end
+    -- Ours (v85): shadow maps (native/shadowmap_gl.h), experimental, Off unless chosen.
+    if FpSetShadowMaps ~= nil then FpSetShadowMaps(GetInt("options.fp.shadowmaps")) end
 end
 
 function optionsSlider(setting, def, mi, ma)
@@ -524,6 +526,8 @@ local function optTabGfx(cw, ch, c)
 		optToggle("options.gfx.motionblur", col, "Motion blur", "Smears fast movement.")
 		optStep("options.gfx.movingshadows", {0, 1, 2}, {"Off", "On", "Smooth"}, col, "Moving shadows",
 			"Shadows follow things that move. Smooth redoes them every frame: costs FPS while things move.")
+		optStep("options.fp.shadowmaps", {0, 1, 2}, {"Off", "On", "High"}, col, "Shadow maps (experimental)",
+			"Sun shadows from BeamNG maps and soft-body cars. High: sharper and farther, costs more FPS. Best with Ray tracing off.")
 		if GetInt("game.display.hasvsync") == 1 then
 			optStep("options.gfx.vsync", {0, 1, 2}, {"Off", "Every frame", "Every other"}, col, "Vertical sync",
 				"Waits for the screen: no tearing, but the frame rate snaps to its steps.")

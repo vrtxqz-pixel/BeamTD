@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v84"
+FP_BUILD = "v85"
 
 function init()
 	villageColorSync()
@@ -359,6 +359,10 @@ function draw()
 			-- Ours (v64): time spent moving shadows with their objects (shadow_motion.h).
 			if p[18] ~= nil then
 				str = str .. "\n" .. string.format("Moving shadows: %.1f ms (worst %.0f)", p[18], p[19])
+			end
+			-- Ours (v85): the shadow maps' CPU time (shadowmap_gl.h), when they are on.
+			if p[20] ~= nil and GetInt("options.fp.shadowmaps") > 0 then
+				str = str .. "\n" .. string.format("Shadow maps: %.1f ms (worst %.0f)", p[20], p[21])
 			end
 			if p[15] ~= nil then
 				str = str .. "\n" .. string.format("Debris hits: %d carved of %d", p[16] - p[17], p[15])

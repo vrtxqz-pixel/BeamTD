@@ -77,6 +77,9 @@ test: all
 	# ground 4 m ahead; checked against the phone engine's own shader text
 	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_shader_fix tools/test_shader_fix.cpp
 	$(OUT)/test/test_shader_fix $(OUT)/lib/arm64-v8a/libTeardownCore.so
+	# v85: the sun's shadow-map cascades (native/shadowmap.h): every on-screen point inside its map, no shimmer
+	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_shadowmap tools/test_shadowmap.cpp
+	$(OUT)/test/test_shadowmap
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_mods tools/test_mods.cpp -lz
 	$(OUT)/test/test_mods
 	# BeamNG maps: the game's reader and queries (native/bmap.h) on a synthetic map, truncated and damaged,
@@ -204,11 +207,15 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# drawn at 250 m to 2 km through the cell grid, stood on, a forest rock solid to rays through its
 	# shape (SCL1), SB_CAR driving on it, VeryLow. No BMAP_BIG_MOD: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap_big.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/bigmap "$(BMAP_BIG_MOD)" "$(SB_CAR)"
+	# v85 on BMAP_BIG_MOD (Pepper Valley): the shadow maps (the canopy's shadow on the forecourt, none on the
+	# open ground), the patched sun / ambient / volume passes, Ray tracing on and off. Not Pepper Valley: skipped.
+	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_rt0 3 0 100 assets
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_shadowmaps.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp_rt0 $(RH)/rh/assets_fp $(RH)/rh/shadowmaps "$(BMAP_BIG_MOD)"
 
 .PHONY: all clean test engine-test entity-trace maps-test apk-assets render-test
 # APK assets: assets/ plus the map mods that ship inside the game (installed on
 # first start by the shim, see kBundledMods). Converted mods are build output,
-# not kept in git: BUNDLED_MODS=path/to/russian-town-winter.tdmod ...
+# not kept in git: BUNDLED_MODS=path/to/beamng-peppervalley.tdmod ...
 # Then: python3 tools/package_apk.py <v4.2.apk> $(OUT) $(OUT)/apk_assets <out.apk>
 BUNDLED_MODS ?=
 SOFTBODY_CARS ?=

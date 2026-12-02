@@ -53,6 +53,57 @@ SUBSTITUTES = {'m_metal_wall_corrugate': 'corrugated_modern', 'sponsorboards': '
                'barrier_plastic': 'hr_plasticbarrier', 'm_billboardsigns_dealers': 'billboards', 'industrial_trim': 'trim_industrial',
                'm_plastic_trim': 'm_plastic_trim_01', 'm_metal_trim_01': 'ind_metal_trim'}
 PLAIN, GLOSSY = (0.02, 0.2, 0.0, 0.0), (0.6, 1.0, 0.0, 0.0)  # G-buffer material (reflectivity, shininess, metal, emissive)
+DEFAULT_ROUGH = 0.8  # a material that says nothing of its surface (or an unknown one): matte
+
+
+def _fnum(v):
+    try:
+        return float(v) if v is not None and not isinstance(v, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def surface_params(mats, name):
+    """(roughness, metalness), 0..1 each, of BeamNG material `name`'s first stage. BeamNG 1.5: the
+    roughnessMap's mean (its first channel: 1 rough), else roughnessFactor; metallicMap's mean times
+    metallicFactor (1 without), else metallicFactor. Older materials: their specular strength (colour, or
+    0.6 for a specularMap / pixelSpecular alone) blends roughness from matte (0.85) towards
+    sqrt(2 / (specularPower + 2)) (Blinn-Phong to GGX), at most as glossy as 0.45; none: matte."""
+    raw = mats.mats.get(name) if name else None
+    stages = [s for s in ((raw or {}).get('Stages') or []) if isinstance(s, dict)]
+    if not stages:
+        return DEFAULT_ROUGH, 0.0
+    st, here = stages[0], (raw or {}).get('_dir')
+
+    def mean(key):
+        rel = st.get(key)
+        tex = getattr(mats, 'texture', None)
+        img = tex(rel, 64, here) if tex and isinstance(rel, str) and rel else None
+        return float(np.asarray(img)[..., 0].mean()) if img is not None else None
+    rough = mean('roughnessMap')
+    if rough is None:
+        rough = _fnum(st.get('roughnessFactor'))
+    if rough is None:
+        spec = st.get('specular')
+        strength = max((_fnum(c) or 0.0) for c in spec[:3]) if isinstance(spec, (list, tuple)) and spec else (
+            0.6 if st.get('specularMap') or st.get('pixelSpecular') else 0.0)
+        sp = _fnum(st.get('specularPower'))
+        if strength > 0.02 and sp and sp > 0:  # weak specular: rougher; never glossier than 0.45 (shininess 0.3)
+            rough = 0.85 + (max(0.45, math.sqrt(2.0 / (sp + 2.0))) - 0.85) * min(1.0, strength)
+        else:
+            rough = DEFAULT_ROUGH
+    mf = _fnum(st.get('metallicFactor'))
+    mm = mean('metallicMap')
+    metal = mm * (mf if mf is not None else 1.0) if mm is not None else (mf or 0.0)
+    return min(1.0, max(0.0, rough)), min(1.0, max(0.0, metal))
+
+
+def gbuffer_material(rough, metal):
+    """The engine's (reflectivity, shininess, metallic, emissive) for a BeamNG roughness and metalness:
+    shininess (1 - roughness)^2 (the engine's Fresnel strength, reflection blur and spread), a dielectric's
+    reflectivity 0.04 of it, a metal's up to 0.6 more."""
+    g = (1.0 - rough) ** 2
+    return (round(0.04 * g + 0.6 * metal * (1.0 - rough), 4), round(g, 4), round(metal, 4), 0.0)
 # A translucent material with an opacity map is blended as glass; only these names are also glossy. The rest
 # are ground overlays (Pepper Valley's tyre marks, dirt edges, worn asphalt, sand drifts, road lines): glossy,
 # they mirrored the sky as flat white patches on the phone.
@@ -478,10 +529,23 @@ class Out:
         # alpha only means something for glass and cutouts: the rest are stored as plain RGB (a
         # material's alpha of 0 read back black on some ETC2 decoders, Mesa's among them)
         ti = self.texture(rgba, opaque=not f & (F_GLASS | F_CUTOUT)) if rgba is not None else -1
-        base = GLOSSY if f & F_WATER or (f & F_GLASS and not f & F_DECAL and GLASSY.search(name or '')) else PLAIN
+        base = GLOSSY if f & F_WATER or (f & F_GLASS and not f & F_DECAL and GLASSY.search(name or '')) else self.surface(name, f)
         self.materials.append((ti, f, tuple(colour), base))
         self.mat_ids[key] = len(self.materials) - 1
         return self.mat_ids[key]
+
+    def surface(self, name, flags):
+        """The G-buffer material (reflectivity, shininess, metallic, emissive) from BeamNG's own roughness
+        and metalness (v85; each material was PLAIN before): a BeamNG 1.5 material's roughnessMap (its
+        mean) or roughnessFactor and metallicMap / metallicFactor, an older one's specularPower. The
+        engine reflects the sky by reflectivity plus a Fresnel term scaled by shininess, so a rough
+        surface gets both near 0 (matte: ground, rock, plants, most walls), a smooth metal a bright,
+        sharp reflection tinted by its colour. Decals stay at least as rough as 0.7 (road marks and
+        tyre tracks over the terrain: v83's white patches were sky mirrored in them)."""
+        rough, metal = surface_params(self.mats, name)
+        if flags & F_DECAL:
+            rough = max(rough, 0.7)
+        return gbuffer_material(rough, metal)
 
     def mesh(self, m, extra=0):
         """Indexed vertices of a Mesh (engine-local), triangles grouped by material."""
