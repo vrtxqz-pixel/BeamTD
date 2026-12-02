@@ -136,5 +136,73 @@ if shots2 and len(shots) == 3:
     print('   ray tracing on: open ground %.3f (off %.3f), forecourt / open %.2f' % (on_open, off_open, r2))
     check(0.8 < on_open / max(off_open, 1e-6) < 1.25, 'the sun lights the ground with Ray tracing on as with it off (its pass draws)')
     check(r2 < 0.8 * r[0], "and the canopy's shadow is there too")
+
+
+def darker(off, other, box):
+    """Pixels of a box that other's frame has darker than the Off frame (linear luminance, > 0.01)."""
+    from PIL import Image
+    a = [np.asarray(Image.open(os.path.splitext(p)[0] + '.png').convert('RGB')).astype(np.float64) / 255.0 for p in (off, other)]
+    h, w = a[0].shape[:2]
+    x0, y0, x1, y1 = box
+    lum = [(im[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)] ** 2.2) @ [0.2126, 0.7152, 0.0722] for im in a]
+    return int(((lum[0] - lum[1]) > 0.01).sum())
+
+
+# v86 (the phone: "the shadow map render distance is too low", "shadow map works only in level own sky"):
+# four maps out to the draw distance; shadows under Pause > Sky; back after a pending GL error or lost objects
+lines = view + ['+9 shadowmaps 2', '+30 shadowmaps stat', '+31 sky on 15 180 50 1', '+58 shadowmaps stat', '+59 shot',
+                '+60 shadowmaps 0', '+86 shot', '+87 sky off', '+89 shadowmaps glerror', '+89 shadowmaps 1', '+115 shadowmaps stat',
+                '+116 shot', '+117 shadowmaps lose', '+140 shadowmaps stat', '+141 shot', '+143 end']
+rc, log3, shots3 = run('v86', level_assets(assets_off, 'off'), lines, 145)
+check(rc == 0 and len(shots3) == 4, 'v86 run: the map runs, four frames (rc %d, %d frames)' % (rc, len(shots3)))
+high, sky = mod(log3, 30, 'shadowmaps stat'), mod(log3, 58, 'shadowmaps stat')
+check(' res 2048 ' in high and ' maps 4 far 800 status 1' in high, 'High on a map drawn to 1000 m: four maps to 800 m (v85: three to 220): %s' % high[-40:])
+check(' maps 4 far 800 status 1' in sky, 'Pause > Sky at 15:00: the shadow maps on, from its sun: %s' % sky[-60:])
+if len(shots3) == 4:
+    n = darker(shots3[1], shots3[0], (0.2, 0.12, 1.0, 0.75))
+    print('   Pause > Sky 15:00: %d pixels darker with the shadow maps than without' % n)
+    check(n > 3000, "and they shade the frame under Pause > Sky's sun as under the level's")
+    r3 = [lum(p, SHADE) / max(lum(p, OPEN), 1e-6) for p in shots3[2:]]
+    print('   forecourt / open ground: after a pending GL error %.2f, after losing the maps %.2f (On, first run %.2f)' % (r3[0], r3[1], r[1] if len(shots) == 3 else -1))
+    check(r3[0] < 0.85 and r3[1] < 0.85, 'after a pending GL error and after losing their GL objects the shadow maps come back')
+check(' res 1024 ' in mod(log3, 115, 'shadowmaps stat') and ' status 1' in mod(log3, 140, 'shadowmaps stat') and 'the GL context was lost' in log3,
+      'a pending GL error is not taken for a refusal (v85: off until a restart); lost maps are made again')
+# Far shadows: the gas station from about 330 m and 45 m up, High against High capped at v85's 220 m
+fx, fz = EYE[0] - AT[0], EYE[2] - AT[2]
+fl = math.hypot(fx, fz)
+FAR = (AT[0] + fx / fl * 330.0, AT[1] + 45.0, AT[2] + fz / fl * 330.0)
+fhd = math.degrees(math.atan2(AT[0] - FAR[0], AT[2] - FAR[2]))
+fpt = math.degrees(math.atan2(AT[1] - FAR[1], math.hypot(AT[0] - FAR[0], AT[2] - FAR[2])))
+far_view = ['+2 bmap load ' + mesh, '+3 bmap spawn', '+4 bmap ground %.1f %.1f' % (FAR[0], FAR[2]), '+6 bmap view 1000 1',
+            '+11 sky view %.1f %.1f' % (fhd, fpt), '+28 sky view %.1f %.1f' % (fhd, fpt)]
+# held up there: put back every frame, the player never lands (a fall from 45 m kills)
+far_view += ['+%d tp %.1f %.1f %.1f' % (f, FAR[0], FAR[1] - 1.65, FAR[2]) for f in range(8, 122)]
+# High to 800 m, capped at v85's 220 m, to 800 m again: the auto exposure drifts one way, a shadow comes and goes
+lines = far_view + ['+9 shadowmaps 2', '+60 shadowmaps stat', '+61 shot', '+62 shadowmaps far 200', '+90 shadowmaps stat', '+91 shot',
+                    '+92 shadowmaps far 0', '+120 shot', '+122 end']
+rc, log4, shots4 = run('far', level_assets(assets_off, 'off'), lines, 125)
+check(rc == 0 and len(shots4) == 3, 'far view: the map runs, three frames (rc %d)' % rc)
+
+
+def mean_lum(path, box):
+    """Mean linear luminance of a box, the crosshair's black dot and white rim left out."""
+    from PIL import Image
+    a = np.asarray(Image.open(os.path.splitext(path)[0] + '.png').convert('RGB')).astype(np.float64) / 255.0
+    h, w = a.shape[:2]
+    x0, y0, x1, y1 = box
+    v = ((a[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)] ** 2.2) @ [0.2126, 0.7152, 0.0722]).ravel()
+    v = v[(v > 0.02) & (v < 0.9)]
+    return float(v.mean()) if v.size else 0.0
+
+
+if len(shots4) == 3:
+    # the forecourt under the canopy against the sand beside it, 333 m ahead (the crosshair is on it)
+    shade, sand = (0.470, 0.488, 0.530, 0.508), (0.40, 0.52, 0.46, 0.55)
+    k = [mean_lum(p, shade) / max(mean_lum(p, sand), 1e-6) for p in shots4]
+    print('   the gas station from %.0f m, forecourt / sand: to 800 m %.3f, capped at 220 m (v85) %.3f, to 800 m again %.3f' % (
+        math.dist(FAR, AT), k[0], k[1], k[2]))
+    check(' maps 4 far 800 ' in mod(log4, 60, 'shadowmaps stat') and ' maps 3 far 220 ' in mod(log4, 90, 'shadowmaps stat'),
+          'the cap to 220 m leaves the three near maps')
+    check(k[0] < 0.92 * k[1] and k[2] < 0.92 * k[1], "330 m away the canopy's shadow is drawn by the far map (v85 drew none there)")
 print('rh_shadowmaps: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)

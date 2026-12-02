@@ -166,6 +166,30 @@ look for occluders in its voxel volume only, and a BeamNG map's volume is one vo
   renderer (llvmpipe; relative only): Ray tracing on 697 -> 352 ms a frame (shadow maps and AO on),
   Ray tracing off 445 -> 227 ms (256 ms with shadow maps On).
 
+### v86: farther shadow maps, sturdier on the phone
+
+The phone test of v85: "shadow map works only in level own sky, and the shadow map render distance
+is too low".
+- **Distance**: a fourth cascade, as BeamNG's last split: On reaches 400 m, High 800 m (v85: 120 and
+  220), never past the map's draw distance (Pause > Map; nothing past it is drawn, so nothing casts).
+  The first three are unchanged; without a BeamNG map there is no fourth. The third and fourth maps
+  are redrawn one frame in four each (never both in one frame), and instances smaller than about a
+  texel of a cascade are left out of it (the far map's texel is 0.76 m on High: rocks and bushes).
+  Harness: the gas station's canopy shadow from 333 m is there to 800 m and gone when capped at v85's 220 m.
+- **Steady sizes**: the cascades' size comes from the camera's corner angle, which the planner took
+  out of the view-projection matrix in single precision; 1.4 km from the origin that moved by 1% as the
+  camera turned (the 800 m map's radius by 7 m), and a radius crossing a quarter-metre step changed
+  every texel (shimmer while looking round, v85's near maps too). Now in double (0.1 mm), and a radius
+  is kept while it still holds the view.
+- **Pause > Sky**: not reproduced on the desktop engine (High, Medium, Low; Ray tracing on and off;
+  9:00, 12:00, 15:00 and the level's sun all shade as the level's own sky does). What the phone may
+  hit and the desktop cannot, all fixed: a GL error something else left pending when the maps are
+  made was taken for the GPU refusing them and kept them off until a restart; a lost GL context left
+  them drawing into names that were no longer theirs; only the newest of several sun programs got
+  the uniforms; a sampler object on their unit would replace the depth comparison. The FPS overlay's
+  "Shadow maps" line now says how far they reach ("4 maps to 800 m") or why they are off (the sun
+  pass not found, the sun too low, the GPU refused them with its error, no camera).
+
 ## Roads for the minimap (NAV1, v84)
 
 The converter also writes the level's AI road network, which BeamNG's Navigation app draws as its

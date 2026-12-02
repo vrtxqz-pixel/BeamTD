@@ -65,7 +65,9 @@ int main() {
         camera(vp, eye, rnd() * 6.283f, (rnd() - 0.5f) * 2.4f, fov, aspect);
         float sun[3] = {(rnd() - 0.5f) * 2.0f, 0.15f + rnd(), (rnd() - 0.5f) * 2.0f};
         smap::Plan p;
-        if (!smap::plan(p, smap::ON, vp, sun)) { ++outside; continue; }
+        // a BeamNG map's draw distance (the far cascade, capped or not) or none (the three near ones)
+        const float farCap = trial % 3 == 0 ? 0.0f : (trial % 3 == 1 ? 1e9f : 200.0f + rnd() * 800.0f);
+        if (!smap::plan(p, trial % 2 ? smap::ON : smap::HIGH, vp, sun, farCap)) { ++outside; continue; }
         if (!smap::invert4(vp, inv)) continue;
         for (int s = 0; s < 400; ++s) {
             // a random point on screen at a random distance up to the last reach
@@ -76,22 +78,25 @@ int main() {
             smap::norm3(d);
             const float dist = rnd() * p.fade1;
             const float q[3] = {eye[0] + d[0] * dist, eye[1] + d[1] * dist, eye[2] + d[2] * dist};
-            int c = dist < p.c[0].reach ? 0 : (dist < p.c[1].reach ? 1 : 2);
+            int c = 0;  // as the shader picks it
+            while (c < p.n - 1 && dist >= p.c[c].reach) ++c;
             float t[3];
             smap::apply(p.c[c].tex, q, t);
             ++tested;
             if (!(t[0] > 0 && t[0] < 1 && t[1] > 0 && t[1] < 1 && t[2] > 0 && t[2] < 1)) ++outside;
         }
-        rMin = fminf(rMin, p.c[2].radius);
-        rMax = fmaxf(rMax, p.c[2].radius);
+        rMin = fminf(rMin, p.c[p.n - 1].radius);
+        rMax = fmaxf(rMax, p.c[p.n - 1].radius);
     }
     printf("     %d frustum points, %d outside their cascade; far cascade radius %.1f..%.1f m\n", tested, outside, rMin, rMax);
     check(tested > 70000 && outside == 0, "every on-screen point within a cascade's reach is inside its map (x, y and depth)");
 
-    // the same camera turned: same spheres; moved a little: whole texels across the sun's view
+    // the same camera turned: same spheres; moved a little: whole texels across the sun's view (one
+    // Plan carried from frame to frame, as shadowmap_gl.h's gPlan is)
     camera(vp, eye0, 1.0f, -0.1f, 1.2f, 16.0f / 9.0f);
     smap::Plan a, b, c2;
     smap::plan(a, smap::ON, vp, sunUp);
+    b = a;
     camera(vp, eye0, 2.5f, 0.3f, 1.2f, 16.0f / 9.0f);
     smap::plan(b, smap::ON, vp, sunUp);
     bool same = true;
@@ -100,6 +105,7 @@ int main() {
     const float eye1[3] = {eye0[0] + 0.37f, eye0[1] + 0.05f, eye0[2] - 0.21f};
     camera(vp, eye0, 1.0f, -0.1f, 1.2f, 16.0f / 9.0f);
     smap::plan(a, smap::ON, vp, sunUp);
+    c2 = a;
     camera(vp, eye1, 1.0f, -0.1f, 1.2f, 16.0f / 9.0f);
     smap::plan(c2, smap::ON, vp, sunUp);
     bool whole = true;
@@ -115,13 +121,41 @@ int main() {
     }
     check(whole, "a moving camera moves the maps by whole texels: still shadows stay still");
 
+    // v86: 2,000 frames of walking and looking round with one Plan, far from the origin: no cascade
+    // (the 344 m far one included) ever changes size from the float noise in the camera's corners
+    bool steady = true;
+    for (int mode = smap::ON; mode <= smap::HIGH; ++mode) {
+        smap::Plan p;
+        float e[3] = {eye0[0], eye0[1], eye0[2]}, r0[smap::kCascades] = {0, 0, 0, 0};
+        for (int f = 0; f < 1000; ++f) {
+            e[0] += (rnd() - 0.5f) * 0.6f, e[1] += (rnd() - 0.5f) * 0.1f, e[2] += (rnd() - 0.5f) * 0.6f;
+            camera(vp, e, rnd() * 6.283f, (rnd() - 0.5f) * 1.2f, 1.2f, 2400.0f / 1080.0f);
+            if (!smap::plan(p, mode, vp, sunUp, 1000.0f)) { steady = false; break; }
+            for (int i = 0; i < p.n; ++i) {
+                if (f == 0) r0[i] = p.c[i].radius;
+                steady = steady && p.c[i].radius == r0[i];
+            }
+        }
+    }
+    check(steady, "walking and looking round: every cascade keeps its size (no shimmer, the far one too)");
+
     // nothing to draw
     smap::Plan n;
     const float down[3] = {0.0f, -0.3f, 0.95f}, low[3] = {1.0f, 0.01f, 0.0f};
     check(!smap::plan(n, smap::OFF, vp, sunUp) && n.n == 0, "off: no cascades");
     check(!smap::plan(n, smap::ON, vp, down) && !smap::plan(n, smap::ON, vp, low), "the sun at or under the horizon: no cascades");
     check(smap::plan(n, smap::HIGH, vp, sunUp) && n.res == smap::kResHigh && n.c[2].reach == smap::kReachHigh[2], "High: bigger maps, farther");
-    check(n.c[0].texel < n.c[1].texel && n.c[1].texel < n.c[2].texel, "the near cascade has the finest texels");
+    check(n.c[0].texel < n.c[1].texel && n.c[1].texel < n.c[2].texel && n.c[2].texel < n.c[3].texel, "the near cascade has the finest texels");
+
+    // v86: the far cascade (the phone: "the shadow map render distance is too low")
+    check(smap::plan(n, smap::ON, vp, sunUp, 1000.0f) && n.n == 4 && n.fade1 == 400.0f, "On on a map drawn to 1000 m: four maps, to 400 m (v85: 120)");
+    check(smap::plan(n, smap::HIGH, vp, sunUp, 1000.0f) && n.n == 4 && n.fade1 == 800.0f, "High: to 800 m (v85: 220)");
+    check(smap::plan(n, smap::HIGH, vp, sunUp, 500.0f) && n.n == 4 && n.fade1 == 500.0f && n.fade0 == 400.0f,
+          "a map drawn to 500 m: its shadows to 500 m, fading from 400");
+    check(smap::plan(n, smap::HIGH, vp, sunUp, 0.0f) && n.n == 3 && n.fade1 == 220.0f, "no BeamNG map: the three near maps, as v85");
+    check(smap::plan(n, smap::ON, vp, sunUp, 140.0f) && n.n == 3 && n.fade1 == 120.0f, "a draw distance hardly past the third: no fourth map");
+    smap::plan(n, smap::HIGH, vp, sunUp, 1000.0f);
+    printf("     High's texels: %.3f %.3f %.3f %.3f m, far radius %.0f m\n", n.c[0].texel, n.c[1].texel, n.c[2].texel, n.c[3].texel, n.c[3].radius);
 
     printf("%s: %d failed\n", gFails ? "FAILED" : "OK", gFails);
     return gFails ? 1 : 0;

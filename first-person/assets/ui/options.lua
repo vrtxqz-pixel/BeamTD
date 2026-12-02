@@ -527,7 +527,7 @@ local function optTabGfx(cw, ch, c)
 		optStep("options.gfx.movingshadows", {0, 1, 2}, {"Off", "On", "Smooth"}, col, "Moving shadows",
 			"Shadows follow things that move. Smooth redoes them every frame: costs FPS while things move.")
 		optStep("options.fp.shadowmaps", {0, 1, 2}, {"Off", "On", "High"}, col, "Shadow maps (experimental)",
-			"Sun shadows from BeamNG maps and soft-body cars. High: sharper and farther, costs more FPS. Best with Ray tracing off.")
+			"Sun shadows from BeamNG maps and soft-body cars, out to 400 m (High: 800 m and sharper, costs more FPS), within the map's draw distance. Best with Ray tracing off.")
 		if GetInt("game.display.hasvsync") == 1 then
 			optStep("options.gfx.vsync", {0, 1, 2}, {"Off", "Every frame", "Every other"}, col, "Vertical sync",
 				"Waits for the screen: no tearing, but the frame rate snaps to its steps.")
