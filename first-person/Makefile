@@ -215,7 +215,7 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 .PHONY: all clean test engine-test entity-trace maps-test apk-assets render-test
 # APK assets: assets/ plus the map mods that ship inside the game (installed on
 # first start by the shim, see kBundledMods). Converted mods are build output,
-# not kept in git: BUNDLED_MODS=path/to/russian-town-winter.tdmod ...
+# not kept in git: BUNDLED_MODS=path/to/beamng-peppervalley.tdmod ...
 # Then: python3 tools/package_apk.py <v4.2.apk> $(OUT) $(OUT)/apk_assets <out.apk>
 BUNDLED_MODS ?=
 SOFTBODY_CARS ?=
