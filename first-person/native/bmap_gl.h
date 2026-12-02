@@ -717,6 +717,16 @@ inline void setMatrices(const Prog& pr, const float* vp, const float* stable, co
     glUniform1i(pr.frame, (GLint)(frame & 0x7fffffff));
 }
 
+// The detail level a terrain chunk d metres from the eye is drawn at: every 2^L-th height, halving its
+// detail at lod0 x 2, x 4, ... metres. The view and the shadow maps both draw this one: a coarser
+// level in the shadow maps (v85, v86) lay above the ground in every dip and rut, and the ground there
+// shadowed itself (v87: dark streaks and blobs on open ground with nothing above them).
+inline int terLevel(float d, float lod0) {
+    int L = 0;
+    while (L < kLods - 1 && d > lod0 * (float)(2 << L)) ++L;
+    return L;
+}
+
 inline void drawTerrain(Gpu& g, const bmap::Map& m, const Prog& pr, const Frustum& fr, const float* eye) {
     const bmap::Terrain& t = m.ter;
     glUseProgram(pr.p);
@@ -749,9 +759,7 @@ inline void drawTerrain(Gpu& g, const bmap::Map& m, const Prog& pr, const Frustu
             const float* y = g.chunkY + 2 * (cz * g.chunks + cx);
             float lo[3] = {t.org[0] + cx * span, y[0] - 50.0f, t.org[2] + cz * span}, hi[3] = {lo[0] + span, y[1], lo[2] + span};
             if (!boxIn(fr, lo, hi)) continue;
-            float d = boxDist(eye, lo, hi);
-            int L = 0;
-            while (L < kLods - 1 && d > lod0 * (float)(2 << L)) ++L;
+            const int L = terLevel(boxDist(eye, lo, hi), lod0);
             glUniform2i(pr.chunk, cx * kChunk, cz * kChunk);
             glUniform1f(pr.skirt, (float)(1 << L) * t.sq + 0.5f);
             glDrawElements(GL_TRIANGLES, g.tCount[L], GL_UNSIGNED_SHORT, (const void*)(uintptr_t)(g.tFirst[L] * 2));
@@ -1009,17 +1017,18 @@ inline bool depthPrograms() {
 }
 
 // The map's casters into one shadow-map cascade (its depth target bound and cleared, the state set
-// by shadowmap_gl.h): the terrain chunks and the instances in the cascade's box, at the detail the
-// camera sees them at (instances a level coarser); decals, glass and water cast nothing, cutouts
-// (leaves, fences) by their texture's alpha. eye and pixelScale are the camera's (draw()); minRadius:
-// instances smaller than about a texel of the cascade are left out (v86: the far cascade's rocks).
-inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* eye, float minRadius = 0.0f) {
+// by shadowmap_gl.h): the terrain chunks and the instances in the cascade's box, the terrain at the
+// detail the camera sees it at (terLevel), the instances a level coarser; decals, glass and water cast
+// nothing, cutouts (leaves, fences) by their texture's alpha. eye and pixelScale are the camera's
+// (draw()); minRadius: instances smaller than about a texel of the cascade are left out (v86: the far
+// cascade's rocks). what: 1 the terrain, 2 the instances (the harness's "shadowmaps casters").
+inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* eye, float minRadius = 0.0f, int what = 3) {
     Gpu& g = gGpu;
     if (!g.ready || !depthPrograms()) return;
     Frustum fr;
     frustumOf(lightVp, fr);
     glDisable(GL_CULL_FACE);  // open meshes (cards, roofs seen from below) block the sun from either side
-    if (m.ter.n && gView.terrain) {
+    if (m.ter.n && gView.terrain && (what & 1)) {
         const bmap::Terrain& t = m.ter;
         glUseProgram(gTerDepth.p);
         glUniformMatrix4fv(gTerDepth.vp, 1, GL_FALSE, lightVp);
@@ -1037,9 +1046,7 @@ inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* ey
                 const float* y = g.chunkY + 2 * (cz * g.chunks + cx);
                 float lo[3] = {t.org[0] + cx * span, y[0] - 50.0f, t.org[2] + cz * span}, hi[3] = {lo[0] + span, y[1], lo[2] + span};
                 if (!boxIn(fr, lo, hi)) continue;
-                float d = boxDist(eye, lo, hi);
-                int L = 1;  // a level coarser than the view's at the same distance
-                while (L < kLods - 1 && d > lod0 * (float)(1 << L)) ++L;
+                const int L = terLevel(boxDist(eye, lo, hi), lod0);
                 glUniform2i(gTerDepth.chunk, cx * kChunk, cz * kChunk);
                 glUniform1f(gTerDepth.skirt, (float)(1 << L) * t.sq + 0.5f);
                 glDrawElements(GL_TRIANGLES, g.tCount[L], GL_UNSIGNED_SHORT, (const void*)(uintptr_t)(g.tFirst[L] * 2));
@@ -1047,7 +1054,7 @@ inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* ey
                 ++gShadowStats.draws;
             }
     }
-    if (!gView.meshes || !m.nInst || g.pixelScale <= 0) return;
+    if (!gView.meshes || !m.nInst || g.pixelScale <= 0 || !(what & 2)) return;
     const int n = gather(g, m, fr, eye, g.pixelScale * 0.5f, minRadius);
     gShadowStats.inst += n;
     if (!n) return;

@@ -204,5 +204,36 @@ if len(shots4) == 3:
     check(' maps 4 far 800 ' in mod(log4, 60, 'shadowmaps stat') and ' maps 3 far 220 ' in mod(log4, 90, 'shadowmaps stat'),
           'the cap to 220 m leaves the three near maps')
     check(k[0] < 0.92 * k[1] and k[2] < 0.92 * k[1], "330 m away the canopy's shadow is drawn by the far map (v85 drew none there)")
+
+# v87, the v86 phone report "some random shadow appears": open desert with low bushes, the camera 12 m up
+# looking down towards the level's sun (as the car camera did), the terrain alone casting. Drawn a level
+# coarser than the view (v85, v86), the terrain lay above the ground in every dip and rut, and the ground
+# there shadowed itself in dark streaks and blobs: 1.4% of this box on High against Off, none since.
+DESERT = (-1510.0, 116.45, 1338.0)  # ground at the spot; nothing but low bushes within 60 m
+dcam = (DESERT[0], DESERT[1] + 12.0, DESERT[2] - 17.0)  # 17 m short of it towards -z: looking along +z
+desert = ['+2 bmap load ' + mesh, '+3 bmap spawn', '+6 bmap view 1000 1', '+11 sky view 0 -35', '+28 sky view 0 -35']
+desert += ['+%d tp %.2f %.2f %.2f' % (f, dcam[0], dcam[1] - 1.65, dcam[2]) for f in range(8, 112)]
+lines = desert + ['+9 shadowmaps casters 1', '+9 shadowmaps 0', '+40 shot', '+41 shadowmaps 2', '+70 shadowmaps stat', '+71 shot',
+                  '+72 shadowmaps 1', '+100 shadowmaps stat', '+101 shot', '+104 end']
+rc, log5, shots5 = run('desert', level_assets(assets_off, 'off'), lines, 110)
+check(rc == 0 and len(shots5) == 3, 'open desert: the map runs, three frames (rc %d)' % rc)
+
+
+def dark_share(off, other, box=(0.18, 0.5, 0.56, 0.95), ratio=0.75):
+    """The share of a box at least a quarter darker than with shadow maps Off (the weapon and HUD left out)."""
+    from PIL import Image
+    a, b = [np.asarray(Image.open(os.path.splitext(p)[0] + '.png').convert('RGB')).astype(np.float64) @ [0.2126, 0.7152, 0.0722]
+            for p in (off, other)]
+    h, w = a.shape
+    y0, y1, x0, x1 = int(box[1] * h), int(box[3] * h), int(box[0] * w), int(box[2] * w)
+    return float((b[y0:y1, x0:x1] < ratio * np.maximum(a[y0:y1, x0:x1], 1.0)).mean())
+
+
+if len(shots5) == 3:
+    st = mod(log5, 70, 'shadowmaps stat')
+    sh, so = dark_share(shots5[0], shots5[1]), dark_share(shots5[0], shots5[2])
+    print('   open desert, the terrain alone casting: %.2f%% of the ground darker on High, %.2f%% on On (v86: 1.36%%, 0.07%%)' % (100 * sh, 100 * so))
+    check(' status 1 ' in st and ' inst 0 ' in st and ' chunks 0 ' not in st, 'the terrain alone is drawn into the maps (%s)' % st[:60])
+    check(sh < 0.004 and so < 0.004, 'the terrain casts no stray shadow on open ground, High and On (v86: dark streaks and blobs)')
 print('rh_shadowmaps: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)
