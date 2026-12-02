@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v85"
+FP_BUILD = "v86"
 
 function init()
 	villageColorSync()
@@ -360,9 +360,25 @@ function draw()
 			if p[18] ~= nil then
 				str = str .. "\n" .. string.format("Moving shadows: %.1f ms (worst %.0f)", p[18], p[19])
 			end
-			-- Ours (v85): the shadow maps' CPU time (shadowmap_gl.h), when they are on.
+			-- Ours (v85): the shadow maps' CPU time (shadowmap_gl.h), when they are on; v86: how far
+			-- they reach, or why they are off (FpShadowMapInfo: smgl::Status).
 			if p[20] ~= nil and GetInt("options.fp.shadowmaps") > 0 then
-				str = str .. "\n" .. string.format("Shadow maps: %.1f ms (worst %.0f)", p[20], p[21])
+				local line = string.format("Shadow maps: %.1f ms (worst %.0f)", p[20], p[21])
+				if FpShadowMapInfo ~= nil then
+					local st, maps, far, err = FpShadowMapInfo()
+					if st == 1 then
+						line = line .. string.format(", %d maps to %d m", maps, far)
+					elseif st == 2 then
+						line = "Shadow maps: off (the sun pass was not found)"
+					elseif st == 3 then
+						line = "Shadow maps: off (the sun is too low)"
+					elseif st == 4 then
+						line = string.format("Shadow maps: off (the GPU refused them: 0x%04x)", err)
+					elseif st == 5 then
+						line = "Shadow maps: off (no camera)"
+					end
+				end
+				str = str .. "\n" .. line
 			end
 			if p[15] ~= nil then
 				str = str .. "\n" .. string.format("Debris hits: %d carved of %d", p[16] - p[17], p[15])

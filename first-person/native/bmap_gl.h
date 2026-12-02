@@ -763,7 +763,8 @@ inline void drawTerrain(Gpu& g, const bmap::Map& m, const Prog& pr, const Frustu
 
 // Visible instances into buckets by (mesh, mirrored); their rows uploaded in bucket order. Whole
 // cells off screen or past the draw distance are skipped before their instances are looked at.
-inline int gather(Gpu& g, const bmap::Map& m, const Frustum& fr, const float* eye, float pixelScale) {
+// minRadius (shadow maps): instances smaller than this cast nothing the cascade can show.
+inline int gather(Gpu& g, const bmap::Map& m, const Frustum& fr, const float* eye, float pixelScale, float minRadius = 0.0f) {
     const int nb = 2 * (int)m.nMesh;
     memset(g.count, 0, sizeof(int) * (size_t)nb);
     int n = 0;
@@ -775,6 +776,7 @@ inline int gather(Gpu& g, const bmap::Map& m, const Frustum& fr, const float* ey
         const bmap::Shape& s = m.shape[in.shape];
         const float* a = in.m;
         float sc = fmaxf(fmaxf(a[0] * a[0] + a[4] * a[4] + a[8] * a[8], a[1] * a[1] + a[5] * a[5] + a[9] * a[9]), a[2] * a[2] + a[6] * a[6] + a[10] * a[10]);
+        if (s.r * s.r * sc < minRadius * minRadius) return;
         float dx = a[3] - eye[0], dy = a[7] - eye[1], dz = a[11] - eye[2];
         float dist = fmaxf(sqrtf(dx * dx + dy * dy + dz * dz), 0.01f);
         uint32_t mi = lodFor(s, s.r * sqrtf(sc) / dist * pixelScale);
@@ -1009,8 +1011,9 @@ inline bool depthPrograms() {
 // The map's casters into one shadow-map cascade (its depth target bound and cleared, the state set
 // by shadowmap_gl.h): the terrain chunks and the instances in the cascade's box, at the detail the
 // camera sees them at (instances a level coarser); decals, glass and water cast nothing, cutouts
-// (leaves, fences) by their texture's alpha. eye and pixelScale are the camera's (draw()).
-inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* eye) {
+// (leaves, fences) by their texture's alpha. eye and pixelScale are the camera's (draw()); minRadius:
+// instances smaller than about a texel of the cascade are left out (v86: the far cascade's rocks).
+inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* eye, float minRadius = 0.0f) {
     Gpu& g = gGpu;
     if (!g.ready || !depthPrograms()) return;
     Frustum fr;
@@ -1045,7 +1048,7 @@ inline void drawShadow(const bmap::Map& m, const float* lightVp, const float* ey
             }
     }
     if (!gView.meshes || !m.nInst || g.pixelScale <= 0) return;
-    const int n = gather(g, m, fr, eye, g.pixelScale * 0.5f);
+    const int n = gather(g, m, fr, eye, g.pixelScale * 0.5f, minRadius);
     gShadowStats.inst += n;
     if (!n) return;
     glBindBuffer(GL_ARRAY_BUFFER, g.shInst);

@@ -3474,11 +3474,12 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
 int gShadowMaps = smap::OFF;  // FpSetShadowMaps: Off (0, default), On (1), High (2)
 namespace smapg {
 inline double now() { return nowSec(); }
-inline void casters(const float* lightVp, const float* eye, int) {
-    if (bmapg::g.active) bmgl::drawShadow(bmapg::g.map, lightVp, eye);
+inline void casters(const float* lightVp, const float* eye, int, float minRadius) {
+    if (bmapg::g.active) bmgl::drawShadow(bmapg::g.map, lightVp, eye, minRadius);
     sbg::drawShadowCasters(lightVp);
 }
 unsigned gLastSwap = ~0u;
+float gFarTest = 0;  // the harness's "shadowmaps far m": the far cap instead of the draw distance
 // At the start of VoxelRenderer::render (the G-buffer bound): once a drawn frame.
 inline void frame(const void* cam, int w, int h, float fov, const void* stable) {
     if (gLastSwap == gSwaps || !stable) return;
@@ -3492,27 +3493,59 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
     }
     bmgl::gShadowStats = bmgl::ShadowStats{0, 0, 0};
     sbgl::gDepthDrawn = 0;
-    sbgl::gContactStrength = gShadowMaps != smap::OFF && smgl::gSun.p ? sbgl::kShadowStrengthMapped : sbgl::kShadowStrength;
+    sbgl::gContactStrength = gShadowMaps != smap::OFF && smgl::gApplied ? sbgl::kShadowStrengthMapped : sbgl::kShadowStrength;
+    // the far cascade on a BeamNG map, out to its draw distance (nothing past it is drawn)
+    float farCap = bmapg::g.active ? bmgl::gView.drawDist : 0.0f;
+    if (gFarTest > 0) farCap = gFarTest;
     pthread_mutex_lock(&bmapg::gLock);
-    smgl::render(gShadowMaps, (const float*)stable, casters, now);
+    smgl::render(gShadowMaps, (const float*)stable, casters, now, farCap);
     pthread_mutex_unlock(&bmapg::gLock);
 }
-// The harness: "shadowmaps 0|1|2" sets the mode, "shadowmaps stat" tells what the last frame drew.
+// The harness: "shadowmaps 0|1|2" sets the mode, "shadowmaps stat" tells what the last frame drew;
+// "far m" caps the reach (0: the draw distance); "glerror" leaves a GL error pending and "lose"
+// deletes the maps behind their back (as a lost context does) - shadow maps must come back from both.
 inline const char* debugCommand(const char* cmd) {
-    static char out[256];
+    static char out[320];
     if (!strcmp(cmd, "stat")) {
-        snprintf(out, sizeof out, "mode %d sun %u res %d cascades %d draws %d inst %d chunks %d cars %d ms %.2f sundir %.3f %.3f %.3f",
-                 gShadowMaps, smgl::gSun.p, smgl::gGpu.res, smgl::gStats.cascades, bmgl::gShadowStats.draws,
-                 bmgl::gShadowStats.inst, bmgl::gShadowStats.chunks, sbgl::gDepthDrawn, smgl::gMs, smgl::gPlan.sun[0], smgl::gPlan.sun[1], smgl::gPlan.sun[2]);
+        snprintf(out, sizeof out,
+                 "mode %d sun %u res %d cascades %d draws %d inst %d chunks %d cars %d ms %.2f sundir %.3f %.3f %.3f maps %d far %.0f status %d known %d",
+                 gShadowMaps, smgl::sunProgram(), smgl::gGpu.res, smgl::gStats.cascades, bmgl::gShadowStats.draws,
+                 bmgl::gShadowStats.inst, bmgl::gShadowStats.chunks, sbgl::gDepthDrawn, smgl::gMs, smgl::gPlan.sun[0], smgl::gPlan.sun[1],
+                 smgl::gPlan.sun[2], smgl::gLive, smgl::gFar, smgl::gStatus, smgl::gNSun);
+        return out;
+    }
+    if (!strncmp(cmd, "far ", 4)) {
+        gFarTest = (float)atof(cmd + 4);
+        snprintf(out, sizeof out, "shadow maps far cap %.0f", gFarTest);
+        return out;
+    }
+    if (!strcmp(cmd, "glerror")) {
+        glBindTexture(0x1234, 0);  // GL_INVALID_ENUM, left pending
+        snprintf(out, sizeof out, "shadow maps: a GL error left pending");
+        return out;
+    }
+    if (!strcmp(cmd, "lose")) {
+        if (smgl::gGpu.fbo[0]) glDeleteFramebuffers(smap::kCascades, smgl::gGpu.fbo);
+        if (smgl::gGpu.tex) glDeleteTextures(1, &smgl::gGpu.tex);
+        snprintf(out, sizeof out, "shadow maps: their GL objects deleted behind their back");
         return out;
     }
     int m = atoi(cmd);
-    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2 or stat";
+    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2, stat, far m, glerror or lose";
     gShadowMaps = m;
     snprintf(out, sizeof out, "shadow maps %d", m);
     return out;
 }
 }  // namespace smapg
+// The FPS overlay's shadow-map line (hud.lua): smgl::Status, the cascades in use, how far they reach
+// (m), and the GL error or framebuffer status when the GPU refused the maps.
+int lua_FpShadowMapInfo(lua_State* L) {
+    l_pushnumber(L, smgl::gStatus);
+    l_pushnumber(L, smgl::gLive);
+    l_pushnumber(L, smgl::gFar);
+    l_pushnumber(L, smgl::gFailedErr);
+    return 4;
+}
 #include "daylight_glue.h"
 // The driven car's headlights (the HUD's button: low, then high beam), as the engine's lights for this
 // frame: two warm lamps a little ahead of its nose, and on high beam a third further down the road.
@@ -4324,6 +4357,7 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetUpscale", lua_FpSetUpscale);
     reg(L, "FpSetMovingShadows", lua_FpSetMovingShadows);
     reg(L, "FpSetShadowMaps", lua_FpSetShadowMaps);
+    reg(L, "FpShadowMapInfo", lua_FpShadowMapInfo);
     reg(L, "FpSetSky", lua_FpSetSky);
     reg(L, "FpSky", lua_FpSky);
     reg(L, "FpMapView", bmapg::luaGet);

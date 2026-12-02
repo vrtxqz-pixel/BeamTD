@@ -9,10 +9,10 @@
 //
 // Sun shadow maps (v85, native/shadowmap.h): the sun pass marches each pixel's ray to the sun
 // through the engine's voxel volume only, so nothing outside it (a BeamNG map, the soft-body cars)
-// casts a shadow. The patch adds a lookup in the shadow maps (fpShadow: three cascades, four
+// casts a shadow. The patch adds a lookup in the shadow maps (fpShadow: up to four cascades, four
 // hardware-filtered taps, faded out at the last cascade's reach) and multiplies the sun by it; a
 // pixel the maps put in full shadow is dropped before the march. Its uniforms are set by
-// shadowmap_gl.h; with shadow maps off (uFpSmTexel.w = 0, as it starts) it returns 1 at once.
+// shadowmap_gl.h; with shadow maps off (uFpSmMisc.x = 0, as it starts) it returns 1 at once.
 //
 // The volume's box (v85): the engine marches its shadow, ambient, reflection, lamp and fog rays
 // through the voxel volume in steps that double up to 2 m, until the ray's length (24-40 m),
@@ -62,23 +62,24 @@ const Edit kBox2[1] = {{SFIX_BOX2_HEAD, SFIX_BOX2_HEAD SFIX_BOX_TEST, nullptr}};
 
 const char* const kSunMark = "float raycastDirectional(vec3 pos, vec3 normal, vec3 dir, float dist) {";
 const char* const kSunGlsl = R"(uniform highp sampler2DArrayShadow uFpSm;
-uniform mat4 uFpSmTex[3];
+uniform mat4 uFpSmTex[4];
 uniform vec4 uFpSmReach;
 uniform vec4 uFpSmTexel;
 uniform vec4 uFpSmBias;
+uniform vec4 uFpSmMisc;
 float fpShadow(vec3 p, vec3 n, float ndl) {
-    if (uFpSmTexel.w == 0.0) return 1.0;
+    if (uFpSmMisc.x == 0.0) return 1.0;
     float d = distance(p, uCameraPos);
-    if (d >= uFpSmReach.z) return 1.0;
-    int c = d < uFpSmReach.x ? 0 : (d < uFpSmReach.y ? 1 : 2);
-    float tx = c == 0 ? uFpSmTexel.x : (c == 1 ? uFpSmTexel.y : uFpSmTexel.z);
-    float bias = c == 0 ? uFpSmBias.x : (c == 1 ? uFpSmBias.y : uFpSmBias.z);
+    if (d >= uFpSmReach.w) return 1.0;
+    int c = d < uFpSmReach.x ? 0 : (d < uFpSmReach.y ? 1 : (d < uFpSmReach.z ? 2 : 3));
+    float tx = c == 0 ? uFpSmTexel.x : (c == 1 ? uFpSmTexel.y : (c == 2 ? uFpSmTexel.z : uFpSmTexel.w));
+    float bias = c == 0 ? uFpSmBias.x : (c == 1 ? uFpSmBias.y : (c == 2 ? uFpSmBias.z : uFpSmBias.w));
     vec4 s = uFpSmTex[c] * vec4(p + n * (tx * (1.0 + 2.0 * (1.0 - ndl))), 1.0);
     if (s.x <= 0.0 || s.x >= 1.0 || s.y <= 0.0 || s.y >= 1.0 || s.z >= 1.0) return 1.0;
-    float o = uFpSmBias.w, z = s.z - bias, l = float(c);
+    float o = uFpSmMisc.z, z = s.z - bias, l = float(c);
     float v = texture(uFpSm, vec4(s.x - o, s.y - o, l, z)) + texture(uFpSm, vec4(s.x + o, s.y - o, l, z)) +
               texture(uFpSm, vec4(s.x - o, s.y + o, l, z)) + texture(uFpSm, vec4(s.x + o, s.y + o, l, z));
-    return mix(v * 0.25, 1.0, smoothstep(uFpSmReach.w, uFpSmReach.z, d));
+    return mix(v * 0.25, 1.0, smoothstep(uFpSmMisc.y, uFpSmReach.w, d));
 }
 )";
 // The first piece keeps itself with kSunGlsl put before it.

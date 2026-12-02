@@ -5,16 +5,17 @@
 // the engine's VoxelRenderer::render, before anything of the frame's G-buffer: on a tiled phone GPU
 // leaving the G-buffer half drawn for another target would store and reload all five of its
 // targets. The casters are the BeamNG map's instances and terrain (bmap_gl.h drawShadow) and the
-// soft-body cars (softbody_gl.h drawDepth). The near cascade is drawn every frame, the middle one
-// every other frame and the far one every fourth (never both of those in one frame); a cascade not
-// redrawn keeps the matrix it was drawn with, so its shadows stay where they were.
+// soft-body cars (softbody_gl.h drawDepth). The near cascade is drawn every frame, the second every
+// other frame, the third and the far one (v86, past 120 / 220 m) one frame in four each (never two of
+// those in one frame); a cascade not redrawn keeps the matrix it was drawn with, so its shadows stay
+// where they were.
 //
 // The engine's sun pass reads the maps through its shader as shader_fix.h patches it: the hooked
-// glShaderSource notes the patched shader, the hooked glLinkProgram finds the program holding it
-// (noteLink), and each frame its uniforms (the cascades' matrices, reaches, texel sizes, depth
+// glShaderSource notes the patched shader, the hooked glLinkProgram finds the programs holding it
+// (noteLink), and each frame their uniforms (the cascades' matrices, reaches, texel sizes, depth
 // bias) are set here; the array stays bound to texture unit kUnit, which the engine never uses
 // (it binds 0..10, and its blue noise on 15: a second sampler type on that unit made GL refuse the
-// ray-traced sun pass's draw). Off: the shader's own switch (uFpSmTexel.w) is 0 and it skips the
+// ray-traced sun pass's draw). Off: the shader's own switch (uFpSmMisc.x) is 0 and it skips the
 // lookups.
 #pragma once
 
@@ -27,9 +28,15 @@ const float kPolyFactor = 1.5f, kPolyUnits = 2.0f;
 
 struct SunProg {
     GLuint p = 0;
-    GLint sm = -1, tex = -1, reach = -1, texel = -1, bias = -1, lightDir = -1;
+    GLint sm = -1, tex = -1, reach = -1, texel = -1, bias = -1, misc = -1, lightDir = -1;
 };
-SunProg gSun;
+// Every linked program holding the patched sun pass, not only the newest (v85): a GPU or a setting
+// can give the engine more than one, and one left without the uniforms draws no shadow maps. All
+// get them each frame; the one the engine last drew with gives the sun's direction.
+const int kMaxSun = 4;
+SunProg gSuns[kMaxSun];
+int gNSun = 0;
+int gUsedSun = -1;  // index into gSuns of the program the engine switched to last (onUseProgram)
 GLuint gShaders[8];  // the patched sun shaders the engine compiled (newest last)
 int gNShaders = 0;
 // The traced ambient pass (shader_fix.h's AO fix): the screen-space AO it multiplies by, on BeamNG maps
@@ -39,19 +46,25 @@ GLuint gAoShaders[8];
 int gNAoShaders = 0;
 
 struct Gpu {
-    GLuint tex = 0, fbo[smap::kCascades] = {0, 0, 0};
+    GLuint tex = 0, fbo[smap::kCascades] = {0, 0, 0, 0};
     int res = 0;
-    bool failed = false;
 };
 Gpu gGpu;
+int gFailedRes = 0;      // a size this GPU refused: not tried again until the setting changes
+unsigned gFailedErr = 0;  // its GL error or framebuffer status
 smap::Plan gPlan;        // this frame's cascades
 smap::Cascade gDrawn[smap::kCascades];  // the matrices each layer was last drawn with
 bool gHave[smap::kCascades];
 unsigned gFrame = 0;
-bool gApplied = false;   // the sun program holds shadow-map uniforms that are on
+bool gApplied = false;   // the sun programs hold shadow-map uniforms that are on
 int gLastMode = -1;
 float gMs = 0, gMsWorst = 0;  // FPS overlay: this frame's shadow-map time
 struct Stats { int cascades, draws, tris; } gStats;
+// What the FPS overlay says (FpShadowMapInfo): on, or why not.
+enum Status { ST_OFF = 0, ST_ON = 1, ST_NO_SUN_PASS = 2, ST_SUN_LOW = 3, ST_GPU = 4, ST_NO_VIEW = 5 };
+int gStatus = ST_OFF;
+int gLive = 0;    // cascades in use (3, or 4 with the far one)
+float gFar = 0;   // m: how far the shadows reach
 
 // ---- the engine's sun program (hooked glShaderSource / glLinkProgram) ------------------------------
 inline void remember(GLuint* list, int& n, GLuint s) {
@@ -68,6 +81,26 @@ inline bool holds(const GLuint* sh, int n, const GLuint* list, int nList) {
         for (int k = 0; k < nList; ++k)
             if (sh[i] == list[k]) return true;
     return false;
+}
+
+inline int findSun(GLuint p) {
+    for (int i = 0; i < gNSun; ++i)
+        if (gSuns[i].p == p) return i;
+    return -1;
+}
+inline void dropSun(int i) {
+    memmove(gSuns + i, gSuns + i + 1, sizeof(SunProg) * (size_t)(gNSun - i - 1));
+    --gNSun;
+    gUsedSun = gUsedSun == i ? -1 : (gUsedSun > i ? gUsedSun - 1 : gUsedSun);
+}
+// The sun program the sun's direction is read from: the one drawn with last, else the newest.
+inline const SunProg* sunProg() {
+    if (gUsedSun >= 0 && gUsedSun < gNSun) return &gSuns[gUsedSun];
+    return gNSun ? &gSuns[gNSun - 1] : nullptr;
+}
+inline GLuint sunProgram() {
+    const SunProg* s = sunProg();
+    return s ? s->p : 0;
 }
 
 inline void noteLink(GLuint p) {
@@ -93,34 +126,40 @@ inline void noteLink(GLuint p) {
     } else if (p == gAo.p) {
         gAo = AoProg();
     }
-    const bool sun = holds(sh, n, gShaders, gNShaders);
-    if (!sun) {
-        if (p == gSun.p) gSun = SunProg();  // the id came back as another program
+    const int at = findSun(p);  // the id linked again: what it holds now decides
+    GLint ok = 0;
+    if (holds(sh, n, gShaders, gNShaders)) glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    SunProg s;
+    if (ok) {
+        s.p = p;
+        s.sm = glGetUniformLocation(p, "uFpSm");
+        s.tex = glGetUniformLocation(p, "uFpSmTex");
+        s.reach = glGetUniformLocation(p, "uFpSmReach");
+        s.texel = glGetUniformLocation(p, "uFpSmTexel");
+        s.bias = glGetUniformLocation(p, "uFpSmBias");
+        s.misc = glGetUniformLocation(p, "uFpSmMisc");
+        s.lightDir = glGetUniformLocation(p, "uLightDir");
+    }
+    if (!ok || s.sm < 0 || s.misc < 0) {  // not a sun pass (or the compiler dropped the maps): nothing to set
+        if (at >= 0) dropSun(at);
         return;
     }
-    GLint ok = 0;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) return;
-    SunProg s;
-    s.p = p;
-    s.sm = glGetUniformLocation(p, "uFpSm");
-    s.tex = glGetUniformLocation(p, "uFpSmTex");
-    s.reach = glGetUniformLocation(p, "uFpSmReach");
-    s.texel = glGetUniformLocation(p, "uFpSmTexel");
-    s.bias = glGetUniformLocation(p, "uFpSmBias");
-    s.lightDir = glGetUniformLocation(p, "uLightDir");
-    if (s.sm < 0 || s.texel < 0) return;  // the compiler dropped them: nothing to set
     // the sampler on its own unit before the engine ever draws with it: left on unit 0 it would
     // share a unit with a 2D sampler, and GL refuses to draw with two sampler types on one unit
     GLint prev = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
     glUseProgram(p);
     glUniform1i(s.sm, kUnit);
-    glUniform4f(s.texel, 0, 0, 0, 0);
+    glUniform4f(s.misc, 0, 0, 0, 0);
     glUseProgram((GLuint)prev);
-    gSun = s;
+    if (at >= 0) {
+        gSuns[at] = s;
+    } else {
+        if (gNSun == kMaxSun) dropSun(0);
+        gSuns[gNSun++] = s;
+    }
     gApplied = false;
-    LOG("shadow maps: the sun pass is program %u", p);
+    LOG("shadow maps: the sun pass is program %u (%d known)", p, gNSun);
 }
 
 // ---- the depth maps ----------------------------------------------------------------------------
@@ -132,9 +171,22 @@ inline void release() {
 }
 
 inline bool ensure(int res) {
-    if (gGpu.failed) return false;
-    if (gGpu.tex && gGpu.res == res) return true;
-    release();
+    if (gGpu.tex) {
+        if (glIsTexture(gGpu.tex) && glIsFramebuffer(gGpu.fbo[0])) {
+            if (gGpu.res == res) return true;
+            release();
+        } else {  // a lost context (the app was paused): the names are not ours any more, nothing to delete
+            gGpu = Gpu();
+            for (bool& h : gHave) h = false;
+            gFailedRes = 0;
+            LOG("shadow maps: the GL context was lost, making them again");
+        }
+    }
+    if (res == gFailedRes) return false;
+    // An error something else left pending is not this GPU refusing the maps: v85 took one for a
+    // refusal and kept the shadow maps off until the app was restarted.
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
+    }
     GLint prevFb = 0, prevTex = 0, prevActive = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFb);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
@@ -150,50 +202,67 @@ inline bool ensure(int res) {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
     glGenFramebuffers(smap::kCascades, gGpu.fbo);
-    bool ok = glGetError() == GL_NO_ERROR;
+    const GLenum err = glGetError();
+    GLenum status = GL_FRAMEBUFFER_COMPLETE;
+    bool ok = err == GL_NO_ERROR;
     for (int i = 0; i < smap::kCascades && ok; ++i) {
         glBindFramebuffer(GL_FRAMEBUFFER, gGpu.fbo[i]);
         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, gGpu.tex, 0, i);
         const GLenum none = GL_NONE;
         glDrawBuffers(1, &none);
         glReadBuffer(GL_NONE);
-        ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        ok = status == GL_FRAMEBUFFER_COMPLETE;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFb);
     glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)prevTex);
     glActiveTexture((GLenum)prevActive);
     if (!ok) {
-        LOG("shadow maps: no %d x %d depth array on this GPU (GL error 0x%x), off", res, res, glGetError());
+        LOG("shadow maps: no %d x %d depth array on this GPU (GL error 0x%x, framebuffer 0x%x), off", res, res, err, status);
         release();
-        gGpu.failed = true;
+        gFailedRes = res;
+        gFailedErr = err != GL_NO_ERROR ? err : status;
         return false;
     }
     gGpu.res = res;
-    LOG("shadow maps: %d cascades of %d x %d", smap::kCascades, res, res);
+    LOG("shadow maps: %d layers of %d x %d", smap::kCascades, res, res);
     return true;
 }
 
-// Which cascades this frame redraws: the near one always, the middle one on even frames, the far
-// one on odd frames one in two (never more than two layers a frame); any never drawn yet as well.
+// Which cascades this frame redraws: the near one always, the middle one on even frames, the third
+// and the far one each one frame in four, on odd frames (never more than two layers a frame); any
+// never drawn yet as well.
 inline bool due(int i, unsigned frame) {
     if (!gHave[i]) return true;
     if (i == 0) return true;
     if (i == 1) return (frame & 1) == 0;
-    return (frame & 3) == 1;
+    if (i == 2) return (frame & 3) == 1;
+    return (frame & 3) == 3;
 }
 
 // ---- a frame -------------------------------------------------------------------------------------
-typedef void (*Casters)(const float* lightVp, const float* eye, int cascade);
+// minRadius: casters smaller than this (m, about a texel of the cascade) cast nothing it can show
+typedef void (*Casters)(const float* lightVp, const float* eye, int cascade, float minRadius);
 
-// The engine switching to the sun program (hooked glUseProgram): the maps on their unit again, in
-// case anything bound another texture there since render().
-inline void onUseProgram(GLuint p) {
-    if (!p || p != gSun.p || !gApplied || !gGpu.tex) return;
+// The maps on their unit, with no sampler object there: a sampler's own parameters replace the
+// texture's, and without its depth comparison a shadow lookup is undefined.
+inline void bindMaps() {
     GLint active = 0;
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
     glActiveTexture(GL_TEXTURE0 + kUnit);
     glBindTexture(GL_TEXTURE_2D_ARRAY, gGpu.tex);
+    glBindSampler(kUnit, 0);
     glActiveTexture((GLenum)active);
+}
+
+// The engine switching to a sun program (hooked glUseProgram): noted as the one drawn with, and the
+// maps on their unit again, in case anything bound another texture there since render().
+inline void onUseProgram(GLuint p) {
+    if (!p || !gNSun) return;
+    const int i = findSun(p);
+    if (i < 0) return;
+    gUsedSun = i;
+    if (gApplied && gGpu.tex) bindMaps();
 }
 
 // The traced ambient pass's screen-space AO: on (a BeamNG map), this frame's view-projection and its
@@ -217,49 +286,81 @@ inline void setAo(bool on, const float* vp) {
     gAoOn = on;
 }
 
+
+// Every sun program's uniforms: on, the layers as last drawn (a fourth not in use repeats the third,
+// whose reach then ends them); off, the shader's switch (uFpSmMisc.x) at 0.
 inline void setUniforms(bool on) {
-    if (!gSun.p) return;
+    float tex[16 * smap::kCascades], reach[smap::kCascades], texel[smap::kCascades], bias[smap::kCascades];
+    const int n = on ? gPlan.n : 0;
+    for (int i = 0; i < smap::kCascades && n > 0; ++i) {
+        const smap::Cascade& c = gDrawn[i < n ? i : n - 1];
+        memcpy(tex + 16 * i, c.tex, sizeof(float) * 16);
+        reach[i] = c.reach;
+        texel[i] = c.texel;
+        bias[i] = 0.75f * c.texel / c.depthRange;  // depth units: three quarters of a texel
+    }
     GLint prev = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
-    glUseProgram(gSun.p);
-    if (on) {
-        float tex[16 * smap::kCascades], bias[4];
-        for (int i = 0; i < smap::kCascades; ++i) {
-            memcpy(tex + 16 * i, gDrawn[i].tex, sizeof(float) * 16);
-            bias[i] = 0.75f * gDrawn[i].texel / gDrawn[i].depthRange;  // depth units: three quarters of a texel
+    for (int k = 0; k < gNSun;) {
+        const SunProg& s = gSuns[k];
+        if (!glIsProgram(s.p)) {  // deleted by the engine (or a lost context)
+            dropSun(k);
+            continue;
         }
-        bias[3] = 0.5f / (float)gGpu.res;  // the lookups' offset: half a texel
-        glUniformMatrix4fv(gSun.tex, smap::kCascades, GL_FALSE, tex);
-        glUniform4f(gSun.reach, gDrawn[0].reach, gDrawn[1].reach, gDrawn[2].reach, gPlan.fade0);
-        glUniform4f(gSun.texel, gDrawn[0].texel, gDrawn[1].texel, gDrawn[2].texel, 1.0f);
-        glUniform4fv(gSun.bias, 1, bias);
-    } else {
-        glUniform4f(gSun.texel, 0, 0, 0, 0);
+        glUseProgram(s.p);
+        if (n > 0) {
+            glUniformMatrix4fv(s.tex, smap::kCascades, GL_FALSE, tex);
+            glUniform4fv(s.reach, 1, reach);
+            glUniform4fv(s.texel, 1, texel);
+            glUniform4fv(s.bias, 1, bias);
+            // on, where the fade starts, the lookups' offset (half a texel)
+            glUniform4f(s.misc, 1.0f, reach[smap::kCascades - 1] * smap::kFade, 0.5f / (float)gGpu.res, 0.0f);
+        } else {
+            glUniform4f(s.misc, 0, 0, 0, 0);
+        }
+        ++k;
     }
     glUseProgram((GLuint)prev);
-    gApplied = on;
+    gApplied = n > 0 && gNSun > 0;
 }
 
-// At the start of VoxelRenderer::render: stable is the frame's unjittered view-projection.
-inline void render(int mode, const float* stable, Casters casters, double (*now)()) {
+// At the start of VoxelRenderer::render: stable is the frame's unjittered view-projection; farCap the
+// farthest anything casts (a BeamNG map's draw distance, 0 without one: the three near cascades).
+inline void render(int mode, const float* stable, Casters casters, double (*now)(), float farCap) {
     const double t0 = now();
     gStats = Stats{0, 0, 0};
     ++gFrame;
     if (mode != gLastMode) {
         for (bool& h : gHave) h = false;
         gLastMode = mode;
+        gFailedRes = 0;  // chosen again: the GPU gets another try
     }
-    if (!gSun.p) { gMs = 0; return; }  // the sun pass was not patched: nothing would read the maps
-    float sun[3] = {0, 0, 0};
-    if (mode != smap::OFF && gSun.lightDir >= 0) glGetUniformfv(gSun.p, gSun.lightDir, sun);  // last frame's sun
-    const bool on = mode != smap::OFF && smap::plan(gPlan, mode, stable, sun) && ensure(gPlan.res);
-    if (!on) {
+    gMs = 0;
+    gLive = 0;
+    if (mode == smap::OFF) {
         if (gApplied) setUniforms(false);
-        if (mode == smap::OFF && gGpu.tex) release();  // switched off: its memory back
-        gMs = 0;
+        if (gGpu.tex) release();  // switched off: its memory back
+        gStatus = ST_OFF;
         return;
     }
-    GLint fb = 0, readFb = 0, vp[4] = {0, 0, 1, 1}, active = 0;
+    const SunProg* sp = sunProg();
+    float sun[3] = {0, 0, 0};
+    if (sp && sp->lightDir >= 0) glGetUniformfv(sp->p, sp->lightDir, sun);  // last frame's sun
+    int why = ST_ON;
+    if (!sp) {
+        why = ST_NO_SUN_PASS;  // the sun pass was not patched: nothing would read the maps
+    } else if (!smap::plan(gPlan, mode, stable, sun, farCap)) {
+        const float l = sqrtf(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+        why = l > 1e-6f && sun[1] < 0.02f * l ? ST_SUN_LOW : ST_NO_VIEW;
+    } else if (!ensure(gPlan.res)) {
+        why = ST_GPU;
+    }
+    if (why != ST_ON) {
+        if (gApplied) setUniforms(false);
+        gStatus = why;
+        return;
+    }
+    GLint fb = 0, readFb = 0, vp[4] = {0, 0, 1, 1};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
     glGetIntegerv(GL_VIEWPORT, vp);
@@ -275,12 +376,12 @@ inline void render(int mode, const float* stable, Casters casters, double (*now)
     glDepthMask(GL_TRUE);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(kPolyFactor, kPolyUnits);
-    for (int i = 0; i < smap::kCascades; ++i) {
+    for (int i = 0; i < gPlan.n; ++i) {
         if (!due(i, gFrame)) continue;
         glBindFramebuffer(GL_FRAMEBUFFER, gGpu.fbo[i]);
         glViewport(0, 0, gGpu.res, gGpu.res);
         glClear(GL_DEPTH_BUFFER_BIT);
-        casters(gPlan.c[i].lightVp, gPlan.eye, i);
+        casters(gPlan.c[i].lightVp, gPlan.eye, i, gPlan.c[i].texel);
         gDrawn[i] = gPlan.c[i];
         gHave[i] = true;
         ++gStats.cascades;
@@ -292,10 +393,10 @@ inline void render(int mode, const float* stable, Casters casters, double (*now)
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     saved.restore();
     setUniforms(true);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
-    glActiveTexture(GL_TEXTURE0 + kUnit);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, gGpu.tex);
-    glActiveTexture((GLenum)active);
+    bindMaps();
+    gLive = gPlan.n;
+    gFar = gPlan.fade1;
+    gStatus = ST_ON;
     gMs = (float)((now() - t0) * 1000.0);
 }
 
