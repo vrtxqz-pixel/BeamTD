@@ -3474,9 +3474,10 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
 int gShadowMaps = smap::OFF;  // FpSetShadowMaps: Off (0, default), On (1), High (2)
 namespace smapg {
 inline double now() { return nowSec(); }
+int gCasterMask = 7;  // the harness's "shadowmaps casters m": 1 the map's terrain, 2 its instances, 4 the cars
 inline void casters(const float* lightVp, const float* eye, int, float minRadius) {
-    if (bmapg::g.active) bmgl::drawShadow(bmapg::g.map, lightVp, eye, minRadius);
-    sbg::drawShadowCasters(lightVp);
+    if (bmapg::g.active && (gCasterMask & 3)) bmgl::drawShadow(bmapg::g.map, lightVp, eye, minRadius, gCasterMask & 3);
+    if (gCasterMask & 4) sbg::drawShadowCasters(lightVp);
 }
 unsigned gLastSwap = ~0u;
 float gFarTest = 0;  // the harness's "shadowmaps far m": the far cap instead of the draw distance
@@ -3502,7 +3503,8 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
     pthread_mutex_unlock(&bmapg::gLock);
 }
 // The harness: "shadowmaps 0|1|2" sets the mode, "shadowmaps stat" tells what the last frame drew;
-// "far m" caps the reach (0: the draw distance); "glerror" leaves a GL error pending and "lose"
+// "far m" caps the reach (0: the draw distance); "casters m" draws only some casters (1 the map's
+// terrain, 2 its instances, 4 the cars: which of them casts a shadow); "glerror" leaves a GL error pending and "lose"
 // deletes the maps behind their back (as a lost context does) - shadow maps must come back from both.
 inline const char* debugCommand(const char* cmd) {
     static char out[320];
@@ -3519,6 +3521,11 @@ inline const char* debugCommand(const char* cmd) {
         snprintf(out, sizeof out, "shadow maps far cap %.0f", gFarTest);
         return out;
     }
+    if (!strncmp(cmd, "casters ", 8)) {
+        gCasterMask = atoi(cmd + 8) & 7;
+        snprintf(out, sizeof out, "shadow maps casters %d", gCasterMask);
+        return out;
+    }
     if (!strcmp(cmd, "glerror")) {
         glBindTexture(0x1234, 0);  // GL_INVALID_ENUM, left pending
         snprintf(out, sizeof out, "shadow maps: a GL error left pending");
@@ -3531,7 +3538,7 @@ inline const char* debugCommand(const char* cmd) {
         return out;
     }
     int m = atoi(cmd);
-    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2, stat, far m, glerror or lose";
+    if (m < 0 || m > 2) return "shadowmaps: 0, 1, 2, stat, far m, casters m, glerror or lose";
     gShadowMaps = m;
     snprintf(out, sizeof out, "shadow maps %d", m);
     return out;

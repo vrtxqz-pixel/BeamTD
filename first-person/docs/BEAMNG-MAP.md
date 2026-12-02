@@ -149,8 +149,9 @@ look for occluders in its voxel volume only, and a BeamNG map's volume is one vo
 - **Shadow maps** (Options > Graphics > Shadow maps: Off, On, High; experimental, Off by default;
   `native/shadowmap.h`, `native/shadowmap_gl.h`): three cascades from the sun (10 / 35 / 120 m from the
   eye at 1024 x 1024; High 14 / 50 / 220 m at 2048), drawn before the G-buffer pass from the map's
-  instances and terrain (`drawShadow`: the cascade's box, a detail level coarser than the view;
-  decals, glass and water cast nothing; cutouts by their alpha) and the soft-body cars. The engine's
+  instances and terrain (`drawShadow`: the cascade's box; the terrain at the view's detail since v87,
+  the instances a detail level coarser; decals, glass and water cast nothing; cutouts by their alpha)
+  and the soft-body cars. The engine's
   sun pass is patched as it compiles (`native/shader_fix.h`) to multiply the sun by four filtered
   lookups; a pixel fully in the maps' shadow skips the engine's ray march. The far cascades are redrawn
   every second and fourth frame. The cars' contact shadow is lighter with them on (0.35, was 0.6).
@@ -189,6 +190,25 @@ is too low".
   the uniforms; a sampler object on their unit would replace the depth comparison. The FPS overlay's
   "Shadow maps" line now says how far they reach ("4 maps to 800 m") or why they are off (the sun
   pass not found, the sun too low, the GPU refused them with its error, no camera).
+
+### v87: no stray shadows on open ground
+
+The phone test of v86 ("good, average fps 22-30"): "some random shadow appears" - dark streaks and
+blobs on Pepper Valley's open desert with nothing above them (Shadow maps High, Ray tracing off).
+- **Cause**: v85 drew the terrain into the shadow maps a detail level coarser than the view (half the
+  heights). A coarser level is a chord across every dip, rut and wash, so it lies up to tens of
+  centimetres above the ground the camera sees there, more than the maps' bias near the camera; the
+  ground under it shadowed itself, sharp-edged and as dark as a real shadow. Pepper Valley's 0.75 m
+  heights: the coarser level stands more than 10 cm above them at 1.3% of the points, 20 cm at 0.17%
+  (road edges, ruts, small washes), the next coarser pair 4.1% and 0.9%.
+- **Found with** `shadowmaps casters m` (harness: 1 the terrain, 2 the instances, 4 the cars): at an
+  open desert spot (-1510, 1338) with the camera 12 m up looking towards the sun, every stray shadow
+  came from the terrain alone, none from the bushes or cars.
+- **Fix** (`bmap_gl.h` `terLevel`): the shadow maps draw each terrain chunk at the level the view draws
+  it at, one function for both. On the desktop renderer the shadow maps there took 7.0 -> 10.6 ms a
+  frame on High and 3.2 -> 5.1 ms on On (llvmpipe, relative only); the instances stay a level coarser.
+  Harness (`rh_shadowmaps.py`, terrain alone, High against Off): 1.36% of the open ground darker before
+  (1.78% at 1200 x 540), none after.
 
 ## Roads for the minimap (NAV1, v84)
 
