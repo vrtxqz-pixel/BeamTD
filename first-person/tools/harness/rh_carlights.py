@@ -36,9 +36,9 @@ shutil.copy(car, os.path.join(files, 'softbody', name + '.sbc'))
 SHOTS = {'off': 64, 'brake': 70, 'reverse': 77, 'hazard': 84, 'front off': 96, 'high beam': 104}
 lines = ['+5 tp 21 1.6 -22', '+8 sb spawn %s 21 1.6 -14 3.14159' % name, '+10 sky on 23 90 55 1',
          '+58 sb face 21 -14', '+62 sb lamps 0', '+64 shot',
-         '+65 sb lamptest 0 1 0 1 0', '+69 sb lamps 0', '+70 shot',
-         '+71 sb lamptest 0 0 0 0 1', '+76 sb lamps 0', '+77 shot',
-         '+78 sb lamptest 0 0 3 0 0', '+83 sb lamps 0', '+84 shot',
+         '+65 sb lamptest 0 1 0 1 0', '+69 sb lamps 0', '+69 carlight ground 0', '+70 shot',
+         '+71 sb lamptest 0 0 0 0 1', '+76 sb lamps 0', '+76 carlight ground 0', '+77 shot',
+         '+78 sb lamptest 0 0 3 0 0', '+83 sb lamps 0', '+83 carlight ground 0', '+84 shot',
          '+85 tp 21 1.6 -5', '+86 sb face 21 -14', '+87 sb lamptest 0 0 0 0 0', '+96 shot',
          '+97 sb lamptest 0 2 0 0 0', '+103 sb lamps 0', '+103 carlight', '+104 shot',
          '+105 sb break taillight_R 0', '+107 sb lamptest 0 1 0 1 0', '+108 sb lamps 0', '+110 end']
@@ -101,6 +101,24 @@ check(cl and int(cl.group(1)) >= 2 and cl.group(2) == '0',
       'their light drawn into the engine\'s light buffer after its lamps: %s' % (cl and cl.group(0).split('-> ')[1]))
 
 
+def ground(frame):  # "carlight ground": the brightest ground each kind of lamp lights, and under the car
+    m = re.search(r'mod \+%d: carlight ground 0 -> ground lights (\d+) head ([\d.]+) tail ([\d.]+) reverse ([\d.]+) '
+                  r'signal ([\d.]+) under ([\d.]+)' % frame, log)
+    return dict(zip(('lights', 'head', 'tail', 'reverse', 'signal', 'under'), (float(x) for x in m.groups()))) if m else None
+
+
+gb, gr, gh = ground(69), ground(76), ground(83)
+print('   ground lit (brightest): low beam %s, braking %s, reverse %s, hazard %s; under the car %s / %s / %s' % (
+    gb and gb['head'], gb and gb['tail'], gr and gr['reverse'], gh and gh['signal'], gb and gb['under'], gr and gr['under'], gh and gh['under']))
+# v90: BeamNG's tail, reverse and indicator lights are spotlights tipped down and out of their lens; v89 cast
+# them all round, through the car onto the ground under it
+check(gb and gh and gb['tail'] > 0.03 and gh['signal'] > 0.01 and max(gb['under'], gh['under']) < 0.01,
+      'braking and the indicators light the ground behind and beside the car, none under it')
+check(gb and gr and 0.02 < gr['reverse'] < 0.35 * gb['head'] and gr['under'] < 0.01,
+      'the reverse lamps light the ground behind it, well below the low beams (%.2f against %.2f)' % (
+          gr and gr['reverse'] or 0, gb and gb['head'] or 0))
+
+
 def frame_of(tag):
     # "+n shot" saves the frame n after the level's first step: the n-th of the shots in order
     keys = sorted(saved)
@@ -130,5 +148,47 @@ if all(x is not None for x in (A, B, C, D, E, F)):
         Image.fromarray(im.astype(np.uint8)).save(os.path.join(out, 'lamps-%s.png' % tag.replace(' ', '-')))
 else:
     check(False, 'the six frames were saved')
+
+# Closed and opened again (v90): the game's Quit destroys its GL context but Android keeps the process,
+# and the shim's statics with it. render_run RH_RESTART does the same (App::shutdown, the context
+# destroyed, a new one through the engine's eglCreateContext, a new App); the second run's lamps must
+# still light the street and the car must look as it did in the first.
+d2 = os.path.join(out, 'restart')
+shutil.rmtree(d2, ignore_errors=True)
+os.makedirs(d2)
+shutil.copy(os.path.join(assets, 'options.xml'), d2)
+once = ['+5 tp 21 1.6 -22', '+8 sb spawn %s 21 1.6 -14 3.14159' % name, '+10 sky on 23 90 55 1', '+58 sb face 21 -14',
+        '+60 sb lamptest 0 1 0 1 0', '+66 carlight', '+66 sb stat 0', '+67 shot', '+68 end']
+for k in (1, 2):
+    open(os.path.join(d2, 'mod%d.txt' % k), 'w').write('\n'.join(once) + '\n')
+env2 = dict(env, RH_RESTART='1', RH_MOD_SCRIPT=os.path.join(d2, 'mod1.txt'), RH_MOD_SCRIPT2=os.path.join(d2, 'mod2.txt'))
+with open(os.path.join(d2, 'run.log'), 'w') as lf:
+    rc2 = subprocess.run([rr, shim, assets, d2, '700', '640', '360', 'mission:test', ''], env=env2, cwd=d2,
+                         stdout=lf, stderr=subprocess.STDOUT, timeout=1800).returncode
+log2 = open(os.path.join(d2, 'run.log')).read()
+runs = log2.split('render_run: restart at frame')
+check(rc2 == 0 and len(runs) == 2, 'closed and opened again in the same process (rc %d): %s' % (
+    rc2, (re.search(r'restart at frame [^\n]*', log2) or re.search(r'$', '')).group(0)))
+cls = [re.search(r'mod \+66: carlight -> carlight drawn (\d+) why (\d+)', r) for r in runs]
+stats = [re.search(r'mod \+66: sb stat 0 -> car0 [^\n]* drawn (\d+) tris (\d+)', r) for r in runs]
+shots = [re.findall(r'render_run: saved (\S+frame\d+\.ppm)', r) for r in runs]
+desc = lambda m: m.group(0).split('-> ')[1] if m else 'none'  # noqa: E731
+check(len(cls) == 2 and cls[0] and int(cls[0].group(1)) >= 2 and cls[0].group(2) == '0', 'first run: the lamps\' light drawn: %s' % desc(cls[0]))
+check(len(cls) == 2 and cls[1] and int(cls[1].group(1)) >= 2 and cls[1].group(2) == '0',
+      'opened again: the lamps\' light drawn again: %s' % (desc(cls[1]) if len(cls) == 2 else 'no second run'))
+if len(shots) == 2 and shots[0] and shots[1]:
+    S1, S2 = (np.asarray(Image.open(s[-1]).convert('RGB')).astype(np.float64) for s in shots)
+    h, w = S1.shape[:2]
+    mid = (slice(int(0.2 * h), int(0.9 * h)), slice(int(0.2 * w), int(0.8 * w)))
+    redn = lambda im: int(((im[..., 0] > 140) & (im[..., 0] > 2.2 * im[..., 1]) & (im[..., 0] > 2.2 * im[..., 2]))[mid].sum())  # noqa: E731
+    diff = float(np.abs(S1 - S2).mean())
+    print('   opened again: red pixels %d -> %d, mean difference %.2f of 255 (car drawn %s / %s)' % (
+        redn(S1), redn(S2), diff, stats[0] and stats[0].group(1), len(stats) == 2 and stats[1] and stats[1].group(1)))
+    check(redn(S2) >= 0.7 * redn(S1) and redn(S1) >= 40 and diff < 6.0,
+          'and the car, its lamps and the night look as they did before (red %d -> %d, difference %.2f)' % (redn(S1), redn(S2), diff))
+    for k, im in ((1, S1), (2, S2)):
+        Image.fromarray(im.astype(np.uint8)).save(os.path.join(out, 'restart-run%d.png' % k))
+else:
+    check(False, 'opened again: a frame from each run')
 print('rh_carlights: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)

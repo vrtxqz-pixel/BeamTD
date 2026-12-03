@@ -50,6 +50,21 @@ struct Gpu {
     int maxFaces;
 } gGpu;
 
+// A new GL context (native/glgen.h): the names above were the old one's - forgotten, not deleted;
+// gpuInit makes everything again.
+inline void weaponForget() {
+    Gpu& g = gGpu;
+    for (wv::Mesh& m : g.mesh) {
+        free(m.verts);
+        free(m.centre);
+        free(m.normal);
+    }
+    free(g.order);
+    free(g.key);
+    free(g.idx);
+    g = Gpu();
+}
+
 const char* kVS3 =
     "#version 300 es\n"
     "layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aCol;\n"

@@ -647,6 +647,14 @@ inline void discard() {
     job::gNGroups = 0;
 }
 inline void waitStep() { job::wait(); }
+// A new engine in the same process (the game opened again, native/glgen.h): the cars were the old one's
+// level's - freed here (sbgl::forget then drops their GL names without deleting them).
+inline void newEngine() {
+    discard();
+    for (Slot& s : gCars)
+        if (s.used) freeSlot(s, false);
+    gScene = nullptr;
+}
 
 // ---- lamps (v89, sb::LampDef) -------------------------------------------------------------------------
 // Once a frame on the game's thread, from the cars as their last step left them: the driven car's
@@ -696,10 +704,10 @@ inline bool hasLamps(int i) { return i >= 0 && i < kMaxCars && gCars[i].used && 
 
 // The light car i's lit lamps cast this frame (native/carlight_gl.h adds it to the engine's light buffer
 // after its own lamps): each headlight a cone from its lens (low beam a little down and wide, high beam
-// level, narrow and long), reverse lamps a wide cone behind, braking tail lamps red round them, the
-// indicators amber while their signal is lit. A lamp of a kind within 0.3 m of one already cast shares
-// its light. At most maxn, headlights first.
-struct LampLight { Vec3 at, colour; float reach; Vec3 dir; float cosOuter, cosInner; };  // cosOuter < -1: all round
+// level, narrow and long); reverse lamps, braking tail lamps and lit indicators a wide cone out of their
+// lens and down. A lamp of a kind within 0.3 m of one already cast shares its light. At most maxn,
+// headlights first.
+struct LampLight { Vec3 at, colour; float reach; Vec3 dir; float cosOuter, cosInner; uint8_t kind; };  // cosOuter < -1: all round
 inline int lampLights(int i, LampLight* out, int maxn) {
     if (!hasLamps(i)) return 0;
     const Slot& s = gCars[i];
@@ -723,6 +731,7 @@ inline int lampLights(int i, LampLight* out, int maxn) {
             placed[nPlaced] = p;
             placedKind[nPlaced++] = L.kind;
             LampLight o;
+            o.kind = L.kind;
             float k = 1.5f, ahead = 0.3f;
             o.reach = 4.0f;
             o.cosOuter = o.cosInner = -2.0f;
@@ -735,21 +744,79 @@ inline int lampLights(int i, LampLight* out, int maxn) {
                 o.cosOuter = high ? 0.914f : 0.848f;  // 24 / 32 degrees
                 o.cosInner = high ? 0.985f : 0.951f;  // 10 / 18 degrees
                 ahead = 0.15f;
-            } else if (L.kind == sb::LAMP_REVERSE) {
-                k = 14.0f;
-                o.reach = 12.0f;
-                o.cosOuter = 0.707f;  // 45 degrees
-                o.cosInner = 0.906f;
+            } else {
+                // v90, as BeamNG's reverse, brake and indicator lights (their SPOTLIGHT props): tipped down
+                // (baseRotation x -40) in a 120-degree cone fading from its axis (lightInnerAngle 0), so they
+                // light the ground behind or beside the car and none under it; dimmer than the low beam
+                // (lightBrightness 0.3 reverse, 0.5 brake, 0.2 indicators against its 0.8). v89 cast these all
+                // round (through the car onto the ground under it) and the reverse lamps as bright as
+                // headlights.
+                aim = sb::unit(dir - c.up * 0.7f);  // 35 degrees down
+                o.cosOuter = 0.5f;
+                o.cosInner = 1.0f;
                 ahead = 0.15f;
-            } else if (L.kind == sb::LAMP_SIGNAL) {
-                k = 1.6f;
-                o.reach = 3.5f;
+                if (L.kind == sb::LAMP_REVERSE) {
+                    k = 2.5f;
+                    o.reach = 9.0f;
+                } else if (L.kind == sb::LAMP_TAIL) {
+                    k = 2.5f;
+                    o.reach = 6.0f;
+                } else {
+                    k = 1.6f;
+                    o.reach = 4.0f;
+                }
             }
             const sb::V3 at = p + dir * ahead;
             o.at = Vec3{at.x, at.y, at.z};
             o.colour = Vec3{L.colour[0] * k, L.colour[1] * k, L.colour[2] * k};
             o.dir = Vec3{aim.x, aim.y, aim.z};
             out[n++] = o;
+        }
+    return n;
+}
+// What one light adds at p (surface normal n), as carlight_gl.h's shader adds it (keep the two alike),
+// by its brightest channel.
+inline float lampLightAt(const LampLight& L, sb::V3 p, sb::V3 n) {
+    const sb::V3 d = sb::v3(L.at.x, L.at.y, L.at.z) - p;
+    const float dist = sb::len(d);
+    if (dist >= L.reach || dist < 1e-3f) return 0;
+    float win = dist / L.reach;
+    win *= win;
+    win *= win;
+    win = fmaxf(0.0f, 1.0f - win);
+    win *= win;
+    float att = win / (dist * dist + 2.0f);
+    const sb::V3 l = d * (1.0f / dist);
+    if (L.cosOuter > -1.5f) {
+        const float x = -(L.dir.x * l.x + L.dir.y * l.y + L.dir.z * l.z);
+        const float t = fminf(fmaxf((x - L.cosOuter) / (L.cosInner - L.cosOuter), 0.0f), 1.0f);
+        att *= t * t * (3.0f - 2.0f * t);
+    }
+    const float nl = fmaxf(n.x * l.x + n.y * l.y + n.z * l.z, 0.0f);
+    return fmaxf(L.colour.x, fmaxf(L.colour.y, L.colour.z)) * att * nl;
+}
+// The harness's "carlight ground i": the light car i's lamps cast on flat ground at the bottom of its
+// wheels, 0.2 m apart over 24 x 24 m round it - the brightest point lit by each kind of lamp, and the
+// brightest under the car (its box less 0.25 m all round; the car's lights cast no shadows).
+inline int groundLight(int i, float* byKind, float* under) {
+    for (int k = 0; k < 6; ++k) byKind[k] = 0;
+    *under = 0;
+    LampLight ll[8];
+    const int n = lampLights(i, ll, 8);
+    if (!n) return 0;
+    sb::V3 lo, hi;
+    sb::bounds(gCars[i].car, &lo, &hi);
+    const sb::V3 up = sb::v3(0, 1, 0);
+    const float cx = 0.5f * (lo.x + hi.x), cz = 0.5f * (lo.z + hi.z);
+    for (float x = cx - 12; x <= cx + 12; x += 0.2f)
+        for (float z = cz - 12; z <= cz + 12; z += 0.2f) {
+            const sb::V3 p = sb::v3(x, lo.y, z);
+            const bool below = x > lo.x + 0.25f && x < hi.x - 0.25f && z > lo.z + 0.25f && z < hi.z - 0.25f;
+            for (int k = 0; k < n; ++k) {
+                const float e = lampLightAt(ll[k], p, up);
+                if (e > byKind[ll[k].kind % 6]) byKind[ll[k].kind % 6] = e;
+                if (below && e > *under) *under = e;
+            }
         }
     return n;
 }

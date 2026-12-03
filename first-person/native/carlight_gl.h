@@ -53,6 +53,7 @@ GLint gLoc[7];  // uDepth uNormal uVpInv uN uPos uCol uDir
 bool gTried, gOk;
 int gDrawn;  // lights drawn in the last frame (harness)
 int gWhy;    // 0 drawn or nothing to draw, 1 no program, 2 no lamp pass state found (harness)
+unsigned gAt = ~0u;  // the frame the engine's lamp pass last ran (the overlay: whether it runs at all)
 
 inline GLuint shader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -127,6 +128,7 @@ BindLightFn e_bindLight;  // HdrTarget::bindLightBuffer (fp_shim.cpp resolves it
 inline void afterLamps(const void* hdr, unsigned frame) {
     gDrawn = 0;
     gWhy = 0;
+    gAt = frame;
     sbg::LampLight ll[kMax];
     int n = 0;
     for (int i = 0; i < sbg::kMaxCars && n < kMax; ++i) n += sbg::lampLights(i, ll + n, kMax - n);

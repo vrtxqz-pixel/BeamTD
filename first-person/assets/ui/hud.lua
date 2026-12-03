@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v89"
+FP_BUILD = "v90"
 
 function init()
 	villageColorSync()
@@ -396,6 +396,17 @@ function draw()
 					p[26], p[27], p[28], p[29], p[30])
 			elseif p[31] == 2 then
 				str = str .. "\nGPU: no timer queries on this GPU"
+			end
+			-- Ours (v90): the driven car's lamps lighting the world, or why they do not
+			if p[32] ~= nil and p[32] > 0 then
+				local why = {"their shader did not compile on this GPU", "the G-buffer was not found", "the light buffer was not found"}
+				if p[33] < 0 then
+					str = str .. "\nCar lights: off (the engine's lamp pass did not run)"
+				elseif p[33] > 0 then
+					str = str .. "\n" .. string.format("Car lights: %d of %d", p[33], p[32])
+				else
+					str = str .. "\nCar lights: off (" .. (why[p[34]] or "not drawn") .. ")"
+				end
 			end
 		end
 		-- Ours ("Extra" tab): where the camera is and where it points, so a

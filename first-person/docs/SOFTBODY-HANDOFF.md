@@ -1,4 +1,27 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77 and v89 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89 and v90 below)
+
+## v90: car lights after reopening the game, lights that stay out from under the car (draft release FIRSTPERSON_BETA90, draft PR stacked on #17)
+- The user's v89 phone test (Adreno 740, 2400 x 1080, night, low beams): "the reversing lights looks like
+  headlights", "the blinking lights and break lights some how go through under the car", "the lights
+  dont work anymore after close the game then open back"; overlay: 17 FPS, Frame 28.7 ms, GPU 42.5 ms
+  (shadow maps 2.9, world 17.8, rest 21.7), car physics 14.5 ms on its own thread, frame waited 0.0 ms.
+- Reopening: Quit destroys the engine's EGL context (Window::destroy) but no exit() follows, so Android
+  keeps the process and every static of the shim; the next launch's engine makes a new context in which
+  our cached GL names mean nothing or one of its own objects. In the harness (`render_run` RH_RESTART)
+  the reopened game had no soft-body car and no first-person weapon (GL_INVALID_VALUE), and the sky glue
+  kept writing through the old App's freed SkyRenderer. Fix: `native/glgen.h`, a hook on the
+  engine's eglCreateContext that has every module forget its names and the engine's program numbers
+  (never deleting them) before the new engine compiles anything, frees the old level's cars and drops
+  the old scene and SkyRenderer pointers. Pausing keeps the context (only the surface goes).
+- Lights: reverse, brake and indicator lights now cast as BeamNG's props (`docs/SOFTBODY.md`, "Lamps").
+  `rh_carlights.py` checks nothing lands under the car (`carlight ground`), the reverse lamps stay well
+  below the low beams, and a reopened game draws the same night frame. The FPS overlay's new "Car
+  lights" line says how many lights were drawn or why none were.
+- Tests: the full `make -i test` (SB_CAR hatch, BMAP_MOD Grid Map, BMAP_BIG_MOD Pepper Valley): 350 checks
+  ok, no FAIL; the only errors are test_picker_dex's two steps (the recipe moves `classes.dex` aside), 22 min.
+  rh_carlights: reverse ground 0.70 against the low beams' 4.28, under the car 0.0 braking, reversing and
+  on hazards, the reopened game 1.10 of 255 apart. Grid Map closed and opened again (the pickup, an ad-hoc
+  `render_run` RH_RESTART run): 1.58 of 255 apart, 8 car lights in both runs, no GL error (v89: 35.4).
 
 ## v89: the step on a worker thread, BeamNG's lamps (draft release FIRSTPERSON_BETA89, draft PR stacked on #16)
 - The user: "add real car lights (BeamNG glowMap lamps that glow, headlight/brake/reverse/blinker

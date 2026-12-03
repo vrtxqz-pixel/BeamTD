@@ -58,6 +58,7 @@
 #include "grab.h"
 #include "start_guard.h"
 #include "sb_audio.h"
+#include "glgen.h"
 #include "shader_fix.h"
 struct lua_State;
 typedef int (*lua_CFunction)(lua_State*);
@@ -3126,12 +3127,13 @@ int lua_FpSetShadowMaps(lua_State* L) {
 extern "C" __attribute__((visibility("default"))) void fp_set_upscale(int on) { us::gS.enabled = on != 0; }
 // ... and reads the SceneData physics runs on (lights, bodies) for its checks.
 extern "C" __attribute__((visibility("default"))) void* fp_debug_scene() { return gPhysScene; }
+void carLightsInfo(float* out);  // below, with native/carlight_gl.h
 // Frame ms and worst; then for physics, breaking, particle simulation, particle
 // drawing and world drawing: ms and worst; then contacts made and kept.
 int lua_FpGetPerf(lua_State* L) {
-    // 31 values: Lua 5.1 only promises a C function 20 free slots (v89's 10 more wrote past the stack
+    // 34 values: Lua 5.1 only promises a C function 20 free slots (v89's 10 more wrote past the stack
     // while the overlay was up, and the frame came out different)
-    const int kValues = 7 + 2 * Perf::SHADOWS + 4 + 10;
+    const int kValues = 7 + 2 * Perf::SHADOWS + 4 + 10 + 3;
     if (!l_checkstack || !l_checkstack(L, kValues)) return 0;
     gpuT::asked();  // the overlay is up: the GPU's time is measured while it is
     const Perf& p = gPerf;
@@ -3147,6 +3149,9 @@ int lua_FpGetPerf(lua_State* L) {
     l_pushnumber(L, gpuT::gLast[gpuT::SHADOWMAPS]); l_pushnumber(L, gpuT::gLast[gpuT::GBUFFER]);
     l_pushnumber(L, gpuT::gLast[gpuT::BEFORE] + gpuT::gLast[gpuT::AFTER]);
     l_pushnumber(L, gpuT::gState);
+    float lights[3];
+    carLightsInfo(lights);
+    for (float v : lights) l_pushnumber(L, v);
     return kValues;
 }
 int lua_FpSetTool(lua_State* L) {
@@ -3500,6 +3505,14 @@ void h_lampRender(void* self, void* hdr, const void* scene, const void* cull, co
     o_lampRender(self, hdr, scene, cull, cam, w, h, f, sv, a, b, c);
     if (gActive) clgl::afterLamps(hdr, gSwaps);
 }
+// The FPS overlay (v90): the driven car's lamp lights - how many it casts, how many the light pass drew
+// (-1: the engine's lamp pass did not run) and why not (carlight_gl.h gWhy).
+void carLightsInfo(float* out) {
+    sbg::LampLight ll[clgl::kMax];
+    out[0] = gSbDrive >= 0 ? (float)sbg::lampLights(gSbDrive, ll, clgl::kMax) : 0.0f;
+    out[1] = gSwaps - clgl::gAt <= 2u ? (float)clgl::gDrawn : -1.0f;
+    out[2] = (float)clgl::gWhy;
+}
 #include "shadowmap_gl.h"
 
 // ---- shadow maps (native/shadowmap_gl.h): Options > Graphics > Shadow maps -------------------------
@@ -3602,6 +3615,32 @@ int lua_FpShadowMapInfo(lua_State* L) {
     return 5;
 }
 #include "daylight_glue.h"
+
+// A new engine context (native/glgen.h): the game opened again in the process Android kept after Quit.
+// Before the new engine compiles anything, every module forgets the GL names and engine program numbers
+// it holds (they were the old context's) and the old level's soft-body cars and scene go.
+typedef void* (*CreateCtxFn)(void* dpy, void* cfg, void* share, const int* attr);
+CreateCtxFn o_createCtx;
+void* h_createCtx(void* dpy, void* cfg, void* share, const int* attr) {
+    void* ctx = o_createCtx(dpy, cfg, share, attr);
+    if (!ctx) return ctx;
+    ++glgen::gGen;
+    sbg::newEngine();
+    sky::newEngine();
+    gPhysScene = nullptr;
+    sbgl::forget();
+    clgl::lost();
+    bmgl::forgetGl();
+    smgl::forget();
+    dlgl::forget();
+    gpuT::reset();
+    us::forget();
+    weaponForget();
+    fx::forget();
+    lines::forget();
+    LOG("GL context %u: our GL objects are made again in it", glgen::gGen);
+    return ctx;
+}
 // The driven car's headlights (the HUD's button: low, then high beam), as the engine's lights for this
 // frame: two warm lamps a little ahead of its nose, and on high beam a third further down the road.
 // Soft-body cars with BeamNG's lamps (LMP1, v89) light the world through native/carlight_gl.h instead.
@@ -3647,6 +3686,14 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
     if (!strcmp(cmd, "carlight")) {  // the cars' lamp light pass (native/carlight_gl.h): lights drawn last frame, why not
         static char out[96];
         snprintf(out, sizeof out, "carlight drawn %d why %d program %d", clgl::gDrawn, clgl::gWhy, clgl::gOk ? 1 : 0);
+        return out;
+    }
+    if (!strncmp(cmd, "carlight ground ", 16)) {  // v90: the brightest ground each kind of lamp lights, and under the car
+        static char out[160];
+        float k[6], under;
+        const int n = sbg::groundLight(atoi(cmd + 16), k, &under);
+        snprintf(out, sizeof out, "ground lights %d head %.3f tail %.3f reverse %.3f signal %.3f under %.3f", n, k[sb::LAMP_HEAD],
+                 k[sb::LAMP_TAIL], k[sb::LAMP_REVERSE], k[sb::LAMP_SIGNAL], under);
         return out;
     }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
@@ -4712,6 +4759,7 @@ __attribute__((constructor)) void init() {
         {"_ZN10VoxelStore14setBudgetBytesEx", (void*)h_storeBudget, (void**)&o_storeBudget},
         {"_ZN7Content14readCompressedERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERNS0_6vectorIhNS4_IhEEEE", (void*)h_readCompressed, (void**)&o_readCompressed},
         {"eglSwapBuffers", (void*)h_swap, (void**)&o_swap},
+        {"eglCreateContext", (void*)h_createCtx, (void**)&o_createCtx},
         {"_ZNK7Physics14collectImpactsERNSt6__ndk16vectorINS_6ImpactENS0_9allocatorIS2_EEEE", (void*)h_collectImpacts, (void**)&o_collectImpacts},
         {"_ZN3App20applyCollisionDamageEv", (void*)h_applyCollisionDamage, (void**)&o_applyCollisionDamage},
         {"_ZN3App14updateShootingEiif", (void*)h_updateShooting, (void**)&o_updateShooting},

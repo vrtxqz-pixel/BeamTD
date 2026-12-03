@@ -700,4 +700,24 @@ inline void drawDepth(const float* lightVp, int ci, int di, const sb::Def& d, co
     glBindVertexArray(0);
 }
 
+// A new GL context (native/glgen.h): every name above was the old one's - forgotten, not deleted. The
+// models (their meshes and textures stay in memory), node textures and programs are made again as they
+// are next drawn.
+inline void forget() {
+    for (DefGl& g : gDef) {
+        g.ready = g.failed = false;
+        g.vao = g.vbo = g.ibo = 0;
+        memset(g.tex, 0, sizeof g.tex);
+    }
+    for (CarGl& g : gCar) {
+        g.nodes = 0;
+        g.primed = false;
+    }
+    gNDead = 0;
+    gProgFailed = gDepthFailed = false;
+    gDeferred = gForward = gDepth = Prog();
+    gGbDepth = gGbNormal = 0;
+    gGbFrame = ~0u;
+}
+
 }  // namespace sbgl

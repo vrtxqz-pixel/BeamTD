@@ -109,6 +109,13 @@ inline void destroy() {
     gGl.renders = keep.renders;
     gGl.gpuFailed = keep.gpuFailed;
 }
+// A new GL context (native/glgen.h): the names were the old one's - forgotten, not deleted.
+inline void forget() {
+    Gl keep = gGl;
+    gGl = Gl();
+    gGl.renders = keep.renders;
+    gGl.gpuFailed = keep.gpuFailed;
+}
 
 // The cubemap: size x size per face, every mip (GL state saved by the caller).
 inline void makeTexture(int size) {

@@ -48,6 +48,18 @@ inline float* env() {
     void* s = gScene ? gScene : gPhysScene;
     return s ? (float*)((char*)s + kSdEnv) : nullptr;
 }
+// A new engine in the same process (native/glgen.h): the SkyRenderer and scene were the old App's (freed:
+// nothing is written through them again) and the cubemap the old context's; the setting stays and its
+// sky is made again once the next level loads.
+inline void newEngine() {
+    gSkyR = gScene = nullptr;
+    gLoads = 0;
+    gLoadingAt = -1;
+    gSeenLoad = -1;
+    gOrigTex = 0;
+    gApplied = false;
+    gHaveState = false;
+}
 inline GLuint& skyTex() { return *(GLuint*)((char*)gSkyR + kSkyTex); }
 inline float* skyF() { return (float*)((char*)gSkyR + kSkyTex) + 1; }  // [0..3] fog colour, [4..7] fog params, [14] rotation
 

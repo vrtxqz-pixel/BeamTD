@@ -188,6 +188,14 @@ struct State {
     int w = 0, h = 0, outW = 0, outH = 0;
 };
 inline State gS;
+// A new GL context (native/glgen.h): our names and the engine's program numbers (kinds, the tonemap
+// program) were the old one's - forgotten before the new engine links its programs; the option stays.
+inline void forget() {
+    const bool on = gS.enabled, checked = gS.checked;
+    gS = State();
+    gS.enabled = on;
+    gS.checked = checked;
+}
 
 inline GLuint compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);

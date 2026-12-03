@@ -600,6 +600,21 @@ env.FpGetPerf = perf17
 calls.texts = {}
 env.draw()
 assert(not overlayText():find("Moving shadows", 1, true), "an older shim: no such line")
+-- v90: the driven car's lamp lights (values 32-34: how many it casts, how many were drawn or -1, why not)
+for _, c in ipairs({{4, 4, 0, "Car lights: 4 of 4"}, {2, -1, 0, "Car lights: off (the engine's lamp pass did not run)"},
+		{2, 0, 2, "Car lights: off (the G-buffer was not found)"}, {0, 0, 0, nil}}) do
+	env.FpGetPerf = function() return 90, 370, 6.2, 31, 0, 2, 41, 70, 12, 20, 8, 15, 4200, 180, 40, 9, 3, 1.4, 6, 0.5, 2,
+		3.1, 7, 0.0, 0.1, 12.5, 20, 1.0, 6.0, 5.5, 1, c[1], c[2], c[3] end
+	calls.texts = {}
+	env.draw()
+	local t = overlayText()
+	if c[4] then
+		assert(t and t:find(c[4], 1, true) and t:find("GPU: 12.5 ms", 1, true), "the car lights line: " .. tostring(t))
+	else
+		assert(t and not t:find("Car lights", 1, true), "no car lights line while none cast light: " .. tostring(t))
+	end
+end
+env.FpGetPerf = perf17
 reg["options.extra.fpsoverlay"] = 0
 print("hud overlay checks passed")
 print("hud keyboard and clipboard checks passed")

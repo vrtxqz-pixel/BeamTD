@@ -371,6 +371,14 @@ extern "C" __attribute__((visibility("default"))) bool _ZN6Window6createEiiiPKc(
 extern "C" __attribute__((visibility("default"))) void _ZN6Window10pollEventsEv(char* self) {
     if (gFrame >= gFrames || gModEnd) self[0x10] = 1;  // App::run ends its loop
 }
+// App::shutdown's (the game's Quit): on the phone it destroys the window's EGL surface and context too;
+// here RH_RESTART does that itself.
+extern "C" __attribute__((visibility("default"))) void _ZN6Window7destroyEv(char* self) {
+    if (self && *(char**)self) {
+        free(*(char**)self);
+        *(char**)self = nullptr;
+    }
+}
 static void savePpm(int frame) {
     typedef void (*ReadPixels)(int, int, int, int, unsigned, unsigned, void*);
     ReadPixels rp = (ReadPixels)fwd("glReadPixels");
@@ -533,6 +541,24 @@ static void* (*gModScene)();
 static char gModLines[256][320];
 static int gModFrames[256], gNModLines, gModLevel = -1;
 static bool gModRel[256];
+static bool loadModScript(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    gNModLines = 0;
+    char line[400];
+    while (gNModLines < 256 && fgets(line, sizeof line, f)) {
+        int fr, used = 0;
+        if (sscanf(line, "%d %n", &fr, &used) < 1 || line[0] == '#') continue;
+        char* c = line + used;
+        c[strcspn(c, "\r\n")] = 0;
+        gModRel[gNModLines] = line[strspn(line, " \t")] == '+';
+        if (gModRel[gNModLines] && !gModScene) { fclose(f); return false; }
+        gModFrames[gNModLines] = fr;
+        snprintf(gModLines[gNModLines++], sizeof gModLines[0], "%s", c);
+    }
+    fclose(f);
+    return true;
+}
 static void modStep() {
     if (gModLevel < 0 && gModScene && gModScene()) {
         gModLevel = gFrame;
@@ -858,20 +884,7 @@ int main(int argc, char** argv) {
     if (const char* mf = getenv("RH_MOD_SCRIPT")) {
         gModCmd = (const char* (*)(const char*))dlsym(lib, "fp_debug_mod");
         gModScene = (void* (*)())dlsym(lib, "fp_debug_scene");
-        FILE* f = fopen(mf, "r");
-        if (!gModCmd || !f) { fprintf(stderr, "render_run: RH_MOD_SCRIPT needs the shim (fp_debug_mod) and the file\n"); return 2; }
-        char line[400];
-        while (gNModLines < 256 && fgets(line, sizeof line, f)) {
-            int fr, used = 0;
-            if (sscanf(line, "%d %n", &fr, &used) < 1 || line[0] == '#') continue;
-            char* c = line + used;
-            c[strcspn(c, "\r\n")] = 0;
-            gModRel[gNModLines] = line[strspn(line, " \t")] == '+';
-            if (gModRel[gNModLines] && !gModScene) { fprintf(stderr, "render_run: \"+<n>\" lines need the shim's fp_debug_scene\n"); return 2; }
-            gModFrames[gNModLines] = fr;
-            snprintf(gModLines[gNModLines++], sizeof gModLines[0], "%s", c);
-        }
-        fclose(f);
+        if (!gModCmd || !gModScene || !loadModScript(mf)) { fprintf(stderr, "render_run: RH_MOD_SCRIPT needs the shim (fp_debug_mod, fp_debug_scene) and the file\n"); return 2; }
     }
     if (const char* lf = getenv("RH_LIGHTS")) {
         gLightsFrame = atoi(lf);
@@ -879,6 +892,9 @@ int main(int argc, char** argv) {
         gCarve = (void (*)(void*, const float*, float, float, float, int, bool))dlsym(core, "_ZN3App5carveERK4Vec3fffib");
         if (!gDebugScene || !gCarve) { fprintf(stderr, "render_run: RH_LIGHTS needs the shim (fp_debug_scene) and App::carve\n"); return 2; }
     }
+    // One run of the game: a new App, App::init, the level, App::run (twice with RH_RESTART).
+    auto ndk = [](const char* text) { return ndkStr(text); };
+    auto play = [&](char* app) -> int {
     ctor(app);
     char guardPath[1024], retryPath[1024];
     snprintf(guardPath, sizeof guardPath, "%s/startup-guard.txt", gOut);
@@ -894,7 +910,6 @@ int main(int argc, char** argv) {
     printf("render_run: App::init %.0f ms\n", nowMs() - t0);
     printf("render_run: start-up guard tripped %d, guard left %d, retry marker %d\n", app[0x2b72],
            access(guardPath, F_OK) == 0, access(retryPath, F_OK) == 0);
-    auto ndk = [](const char* text) { return ndkStr(text); };
     // RH_SET="key=value,key=value": registry ints set after App::init, as the Options screen does.
     if (const char* set = getenv("RH_SET")) {
         void (*setInt)(void*, const NdkString*, int) = (void (*)(void*, const NdkString*, int))dlsym(core,
@@ -948,6 +963,36 @@ int main(int argc, char** argv) {
     }
     gLastSwap = nowMs();
     run(app);
+    return 0;
+    };
+    if (int rc = play(app)) return rc;
+    if (const char* rs = getenv("RH_RESTART")) {
+        // The game closed and opened again in the same process, as on the phone: Quit runs App::shutdown and
+        // its window destroys the EGL context, the activity finishes, Android keeps the process (and every
+        // library's statics); opening the game makes a new context (the engine's own eglCreateContext import,
+        // which the shim may hook) and a new App. RH_MOD_SCRIPT2: the second run's commands.
+        void (*shutdown)(void*) = (void (*)(void*))dlsym(core, "_ZN3App8shutdownEv");
+        if (atoi(rs) != 2 && shutdown) shutdown(app);
+        typedef unsigned (*DestroyCtx)(EGLDisplay, EGLContext);
+        ((MakeCurrent)dlsym(egl, "eglMakeCurrent"))(gDpy, nullptr, nullptr, nullptr);
+        ((DestroyCtx)dlsym(egl, "eglDestroyContext"))(gDpy, ctx);
+        CreateCtx cc = (CreateCtx)gotEntry(coreName, "eglCreateContext");
+        if (!cc) cc = (CreateCtx)dlsym(egl, "eglCreateContext");
+        ctx = cc(gDpy, cfg, nullptr, ctxAttr);
+        if (!ctx || !((MakeCurrent)dlsym(egl, "eglMakeCurrent"))(gDpy, gSurf, gSurf, ctx)) { fprintf(stderr, "render_run: restart: no new context\n"); return 2; }
+        printf("render_run: restart at frame %d: App::shutdown %s, a new context through %s\n", gFrame,
+               atoi(rs) != 2 && shutdown ? "ran" : "skipped", cc == (CreateCtx)dlsym(egl, "eglCreateContext") ? "Mesa" : "the engine's import");
+        fflush(stdout);
+        gModEnd = false;
+        gModLevel = -1;
+        gNModLines = 0;
+        if (const char* m2 = getenv("RH_MOD_SCRIPT2"))
+            if (!gModCmd || !loadModScript(m2)) { fprintf(stderr, "render_run: RH_MOD_SCRIPT2 needs the shim and the file\n"); return 2; }
+        char* app2 = (char*)calloc(1, 1 << 16);
+        gAppPtr = app2;
+        if (int rc = play(app2)) return rc;
+        app = app2;
+    }
     // Frame times (llvmpipe: relative costs only) and the engine's own GPU profiler zones
     // (App+0x2330, -gputimes: zones of 0x28 bytes, name, total ms, frames).
     double sum = 0;
