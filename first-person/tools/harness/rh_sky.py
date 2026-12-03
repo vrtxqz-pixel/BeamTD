@@ -39,6 +39,10 @@ def run(name, steps, touch=()):
     d = os.path.join(out_root, name)
     os.makedirs(d)
     shutil.copy(os.path.join(assets, 'options.xml'), d)
+    # no FPS overlay: its box (as wide as its longest line, which v89's GPU timings vary) reached the
+    # left patch of the "sun in the middle" check
+    p = os.path.join(d, 'options.xml')
+    open(p, 'w').write(re.sub(r'(fpsoverlay"[^>]*value=")1"', r'\g<1>0"', open(p).read()))
     open(os.path.join(d, 'mod.txt'), 'w').write(''.join('+%d %s\n' % s for s in steps))
     env = dict(os.environ, EGL_PLATFORM='surfaceless', RH_FREECAM='1', RH_DT='0.0333', RH_MOD_SCRIPT=os.path.join(d, 'mod.txt'))
     if touch:
