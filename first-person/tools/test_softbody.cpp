@@ -260,6 +260,74 @@ static WallCrash wallCrash(const sb::Def& d, TestWorld& tw, float kmh, float dam
     return r;
 }
 
+// Bit for bit: every buffer and the solver's state (not the contacts, which stay with the copy stepped).
+static bool sameCar(const sb::Car& a, const sb::Car& b) {
+    const sb::Def& d = *a.d;
+    const size_t nn = (size_t)d.nNodes, nb = (size_t)d.nBeams;
+    bool eq = !memcmp(a.x, b.x, nn * 11 * sizeof(float)) && !memcmp(a.L0, b.L0, (nb * 7 + 1) * sizeof(float)) &&
+              !memcmp(a.broken, b.broken, nb) && !memcmp(a.bent, b.bent, nb) && !memcmp(a.hL0, b.hL0, sizeof(float) * d.nHydros) &&
+              !memcmp(a.hBroken, b.hBroken, (size_t)d.nHydros) && !memcmp(a.tBroken, b.tBroken, (size_t)d.nTors) &&
+              !memcmp(a.sBroken, b.sBroken, (size_t)d.nSlides) && !memcmp(a.groupBroken, b.groupBroken, (size_t)a.nGroups) &&
+              !memcmp(a.dgOn, b.dgOn, (size_t)d.nDg) && !memcmp(a.restPos, b.restPos, nn * sizeof(sb::V3));
+    eq = eq && !memcmp(a.wOmega, b.wOmega, sizeof a.wOmega) && !memcmp(a.wAngle, b.wAngle, sizeof a.wAngle) &&
+         !memcmp(a.wLoad, b.wLoad, sizeof a.wLoad) && !memcmp(a.wContact, b.wContact, sizeof a.wContact) &&
+         !memcmp(a.wPrevPen, b.wPrevPen, sizeof a.wPrevPen) && !memcmp(a.wPos, b.wPos, sizeof a.wPos);
+    eq = eq && !memcmp(&a.origin, &b.origin, sizeof a.origin) && !memcmp(&a.vel, &b.vel, sizeof a.vel) &&
+         !memcmp(&a.anchor, &b.anchor, sizeof a.anchor) && a.gear == b.gear && !memcmp(&a.rpm, &b.rpm, sizeof a.rpm) &&
+         !memcmp(&a.steerState, &b.steerState, sizeof a.steerState) && !memcmp(&a.acc, &b.acc, sizeof a.acc) &&
+         !memcmp(&a.deformation, &b.deformation, sizeof a.deformation) && a.beamsBroken == b.beamsBroken &&
+         a.beamsDeformed == b.beamsDeformed && a.asleep == b.asleep && a.dead == b.dead && a.nDgEvents == b.nDgEvents;
+    return eq;
+}
+
+// v89: the game steps a copy of each car (sb::carCopy, on a worker thread) and copies it back. Through a
+// 120 km/h wall crash at the High damage setting (beams bending and breaking, glass going, impacts) the car
+// stepped that way matches the car stepped itself, bit for bit, every frame.
+static void testCopyStep(const sb::Def& d) {
+    TestWorld tw;
+    tw.build(25);
+    sb::Car a, b, run;
+    initCar(a, d, sb::v3(0, 0.05f, -12), 0);
+    initCar(b, d, sb::v3(0, 0.05f, -12), 0);
+    CHECK(initCar(run, d, sb::v3(5, 0, 5), 1), "%s: the step's copy", d.name);  // its own state is overwritten
+    a.deformScale = b.deformScale = sb::kDamageHigh;
+    int frames = 0, same = 0, impacts = 0, glass = 0;
+    bool copied = true;
+    auto frame = [&](float dt) {
+        sb::step(a, tw.w, dt);
+        sb::visuals(a);
+        copied = copied && sb::carCopy(run, b);
+        sb::step(run, tw.w, dt);
+        copied = copied && sb::carCopy(b, run);
+        sb::visuals(b);
+        sb::Impact ia[sb::kMaxImpacts], ib[sb::kMaxImpacts];
+        const int na = sb::takeImpacts(a, ia, sb::kMaxImpacts), nb = sb::takeImpacts(b, ib, sb::kMaxImpacts);
+        impacts += na;
+        glass += a.nDgEvents;
+        bool eq = na == nb && !memcmp(ia, ib, sizeof(sb::Impact) * (size_t)na) && sameCar(a, b);
+        a.nDgEvents = b.nDgEvents = 0;
+        ++frames;
+        same += eq;
+    };
+    for (int f = 0; f < 90; ++f) frame(1.0f / 30);
+    const float v = 120 / 3.6f;
+    for (int i = 0; i < a.n; ++i) { a.vz[i] -= v; b.vz[i] -= v; }
+    for (int i = 0; i < d.nWheels; ++i) a.wOmega[i] = b.wOmega[i] = a.wSign[i] * v / d.wheels[i].radius;
+    a.handbrake = b.handbrake = false;
+    for (int f = 0; f < 120; ++f) frame(1.0f / 30);
+    printf("%s stepped on a copy (the worker's way): %d of %d frames bit for bit the same through a 120 km/h crash "
+           "(%d beams bent, %d broken, %d impacts, %d windows gone)\n", d.name, same, frames, a.beamsDeformed, a.beamsBroken, impacts, glass);
+    CHECK(copied, "%s: carCopy copies the car both ways", d.name);
+    CHECK(same == frames, "%s: a step on a copy is the car's own step (%d of %d frames the same)", d.name, same, frames);
+    CHECK(a.beamsDeformed > 100 && a.beamsBroken > 0 && impacts > 0, "%s: the crash bends and breaks beams (%d, %d) and hits (%d)",
+          d.name, a.beamsDeformed, a.beamsBroken, impacts);
+    sb::Car other;
+    CHECK(!sb::carCopy(other, a), "%s: no copy into a car that was never set up", d.name);
+    sb::carFree(a);
+    sb::carFree(b);
+    sb::carFree(run);
+}
+
 static void testBox() {
     Blob b;
     sb::Def d;
@@ -699,6 +767,7 @@ static void testReal(const char* path, const char* ppm) {
         }
         sb::carFree(h);
     }
+    testCopyStep(d);
     if (ppm) writePPM(ppm, k);
     {   // the damage setting (the Spawn panel): BeamNG's values (Low) crumple least, High most; at Normal a
         // 50 km/h wall crash crushes the front about as a real one does

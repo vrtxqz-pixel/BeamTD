@@ -28,6 +28,7 @@ struct Slot {
     bool used;
     int cat;
     sb::Car car;
+    sb::Car run;  // v89: the copy a frame's step runs on, on the worker (frame, finish; sb::carCopy)
     bool driven;
     // sounds (native/sb_audio.h): the engine runs while the car is driven, BeamNG's starter first
     bool engineOn;
@@ -325,7 +326,11 @@ inline void sounds(int i, Slot& s, float fdt, double now) {
     c.nDgEvents = 0;
 }
 
+inline void finish();   // the step on the worker taken back (below, with frame)
+inline void discard();  // or dropped, its scene gone
+
 inline void freeSlot(Slot& s, bool) {
+    finish();
     if (s.driven && gSbDrive >= 0) gSbDrive = -1;
     if (&s >= gCars && &s < gCars + kMaxCars) {
         int i = (int)(&s - gCars);
@@ -335,6 +340,7 @@ inline void freeSlot(Slot& s, bool) {
         sba::gEng[i].on = 0;  // its engine falls silent (eased out on the audio thread)
     }
     sb::carFree(s.car);
+    sb::carFree(s.run);
     s = Slot();
 }
 
@@ -344,9 +350,11 @@ inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     if (!sc || !phys || !app || !car::shape(sc, 0)) { say("Not in a level"); return -1; }
     if (!loadDef(ci)) { say(gLoadErr); return -1; }
     if (gScene != sc) {
+        discard();
         for (Slot& s : gCars) if (s.used) freeSlot(s, false);
         gScene = sc;
     }
+    finish();
     int slot = -1;
     for (int i = 0; i < kMaxCars; ++i) if (!gCars[i].used) { slot = i; break; }
     if (slot < 0) { say("Too many soft-body cars (3)"); return -1; }
@@ -354,6 +362,8 @@ inline int spawn(void* app, int ci, sb::V3 at, float yaw) {
     s = Slot();
     const sb::Def& d = gDefs[ci];
     if (!sb::carInit(s.car, d, at, yaw)) { say("Out of memory"); return -1; }
+    // the step's copy (its state comes from car at each step); a car with voxel pieces steps inline
+    if (!d.nPieces && !sb::carInit(s.run, d, at, yaw)) { sb::carFree(s.car); say("Out of memory"); return -1; }
     s.car.deformScale = damage();
     sb::visuals(s.car);
     s.used = true;
@@ -527,16 +537,120 @@ inline bool boxesMeet(sb::V3 alo, sb::V3 ahi, sb::V3 blo, sb::V3 bhi) {
     return alo.x <= bhi.x && blo.x <= ahi.x && alo.y <= bhi.y && blo.y <= ahi.y && alo.z <= bhi.z && blo.z <= ahi.z;
 }
 
+// ---- the cars' step on a worker thread (v89) ---------------------------------------------------------
+// On the phone this step took 11.9 ms of a 23 ms frame on the game's thread (v86's overlay). frame()
+// hands it to a worker, which runs it on each car's copy (Slot::run, sb::carCopy) while the game updates
+// and draws; the next frame() takes it back (finish: the copies back into Slot::car) and takes its results
+// (post: removals, impacts, sounds, the player's boxes). Everything else reads and writes Slot::car on
+// the game's thread as before: whatever changes a car outside frame() calls finish() first, so the step
+// coming back cannot undo the change. The cars shown are one step behind the controls. Inline (the
+// harness's "sb thread 0", a car with voxel pieces, no thread) the step runs on the cars as before v89.
+namespace job {
+struct Group { int n; int idx[kMaxCars]; };
+Group gGroups[kMaxCars];
+int gNGroups = 0;
+float gDt = 0, gFdt = 0;
+bool gOn = true;       // the worker (else inline)
+bool gOut = false;     // a step handed to the worker and not taken back (game thread)
+bool gPostDue = false; // a step taken back whose results the next frame() takes
+double gMs = 0;        // the last step's time on the worker
+pthread_t gThread;
+pthread_mutex_t gM = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t gCv = PTHREAD_COND_INITIALIZER;
+bool gStarted = false, gFailed = false;
+bool gGo = false, gBusy = false;  // under gM
+
+// The groups' cars stepped: their copies (the worker) or the cars themselves (inline).
+inline void stepAll(bool copies) {
+    for (int g = 0; g < gNGroups; ++g) {
+        sb::Car* cars[kMaxCars];
+        const sb::World* worlds[kMaxCars];
+        const int n = gGroups[g].n;
+        for (int k = 0; k < n; ++k) {
+            Slot& s = gCars[gGroups[g].idx[k]];
+            cars[k] = copies ? &s.run : &s.car;
+            worlds[k] = &gGrids[gGroups[g].idx[k]].w;
+        }
+        if (n == 1) sb::step(*cars[0], *worlds[0], gDt);
+        else sb::stepTogether(cars, worlds, n, gDt);
+    }
+}
+inline void* worker(void*) {
+    pthread_mutex_lock(&gM);
+    for (;;) {
+        while (!gGo) pthread_cond_wait(&gCv, &gM);
+        gGo = false;
+        gBusy = true;
+        pthread_mutex_unlock(&gM);
+        const double t0 = nowSec();
+        stepAll(true);
+        gMs = (nowSec() - t0) * 1000.0;
+        pthread_mutex_lock(&gM);
+        gBusy = false;
+        pthread_cond_broadcast(&gCv);
+    }
+    return nullptr;
+}
+// Until the worker is idle. Any thread: a BeamNG map unloading waits for the step that reads its terrain.
+inline void wait() {
+    if (!gStarted) return;
+    pthread_mutex_lock(&gM);
+    while (gGo || gBusy) pthread_cond_wait(&gCv, &gM);
+    pthread_mutex_unlock(&gM);
+}
+inline bool start() {
+    if (gStarted) return true;
+    if (gFailed) return false;
+    if (pthread_create(&gThread, nullptr, worker, nullptr) != 0) {
+        gFailed = true;
+        LOG("soft-body cars: no worker thread, the step runs on the game's thread");
+        return false;
+    }
+    pthread_detach(gThread);
+    gStarted = true;
+    return true;
+}
+}  // namespace job
+
+inline void post(void* phys, void* sc, float fdt, double now);  // below
+
+inline void finish() {
+    if (!job::gOut) return;
+    const double t0 = nowSec();
+    job::wait();
+    const double waited = (nowSec() - t0) * 1000.0;
+    job::gOut = false;
+    for (int g = 0; g < job::gNGroups; ++g)
+        for (int k = 0; k < job::gGroups[g].n; ++k) {
+            Slot& s = gCars[job::gGroups[g].idx[k]];
+            if (s.used) sb::carCopy(s.car, s.run);
+        }
+    job::gPostDue = true;
+    gStepMs = job::gMs;
+    ::gPerf.cur[Perf::CARSTEP] += (float)job::gMs;
+    ::gPerf.cur[Perf::CARWAIT] += (float)waited;
+}
+inline void discard() {
+    job::wait();
+    job::gOut = false;
+    job::gPostDue = false;
+    job::gNGroups = 0;
+}
+inline void waitStep() { job::wait(); }
+
 inline void frame(void* phys, void* sc, float dt) {
     if (!sc) return;
     __atomic_store_n(&sba::gFade, 0, __ATOMIC_RELAXED);  // the game runs: the cars' sounds play on
     if (gScene && sc != gScene) {
+        discard();
         for (Slot& s : gCars) if (s.used) freeSlot(s, false);
         gScene = nullptr;
     }
     double now = nowSec();
     float fdt = fminf(fmaxf(dt, 0.0f), 0.1f);
-    gGridMs = gStepMs = gPoseMs = 0;
+    gGridMs = gPoseMs = 0;
+    finish();  // the last frame's step, from the worker
+    if (job::gPostDue) post(phys, sc, job::gFdt, now);
     // the controls, and each car's box grown by 0.3 m and how far it goes this frame
     sb::V3 lo[kMaxCars], hi[kMaxCars];
     int group[kMaxCars];
@@ -565,33 +679,63 @@ inline void frame(void* phys, void* sc, float dt) {
                 int from = group[b];
                 for (int k = 0; k < kMaxCars; ++k) if (group[k] == from) group[k] = group[a];
             }
+    job::gNGroups = 0;
     for (int g = 0; g < kMaxCars; ++g) {
-        sb::Car* cars[kMaxCars];
-        const sb::World* worlds[kMaxCars];
         int idx[kMaxCars], n = 0;
         bool run = false;  // as stepBegin decides: a group that all sleeps is not stepped and needs no grid
         for (int i = 0; i < kMaxCars; ++i) {
             if (!gCars[i].used || group[i] != g) continue;
             sb::Car& c = gCars[i].car;
             run = run || !c.asleep || c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake;
-            idx[n] = i;
-            cars[n] = &c;
-            worlds[n++] = &gGrids[i].w;
+            idx[n++] = i;
         }
         if (!n) continue;
         double t0 = nowSec();
         if (run)
             for (int k = 0; k < n; ++k) {
-                buildGrid(gGrids[idx[k]], *cars[k], dt);
-                bmapg::carWorld(idx[k], *cars[k], dt, gGrids[idx[k]].w);  // a BeamNG map's surfaces round it, or none
+                buildGrid(gGrids[idx[k]], gCars[idx[k]].car, dt);
+                bmapg::carWorld(idx[k], gCars[idx[k]].car, dt, gGrids[idx[k]].w);  // a BeamNG map's surfaces round it, or none
             }
-        double t1 = nowSec();
-        if (n == 1) sb::step(*cars[0], *worlds[0], dt);
-        else sb::stepTogether(cars, worlds, n, dt);
-        double t2 = nowSec();
-        for (int k = 0; k < n; ++k) {
-            int i = idx[k];
+        gGridMs += (nowSec() - t0) * 1000;
+        job::Group& jg = job::gGroups[job::gNGroups++];
+        jg.n = n;
+        for (int k = 0; k < n; ++k) jg.idx[k] = idx[k];
+    }
+    if (!job::gNGroups) return;
+    job::gDt = dt;
+    job::gFdt = fdt;
+    // to the worker, each car as its copy
+    bool copies = job::gOn;
+    for (int g = 0; g < job::gNGroups && copies; ++g)
+        for (int k = 0; k < job::gGroups[g].n && copies; ++k) {
+            Slot& s = gCars[job::gGroups[g].idx[k]];
+            copies = sb::carCopy(s.run, s.car);
+        }
+    if (copies && job::start()) {
+        pthread_mutex_lock(&job::gM);
+        job::gGo = true;
+        pthread_cond_broadcast(&job::gCv);
+        pthread_mutex_unlock(&job::gM);
+        job::gOut = true;
+        return;
+    }
+    // inline, as before v89: the step and its results now
+    const double t1 = nowSec();
+    job::stepAll(false);
+    gStepMs = (nowSec() - t1) * 1000;
+    post(phys, sc, fdt, nowSec());
+}
+
+// The results of a step (game thread): cars that fell apart or out of the world removed; impacts, sounds
+// and the player's boxes from the others.
+inline void post(void* phys, void* sc, float fdt, double now) {
+    job::gPostDue = false;
+    const double t0 = nowSec();
+    for (int g = 0; g < job::gNGroups; ++g)
+        for (int k = 0; k < job::gGroups[g].n; ++k) {
+            int i = job::gGroups[g].idx[k];
             Slot& s = gCars[i];
+            if (!s.used) continue;
             sb::Car& c = s.car;
             if (c.dead || c.origin.y < bmapg::fallLimit(kFallOut)) {
                 say(c.dead ? "The soft-body car fell apart" : "The soft-body car fell out of the world");
@@ -610,11 +754,7 @@ inline void frame(void* phys, void* sc, float dt) {
             gBoxLo[i] = gBoxLo[i] - sb::v3(m, m, m);
             gBoxHi[i] = gBoxHi[i] + sb::v3(m, m, m);
         }
-        double t3 = nowSec();
-        gGridMs += (t1 - t0) * 1000;
-        gStepMs += (t2 - t1) * 1000;
-        gPoseMs += (t3 - t2) * 1000;
-    }
+    gPoseMs += (nowSec() - t0) * 1000;
 }
 
 // ---- the player against the cars (fp_shim.cpp: rayMove, walk) ----------------------------------------
@@ -782,6 +922,7 @@ inline void flush(void* app) {
 }
 
 inline void explode(const Vec3& at, float size) {
+    finish();
     for (Slot& s : gCars)
         if (s.used) sb::explode(s.car, sb::v3(at.x, at.y, at.z), size);
 }
@@ -849,6 +990,7 @@ inline float damage() {
 inline void setDamage(float s) {
     damage();
     gDamage = damageClamp(s);
+    finish();
     for (Slot& sl : gCars)
         if (sl.used) sl.car.deformScale = gDamage;
     char p[500], t[32];
@@ -964,6 +1106,7 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
         if (drv::gCamPitchSign != 0 && e_basis) *camPitchP(cam) += (-0.3f - camElevation(cam)) * drv::gCamPitchSign;
         gCamDist = 0;
         gLookAt = 0;
+        finish();
         gCars[gSbDrive].car.asleep = false;
         gCars[gSbDrive].car.manual = false;  // the automatic gearbox again for whoever gets in
     } else if (*tap) {
@@ -982,9 +1125,9 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
     if (hudTap(HUD_ENGINE) && !blocked) gSbEngineOff = !gSbEngineOff;
     // the gear + / -, recover (back on its wheels, damage kept) and repair (a new car where it stands)
     if (!blocked) {
-        if (hudTap(HUD_UP)) sb::shiftGear(gCars[gSbDrive].car, 1);
-        if (hudTap(HUD_DOWN)) sb::shiftGear(gCars[gSbDrive].car, -1);
-        if (hudTap(HUD_RECOVER)) sb::upright(gCars[gSbDrive].car, 0.15f);
+        if (hudTap(HUD_UP)) { finish(); sb::shiftGear(gCars[gSbDrive].car, 1); }
+        if (hudTap(HUD_DOWN)) { finish(); sb::shiftGear(gCars[gSbDrive].car, -1); }
+        if (hudTap(HUD_RECOVER)) { finish(); sb::upright(gCars[gSbDrive].car, 0.15f); }
         if (hudTap(HUD_REPAIR) && repairDriven()) return true;
     }
     if (blocked) up = down = fast = false;
@@ -1155,6 +1298,14 @@ inline const char* debugCommand(const char* cmd) {
     static char out[640];
     out[0] = 0;
     readCatalog();
+    finish();  // the harness reads and changes the cars as they are
+    if (!strncmp(cmd, "thread", 6)) {  // "thread [0|1]": the step on its worker (1, the default) or inline
+        int on = 0;
+        if (sscanf(cmd + 6, "%d", &on) == 1) job::gOn = on != 0;
+        snprintf(out, sizeof out, "thread %d started %d failed %d step %.2f ms grid %.2f pose %.2f", job::gOn ? 1 : 0, job::gStarted ? 1 : 0,
+                 job::gFailed ? 1 : 0, gStepMs, gGridMs, gPoseMs);
+        return out;
+    }
     if (!strncmp(cmd, "damage", 6)) {  // "damage [setting]": the damage setting, set when given
         float s = 0;
         if (sscanf(cmd + 6, "%f", &s) == 1) setDamage(s);

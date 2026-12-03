@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v88"
+FP_BUILD = "v89"
 
 function init()
 	villageColorSync()
@@ -385,6 +385,17 @@ function draw()
 			end
 			if p[15] ~= nil then
 				str = str .. "\n" .. string.format("Debris hits: %d carved of %d", p[16] - p[17], p[15])
+			end
+			-- Ours (v89): the soft-body cars' step on its own thread (Physics above no longer holds it)
+			-- and how long the frame waited for it; the GPU's own time per frame, by part.
+			if p[22] ~= nil and p[22] + p[23] > 0 then
+				str = str .. "\n" .. string.format("Car physics (own thread): %.1f ms (worst %.0f), frame waited %.1f ms", p[22], p[23], p[24])
+			end
+			if p[31] == 1 then
+				str = str .. "\n" .. string.format("GPU: %.1f ms (worst %.0f): shadow maps %.1f, world %.1f, rest %.1f",
+					p[26], p[27], p[28], p[29], p[30])
+			elseif p[31] == 2 then
+				str = str .. "\nGPU: no timer queries on this GPU"
 			end
 		end
 		-- Ours ("Extra" tab): where the camera is and where it points, so a

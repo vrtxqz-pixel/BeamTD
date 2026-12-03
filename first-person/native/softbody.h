@@ -811,6 +811,7 @@ struct Car {
     float *L0 = nullptr, *Lmin, *Lmax;  // beam rest length now (plastic) and its limits
     float* cS = nullptr;                // beam damping scale (carInit)
     float* L0s = nullptr;               // beam rest length at spawn (BeamNG's hardening is measured from it)
+    float *rr = nullptr, *rri = nullptr;  // L0 / L0s as the yield test takes it, and its inverse (restRatio)
     float deformScale = 1.0f;           // every beam's beamDeform times this (the player's damage setting)
     uint8_t* broken = nullptr;          // beams
     uint8_t* bent = nullptr;            // beams that have deformed at least once
@@ -944,6 +945,49 @@ inline void framePiece(Car& c, int pi);
 inline void voxelizePiece(Car& c, int pi, bool force);
 inline void updateFrame(Car& c);
 
+// Beam i's rest length against its spawn length, kept whenever L0 moves: the substep's yield test
+// reads it rather than dividing (two divisions a beam were a quarter of a step).
+inline void restRatio(Car& c, int i) {
+    const float r = fmaxf(c.L0s[i] > 1e-6f ? c.L0[i] / c.L0s[i] : 1.0f, 1e-3f);
+    c.rr[i] = r;
+    c.rri[i] = 1.0f / r;
+}
+
+// dst takes src's whole state and keeps its own buffers: both carInit'ed from the same Def, a version 2
+// car (no voxel pieces). softbody_glue.h runs a frame's step on such a copy on a worker thread and copies
+// the result back. The car-to-car contacts (cc) stay with the copy the step runs on. False: not copied.
+inline bool carCopy(Car& dst, const Car& src) {
+    if (!src.d || dst.d != src.d || src.d->nPieces || !dst.x || !src.x || dst.nGroups != src.nGroups) return false;
+    const Def& d = *src.d;
+    const size_t nn = (size_t)d.nNodes, nb = (size_t)d.nBeams;
+    memcpy(dst.x, src.x, nn * 11 * sizeof(float));
+    memcpy(dst.L0, src.L0, (nb * 7 + 1) * sizeof(float));
+    memcpy(dst.broken, src.broken, nb + 1);
+    memcpy(dst.bent, src.bent, nb + 1);
+    memcpy(dst.hL0, src.hL0, ((size_t)d.nHydros + 1) * sizeof(float));
+    memcpy(dst.hBroken, src.hBroken, (size_t)d.nHydros + 1);
+    memcpy(dst.tTheta0, src.tTheta0, ((size_t)d.nTors + 1) * sizeof(float));
+    memcpy(dst.tBroken, src.tBroken, (size_t)d.nTors + 1);
+    memcpy(dst.sBroken, src.sBroken, (size_t)d.nSlides + 1);
+    memcpy(dst.groupBroken, src.groupBroken, (size_t)src.nGroups);
+    memcpy(dst.dgOn, src.dgOn, (size_t)d.nDg + 1);
+    memcpy(dst.dgRest, src.dgRest, ((size_t)d.nDgTrig + 1) * sizeof(float));
+    memcpy(dst.restPos, src.restPos, nn * sizeof(V3));
+    memcpy(dst.pointCell, src.pointCell, ((size_t)d.nPoints + 1) * sizeof(uint32_t));
+    const Car keep = dst;
+    dst = src;  // every field that is not a buffer
+    dst.x = keep.x; dst.y = keep.y; dst.z = keep.z; dst.vx = keep.vx; dst.vy = keep.vy; dst.vz = keep.vz;
+    dst.fx = keep.fx; dst.fy = keep.fy; dst.fz = keep.fz; dst.im = keep.im; dst.mass = keep.mass;
+    dst.L0 = keep.L0; dst.Lmin = keep.Lmin; dst.Lmax = keep.Lmax; dst.cS = keep.cS; dst.L0s = keep.L0s;
+    dst.rr = keep.rr; dst.rri = keep.rri;
+    dst.broken = keep.broken; dst.bent = keep.bent; dst.hL0 = keep.hL0; dst.hBroken = keep.hBroken;
+    dst.tTheta0 = keep.tTheta0; dst.tBroken = keep.tBroken; dst.sBroken = keep.sBroken; dst.groupBroken = keep.groupBroken;
+    dst.restPos = keep.restPos; dst.piece = keep.piece; dst.pointCell = keep.pointCell;
+    dst.dgOn = keep.dgOn; dst.dgRest = keep.dgRest;
+    dst.cc = keep.cc; dst.nCc = keep.nCc; dst.capCc = keep.capCc;
+    return true;
+}
+
 // Places the car with its rest shape at world position `at` (its node frame's origin), turned
 // `yaw` about +Y. Allocates everything; false on out of memory.
 inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
@@ -952,7 +996,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.n = d.nNodes;
     size_t nn = (size_t)d.nNodes;
     c.x = (float*)calloc(nn * 11, sizeof(float));
-    c.L0 = (float*)calloc((size_t)d.nBeams * 5 + 1, sizeof(float));
+    c.L0 = (float*)calloc((size_t)d.nBeams * 7 + 1, sizeof(float));
     c.broken = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.bent = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.hL0 = (float*)calloc((size_t)d.nHydros + 1, sizeof(float));
@@ -981,6 +1025,8 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.Lmax = c.Lmin + d.nBeams;
     c.cS = c.Lmax + d.nBeams;
     c.L0s = c.cS + d.nBeams;
+    c.rr = c.L0s + d.nBeams;
+    c.rri = c.rr + d.nBeams;
     Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
     c.anchor = anchorFor(at);
     const V3 atL = at - c.anchor;  // exact: whole metres off a float within a factor of two
@@ -1000,6 +1046,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         c.Lmin[i] = lim < 1e29f ? c.L0[i] * fmaxf(0.02f, 1.0f - lim) : 0.0f;
         c.Lmax[i] = limx < 1e29f ? c.L0[i] * (1.0f + limx) : 1e30f;
         c.L0s[i] = c.L0[i];
+        restRatio(c, i);
         if (b.k <= 0 && b.type != B_BOUNDED) c.broken[i] = 2;  // springless rows (BeamNG skips them too)
     }
     for (int t = 0; t < d.nDgTrig; ++t) c.dgRest[t] = c.L0[d.dgTrig[t].beam];
@@ -1197,8 +1244,7 @@ inline void substep(Car& c, const World& world, float dt) {
             // gives at BeamNG's beamDeform, then holds only that share of it (a crush rail folds on at a
             // lower force than its first buckle), so spawning, parking and driving bend nothing that
             // BeamNG's values would not, and crashes crumple further.
-            const float r = fmaxf(c.L0s[i] > 1e-6f ? c.L0[i] / c.L0s[i] : 1.0f, 1e-3f);
-            const float hard = b.deform * (ext < 0 ? 1.0f / r : r);
+            const float hard = b.deform * (ext < 0 ? c.rri[i] : c.rr[i]);
             const float holdF = hard * c.deformScale;
             const float yieldF = c.bent[i] ? holdF : hard;
             const float Fd = b.c * vd;
@@ -1212,6 +1258,7 @@ inline void substep(Car& c, const World& world, float dt) {
                 if (!c.bent[i]) { c.bent[i] = 1; ++c.beamsDeformed; }
                 c.deformation += fabsf(nl - c.L0[i]);
                 c.L0[i] = nl;
+                restRatio(c, i);
                 // this substep already pushes with what the beam holds now: computed from the old rest
                 // length, a crushing beam passed on more than it yields at, the more the faster the crash
                 ext = L - nl;

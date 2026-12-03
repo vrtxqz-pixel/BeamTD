@@ -19,6 +19,8 @@
 #include "bmap_sb.h"
 #include "bmap_gl.h"
 
+namespace sbg { inline void waitStep(); }  // softbody_glue.h: the cars' step on its worker reads the map's terrain
+
 namespace bmapg {
 
 const int kCars = 3;                   // sbg::kMaxCars (softbody_glue.h checks it)
@@ -70,6 +72,7 @@ inline void viewSet(float dist, float detail) {
 
 // ---- loading -------------------------------------------------------------------------------------
 inline void unloadLocked() {
+    sbg::waitStep();  // not while a car's step reads it
     if (g.active) bmap::release(g.map);
     if (g.mem) munmap(g.mem, g.size);
     g.mem = nullptr;

@@ -198,7 +198,9 @@ double nowSec() {
 // largest of the last 2 s. Timed code runs on the main thread; the contact
 // counters are also written by physics workers, so they are atomics.
 struct Perf {
-    enum { PHYS, BREAK, PARTICLES, PARTICLE_DRAW, WORLD_DRAW, SHADOWS, SHADOWMAPS, SLOTS };  // SHADOWS: shadow_motion.h batches; SHADOWMAPS: shadowmap_gl.h
+    // SHADOWS: shadow_motion.h batches; SHADOWMAPS: shadowmap_gl.h; CARSTEP: the soft-body cars' step on its
+    // worker (v89, softbody_glue.h), CARWAIT: the game's thread waiting for it
+    enum { PHYS, BREAK, PARTICLES, PARTICLE_DRAW, WORLD_DRAW, SHADOWS, SHADOWMAPS, CARSTEP, CARWAIT, SLOTS };
     float cur[SLOTS], last[SLOTS], worst[SLOTS], worstNext[SLOTS];
     float frameMs, frameMax, frameMaxNext;
     double lastSwap, windowStart;
@@ -2542,13 +2544,18 @@ void saveBans() {
     fclose(f);
 }
 
+#include "gpu_time.h"
+
 unsigned gSwaps;  // frames shown (the soft-body cars' last-frame node positions)
 unsigned h_swap(void* display, void* surface) {
     ++gSwaps;
     netTick();
     sky::frame();  // the time of day for the next frame (Pause > Sky)
     gPerf.endFrame(nowSec());
-    return o_swap(display, surface);
+    gpuT::swapBefore();
+    const unsigned r = o_swap(display, surface);
+    gpuT::swapAfter();
+    return r;
 }
 
 typedef long (*VoxelRenderFn)(void* r, const void* cam, int w, int h, float fov, unsigned a, const float* b,
@@ -2557,12 +2564,15 @@ VoxelRenderFn o_voxelRender;
 long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a, const float* b, unsigned c,
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
+    gpuT::mark(gpuT::SHADOWMAPS);
     smapg::frame(cam, w, h, fov, m0);  // the sun's shadow maps first: before anything of this frame's G-buffer
     gPerf.addMs(Perf::SHADOWMAPS, t0);
     t0 = nowSec();
+    gpuT::mark(gpuT::GBUFFER);
     long ret = o_voxelRender(r, cam, w, h, fov, a, b, c, d, m0, m1, cull);
     bmapg::drawDeferred(cam, w, h, fov, m0, m1);  // a BeamNG map into the G-buffer, lit with the world
     sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
+    gpuT::mark(gpuT::AFTER);
     gPerf.addMs(Perf::WORLD_DRAW, t0);
     return ret;
 }
@@ -3118,6 +3128,7 @@ extern "C" __attribute__((visibility("default"))) void* fp_debug_scene() { retur
 // Frame ms and worst; then for physics, breaking, particle simulation, particle
 // drawing and world drawing: ms and worst; then contacts made and kept.
 int lua_FpGetPerf(lua_State* L) {
+    gpuT::asked();  // the overlay is up: the GPU's time is measured while it is
     const Perf& p = gPerf;
     l_pushnumber(L, p.frameMs); l_pushnumber(L, p.frameMax);
     for (int i = 0; i < Perf::SHADOWS; ++i) { l_pushnumber(L, p.last[i]); l_pushnumber(L, p.worst[i]); }
@@ -3125,7 +3136,13 @@ int lua_FpGetPerf(lua_State* L) {
     l_pushnumber(L, p.hitsShown); l_pushnumber(L, p.hitsKeptShown); l_pushnumber(L, p.hitsSkippedShown);
     l_pushnumber(L, p.last[Perf::SHADOWS]); l_pushnumber(L, p.worst[Perf::SHADOWS]);  // appended: older HUDs read the rest by position
     l_pushnumber(L, p.last[Perf::SHADOWMAPS]); l_pushnumber(L, p.worst[Perf::SHADOWMAPS]);  // v85
-    return 7 + 2 * Perf::SHADOWS + 4;
+    l_pushnumber(L, p.last[Perf::CARSTEP]); l_pushnumber(L, p.worst[Perf::CARSTEP]);        // v89
+    l_pushnumber(L, p.last[Perf::CARWAIT]); l_pushnumber(L, p.worst[Perf::CARWAIT]);
+    l_pushnumber(L, gpuT::gLast[gpuT::TOTAL]); l_pushnumber(L, gpuT::gWorst[gpuT::TOTAL]);
+    l_pushnumber(L, gpuT::gLast[gpuT::SHADOWMAPS]); l_pushnumber(L, gpuT::gLast[gpuT::GBUFFER]);
+    l_pushnumber(L, gpuT::gLast[gpuT::BEFORE] + gpuT::gLast[gpuT::AFTER]);
+    l_pushnumber(L, gpuT::gState);
+    return 7 + 2 * Perf::SHADOWS + 4 + 10;
 }
 int lua_FpSetTool(lua_State* L) {
     int t = (int)l_tonumber(L, 1);
