@@ -17,6 +17,11 @@
   `rh_carlights.py` checks nothing lands under the car (`carlight ground`), the reverse lamps stay well
   below the low beams, and a reopened game draws the same night frame. The FPS overlay's new "Car
   lights" line says how many lights were drawn or why none were.
+- Tests: the full `make -i test` (SB_CAR hatch, BMAP_MOD Grid Map, BMAP_BIG_MOD Pepper Valley): 350 checks
+  ok, no FAIL; the only errors are test_picker_dex's two steps (the recipe moves `classes.dex` aside), 22 min.
+  rh_carlights: reverse ground 0.70 against the low beams' 4.28, under the car 0.0 braking, reversing and
+  on hazards, the reopened game 1.10 of 255 apart. Grid Map closed and opened again (the pickup, an ad-hoc
+  `render_run` RH_RESTART run): 1.58 of 255 apart, 8 car lights in both runs, no GL error (v89: 35.4).
 
 ## v89: the step on a worker thread, BeamNG's lamps (draft release FIRSTPERSON_BETA89, draft PR stacked on #16)
 - The user: "add real car lights (BeamNG glowMap lamps that glow, headlight/brake/reverse/blinker
