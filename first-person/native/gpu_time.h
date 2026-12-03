@@ -50,11 +50,21 @@ inline void mark(int part) {
     f.part[f.n] = part;
     gOpen = f.n++;
 }
+// A lost context (the app paused) took the query names with it: start again with new ones.
+inline void reset() {
+    for (Frame& f : gRing) { f.n = 0; f.pending = false; }
+    gCur = 0;
+    gOpen = -1;
+    gTried = gOk = false;
+    if (gState == 2) gState = 0;
+}
 // The oldest frames' times, once the GPU has them all (queries finish in order: the last one says).
+// gRing[gCur] is the oldest once swapBefore has moved on, so the frames are read oldest first.
 inline void collect() {
-    for (int k = 1; k <= kRing; ++k) {
+    for (int k = 0; k < kRing; ++k) {
         Frame& f = gRing[(gCur + k) % kRing];
         if (!f.pending) continue;
+        if (!glIsQuery(f.q[f.n - 1])) { reset(); return; }  // a begun query is a name in a live context
         GLuint avail = 0;
         glGetQueryObjectuiv(f.q[f.n - 1], GL_QUERY_RESULT_AVAILABLE, &avail);
         if (!avail) return;
