@@ -567,7 +567,11 @@ void drawWeapon(const wv::Anim& anim, const WorldView* view, const Tracer* trace
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_STENCIL_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    bool envNow = g.es3 && captureEnv(vp);
+    // v91: the frame's copy is only for the reflections of the held weapon and of placed items in view;
+    // driving with none in view it is skipped (a full-screen copy and mipmaps that split the GPU's pass)
+    bool needEnv = !gHideHeld;
+    for (int i = 0; world && !needEnv && i < nProps; ++i) needEnv = props[i].visible;
+    bool envNow = g.es3 && needEnv && captureEnv(vp);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 
     glUseProgram(g.prog);

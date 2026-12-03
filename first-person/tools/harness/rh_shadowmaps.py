@@ -244,5 +244,14 @@ if len(shots5) == 3:
     un = mod(log5, 106, 'shadowmaps stat')
     check(' status 6 ' in un and ' last -1 ' in un and ' plain 0' not in un,
           'a sun pass left without the patch is told apart: off, "not patched" (%s)' % un[un.find('status'):][:40])
+# v91: at night the light is the moon, 1/80 of the sun's (native/daylight.h): shadows too faint to see, so the
+# maps rest (status 7, the overlay's "too dim"), and come back with the sun
+lines = view + ['+9 shadowmaps 2', '+10 sky on 23 180 50 1', '+40 shadowmaps stat', '+41 sky on 15 180 50 1', '+70 shadowmaps stat',
+                '+72 end']
+rc, log6, shots6 = run('night', level_assets(assets_off, 'off'), lines, 74)
+night, back = mod(log6, 40, 'shadowmaps stat'), mod(log6, 70, 'shadowmaps stat')
+check(rc == 0 and ' status 7 ' in night and ' cascades 0 ' in night,
+      'Pause > Sky at 23:00: the maps rest under the moonlight, too dim for shadows (%s)' % night[night.find('status'):][:40])
+check(' maps 4 far 800 status 1' in back, 'and at 15:00 they are drawn again (%s)' % back[-50:])
 print('rh_shadowmaps: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)

@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v90"
+FP_BUILD = "v91"
 
 function init()
 	villageColorSync()
@@ -379,6 +379,8 @@ function draw()
 						line = "Shadow maps: off (no camera)"
 					elseif st == 6 then
 						line = "Shadow maps: off (the sun pass is not patched on this GPU)"
+					elseif st == 7 then
+						line = "Shadow maps: off (the light is too dim for shadows: night)"
 					end
 				end
 				str = str .. "\n" .. line

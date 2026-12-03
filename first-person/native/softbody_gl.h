@@ -45,7 +45,7 @@ int gDrawn, gTris;  // the last frame's (harness)
 
 struct Prog {
     GLuint p;
-    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye;
+    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye, lit;
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
 };
 Prog gDeferred, gForward;
@@ -106,6 +106,7 @@ in vec3 vWorld;
 uniform sampler2D uTex;
 uniform int uHasTex, uFlags, uFrame;
 uniform vec4 uColour, uBase, uPaint;
+uniform vec4 uLit;  // a lit lamp (a = 1): no darker than its light's colour (v91)
 uniform vec3 uEye;
 const vec4 kGlassMat = vec4(0.6, 1.0, 0.0, 0.0);
 const float kPaintReflect = 0.05;
@@ -114,6 +115,7 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
                           : vec4(pow(uColour.rgb, vec3(2.2)), uColour.a);
     if ((uFlags & 2) != 0 && c.a < 0.5) discard;
     albedo = c.rgb;
+    if (uLit.a > 0.0) albedo = max(albedo, uLit.rgb);
     mat = uBase;
     alpha = 1.0;
     if ((uFlags & 1) != 0) { alpha = clamp(c.a, 0.0, 1.0); mat = kGlassMat; }
@@ -227,6 +229,7 @@ inline bool makeProg(Prog& pr, const char* fs) {
     pr.colour = glGetUniformLocation(p, "uColour");
     pr.base = glGetUniformLocation(p, "uBase");
     pr.paint = glGetUniformLocation(p, "uPaint");
+    pr.lit = glGetUniformLocation(p, "uLit");
     pr.eye = glGetUniformLocation(p, "uEye");
     pr.ambient = glGetUniformLocation(p, "uAmbient");
     pr.lightColor = glGetUniformLocation(p, "uLightColor");
@@ -471,7 +474,9 @@ inline void prepare(Saved& s) {
 // One car: its nodes texture on unit 1, each submesh with its material on unit 0: the opaque ones, or
 // (glass) its windows and lenses. A window or lens that has gone (sb::matNow, its deform group) draws
 // its damaged material instead, or nothing. A lamp that is on (lamps: each lamp's level, sb::lampLevel)
-// draws its lit material, opaque, with the engine's emissive (the material target's .w) at its level.
+// draws its lit material, opaque, with the engine's emissive (the material target's .w) at its level, and
+// (v91) no darker than its light's colour: a lit look the converter baked dark (the pickup's front headlight
+// layer, a dark green-grey 1.6 cm ahead of its bright one) glows like the lamp.
 inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass,
                     const float* lamps = nullptr) {
     glActiveTexture(GL_TEXTURE1);
@@ -487,15 +492,19 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
         int mi = sb::matNow(d, car, (int)sm.mat);
         if (mi < 0) continue;
         float emissive = -1;
+        float lit[4] = {0, 0, 0, 0};
         if (lamps && d.lampOf && mi == (int)sm.mat) {
             const int li = d.lampOf[mi];
             if (li >= 0 && lamps[li] > 0 && d.lamps[li].lit >= 0) {
                 mi = d.lamps[li].lit;
                 emissive = lamps[li];
+                const float* lc = d.lamps[li].colour;  // 0 for dashboard and other lamps: their own look
+                lit[0] = lc[0] * 0.85f, lit[1] = lc[1] * 0.85f, lit[2] = lc[2] * 0.85f, lit[3] = 1;
             }
         }
         const sb::MeshMat& m = d.mats[mi];
         if (((m.flags & sb::MAT_GLASS) != 0) != glass) continue;
+        if (glass) lit[3] = 0;  // windows and lenses' glass drawn exactly as before
         // as BeamNG: back faces culled unless the material is doubleSided (then the normal turns to
         // the viewer in the shader); a window's inner glass layer is not seen from outside
         if (m.flags & sb::MAT_TWO_SIDED) glDisable(GL_CULL_FACE);
@@ -511,6 +520,7 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
             glUniform4fv(pr.base, 1, m.base);
         }
         glUniform4fv(pr.paint, 1, m.paint);
+        glUniform4fv(pr.lit, 1, lit);
         glDrawElements(GL_TRIANGLES, (GLsizei)sm.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)(sm.first * sizeof(uint32_t)));
         gTris += (int)sm.count / 3;
     }
@@ -556,8 +566,9 @@ inline bool eyeFromVp(const float* m, float* eye) {
 // normals where location 3 goes) and the matrix it is drawn with. 0: not textures, the pass is skipped.
 GLuint gGbDepth, gGbNormal;
 float gGbVp[16];
+float gGbStable[16];  // v91: the frame's unjittered view-projection (the flares, drawn after its anti-aliasing)
 unsigned gGbFrame = ~0u;
-inline void captureGbuffer(const Saved& s, const float* vp, unsigned frame) {
+inline void captureGbuffer(const Saved& s, const float* vp, const float* stable, unsigned frame) {
     GLint type = GL_NONE, depth = 0, ntype = GL_NONE, normal = 0;
     if (s.fbo && s.nDraw > 3) {
         glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
@@ -577,6 +588,7 @@ inline void captureGbuffer(const Saved& s, const float* vp, unsigned frame) {
     gGbDepth = (GLuint)depth;
     gGbNormal = (GLuint)normal;
     memcpy(gGbVp, vp, sizeof gGbVp);
+    memcpy(gGbStable, stable ? stable : vp, sizeof gGbStable);
     gGbFrame = frame;
 }
 
@@ -585,7 +597,7 @@ inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, 
     gTris = 0;
     if (!programs(forward)) return false;
     prepare(f.saved);
-    if (!forward) captureGbuffer(f.saved, vp, frame);
+    if (!forward) captureGbuffer(f.saved, vp, stable, frame);
     f.pr = forward ? &gForward : &gDeferred;
     f.vp = vp;
     f.frame = frame;
