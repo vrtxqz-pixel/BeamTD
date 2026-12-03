@@ -67,7 +67,11 @@ int gLastMode = -1;
 float gMs = 0, gMsWorst = 0;  // FPS overlay: this frame's shadow-map time
 struct Stats { int cascades, draws, tris; } gStats;
 // What the FPS overlay says (FpShadowMapInfo): on, or why not.
-enum Status { ST_OFF = 0, ST_ON = 1, ST_NO_SUN_PASS = 2, ST_SUN_LOW = 3, ST_GPU = 4, ST_NO_VIEW = 5, ST_UNPATCHED = 6 };
+enum Status { ST_OFF = 0, ST_ON = 1, ST_NO_SUN_PASS = 2, ST_SUN_LOW = 3, ST_GPU = 4, ST_NO_VIEW = 5, ST_UNPATCHED = 6, ST_DIM = 7 };
+// v91: under this light (the engine's sun colour, brightest channel) the maps are not drawn: moonlight (1/80
+// of the sun's, native/daylight.h) and the dusk hand-over cast shadows too faint to see, and the four
+// cascades cost the phone 2-2.5 ms of GPU and up to 10 ms of the game thread a frame.
+const float kDimLight = 0.03f;
 int gStatus = ST_OFF;
 int gLive = 0;    // cascades in use (3, or 4 with the far one)
 float gFar = 0;   // m: how far the shadows reach
@@ -382,7 +386,7 @@ inline void setUniforms(bool on) {
 
 // At the start of VoxelRenderer::render: stable is the frame's unjittered view-projection; farCap the
 // farthest anything casts (a BeamNG map's draw distance, 0 without one: the three near cascades).
-inline void render(int mode, const float* stable, Casters casters, double (*now)(), float farCap) {
+inline void render(int mode, const float* stable, Casters casters, double (*now)(), float farCap, float lightMax = 1.0f) {
     const double t0 = now();
     gStats = Stats{0, 0, 0};
     ++gFrame;
@@ -409,6 +413,8 @@ inline void render(int mode, const float* stable, Casters casters, double (*now)
         why = ST_UNPATCHED;  // last frame's sun pass drew with the engine's own program: nothing reads the maps
     } else if (!sp) {
         why = ST_NO_SUN_PASS;  // the sun pass was not patched: nothing would read the maps
+    } else if (lightMax < kDimLight) {
+        why = ST_DIM;  // v91: the light too dim for its shadows to show (night)
     } else if (!smap::plan(gPlan, mode, stable, sun, farCap)) {
         why = sl > 1e-6f && sun[1] < 0.02f * sl ? ST_SUN_LOW : ST_NO_VIEW;
     } else if (!ensure(gPlan.res)) {

@@ -190,5 +190,54 @@ if len(shots) == 2 and shots[0] and shots[1]:
         Image.fromarray(im.astype(np.uint8)).save(os.path.join(out, 'restart-run%d.png' % k))
 else:
     check(False, 'opened again: a frame from each run')
+
+# Flares (v91, native/flare_gl.h): from in front at night the low beams glare (frames without and with the
+# flares); from behind, the car's own body hides its headlights' glare ("flare all": the lenses facing away,
+# the headlights, drawn as if they faced the camera, add nothing to the tail lamps' own); by day the glare is
+# a quarter as strong.
+d3 = os.path.join(out, 'flares')
+shutil.rmtree(d3, ignore_errors=True)
+os.makedirs(d3)
+shutil.copy(os.path.join(assets, 'options.xml'), d3)
+fl = ['+5 tp 21 1.6 -5', '+8 sb spawn %s 21 1.6 -14 3.14159' % name, '+10 sky on 23 90 55 1', '+58 sb face 21 -14',
+      '+60 sb lamptest 0 1 0 0 0', '+62 flare off', '+66 shot', '+67 flare on', '+70 flare', '+71 shot',
+      '+72 tp 21 1.6 -22', '+73 sb face 21 -14', '+78 flare', '+79 shot', '+80 flare all', '+84 flare', '+85 shot',
+      '+86 flare on', '+87 sky on 12 90 55 1', '+95 flare', '+96 end']
+open(os.path.join(d3, 'mod.txt'), 'w').write('\n'.join(fl) + '\n')
+env3 = dict(env, RH_MOD_SCRIPT=os.path.join(d3, 'mod.txt'))
+with open(os.path.join(d3, 'run.log'), 'w') as lf:
+    rc3 = subprocess.run([rr, shim, assets, d3, '400', '640', '360', 'mission:test', ''], env=env3, cwd=d3,
+                         stdout=lf, stderr=subprocess.STDOUT, timeout=1800).returncode
+log3 = open(os.path.join(d3, 'run.log')).read()
+fs = {int(m.group(1)): m for m in re.finditer(
+    r'mod \+(\d+): flare -> flare n (\d+) facing (\d+) why (\d+) gain ([\d.]+) drawn (\d+) program (\d+)', log3)}
+fshots = re.findall(r'render_run: saved (\S+frame\d+\.ppm)', log3)
+fdesc = lambda k: fs[k].group(0).split('-> ')[1] if k in fs else 'none'  # noqa: E731
+fv = lambda k, g: int(fs[k].group(g)) if k in fs else -1  # noqa: E731
+check(rc3 == 0 and len(fshots) >= 4, 'the flares run (rc %d, %d frames)' % (rc3, len(fshots)))
+check(fv(70, 2) >= 2 and fv(70, 3) >= 2 and fv(70, 4) == 0 and fv(70, 6) == 1 and fv(70, 7) == 1 and float(fs[70].group(5)) > 0.9,
+      'from in front at night: the headlights\' flares drawn at full strength: %s' % fdesc(70))
+check(78 in fs and fv(78, 3) < fv(78, 2), 'from behind: the headlights do not face the camera: %s' % fdesc(78))
+m84 = re.search(r'mod \+84: flare -> (flare [^\n]* forced (\d+))', log3)
+check(m84 and int(m84.group(2)) >= 2, 'from behind, "flare all": the headlights\' flares drawn though they face away: %s' % (
+    m84.group(1) if m84 else 'none'))
+check(95 in fs and float(fs[95].group(5)) < 0.4, 'by day (noon) the flares are faint: %s' % fdesc(95))
+if len(fshots) >= 4:
+    G = [np.asarray(Image.open(p).convert('RGB')).astype(np.float64) for p in fshots[:4]]
+    h, w = G[0].shape[:2]
+    luma = lambda im: im @ [0.2126, 0.7152, 0.0722]  # noqa: E731
+    # round the car only: the overlay's numbers and the burning crate change from frame to frame
+    car = (slice(int(0.45 * h), int(0.9 * h)), slice(int(0.3 * w), int(0.62 * w)))
+    glare = int((luma(G[1]) - luma(G[0]) > 30)[car].sum())
+    # behind: the light added on average round the car (the frames' sub-pixel jitter moves edges both ways,
+    # adding nothing; two headlight flares in view would add about 2.6 of 255 there)
+    added = float((luma(G[3]) - luma(G[2]))[car].mean())
+    print('   flares: from in front %d pixels brighter by 30+ with them; from behind, every lens facing the camera: %+.2f of 255 round the car' % (glare, added))
+    check(glare >= 600, 'and from in front the low beams glare (%d pixels brighter)' % glare)
+    check(added < 0.5, 'behind the car its body hides the headlights\' glare (%+.2f of 255)' % added)
+    for tag, im in zip(('front-off', 'front-on', 'behind-on', 'behind-all'), G):
+        Image.fromarray(im.astype(np.uint8)).save(os.path.join(out, 'flare-%s.png' % tag))
+else:
+    check(False, 'the flares run: four frames')
 print('rh_carlights: %s' % ('all checks passed' if not fails else '%d FAILED' % fails))
 sys.exit(1 if fails else 0)

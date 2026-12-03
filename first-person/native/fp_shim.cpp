@@ -1850,6 +1850,7 @@ void warmSounds() {
     o_playSound(gAudio, &s, 0.0f);
 }
 
+void drawFlares();  // v91: the lit lamps' flares (native/flare_gl.h, defined after daylight_glue.h)
 void h_uiBeginFrame(void* ui, int w, int h) {
     gUiPtr = ui;
     // The first call of a frame comes straight after the scene, before any UI.
@@ -1890,6 +1891,8 @@ void h_uiBeginFrame(void* ui, int w, int h) {
                 gGrabLine = true;
             }
         }
+        // the lit lamps' glare over the finished frame, under the held weapon and the HUD
+        drawFlares();
         drawWeapon(gAnim, &view, tracers, n, props, np);
         // Hurt and death: over the 3D frame and the held weapon, under the HUD.
         float red = gDead ? 0.7f : gHurt;
@@ -3517,6 +3520,7 @@ void carLightsInfo(float* out) {
 
 // ---- shadow maps (native/shadowmap_gl.h): Options > Graphics > Shadow maps -------------------------
 int gShadowMaps = smap::OFF;  // FpSetShadowMaps: Off (0, default), On (1), High (2)
+float envLightMax();  // v91: the engine's light, brightest channel (after daylight_glue.h)
 namespace smapg {
 inline double now() { return nowSec(); }
 int gCasterMask = 7;  // the harness's "shadowmaps casters m": 1 the map's terrain, 2 its instances, 4 the cars
@@ -3543,7 +3547,7 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
     float farCap = bmapg::g.active ? bmgl::gView.drawDist : 0.0f;
     if (gFarTest > 0) farCap = gFarTest;
     pthread_mutex_lock(&bmapg::gLock);
-    smgl::render(gShadowMaps, (const float*)stable, casters, now, farCap);
+    smgl::render(gShadowMaps, (const float*)stable, casters, now, farCap, envLightMax());
     pthread_mutex_unlock(&bmapg::gLock);
 }
 // The harness: "shadowmaps 0|1|2" sets the mode, "shadowmaps stat" tells what the last frame drew;
@@ -3615,6 +3619,16 @@ int lua_FpShadowMapInfo(lua_State* L) {
     return 5;
 }
 #include "daylight_glue.h"
+#include "flare_gl.h"
+// v91: the lit lamps' flares over the finished frame (h_uiBeginFrame, before the held weapon), fainter by
+// day as the engine's environment says
+void drawFlares() { flgl::draw(gSwaps, sky::env()); }
+// v91: the engine's light (env 5-7), brightest channel: the shadow maps rest when it is too dim to cast
+// shadows that show (shadowmap_gl.h kDimLight); 1 without a scene
+float envLightMax() {
+    const float* e = sky::env();
+    return e ? fmaxf(e[5], fmaxf(e[6], e[7])) : 1.0f;
+}
 
 // A new engine context (native/glgen.h): the game opened again in the process Android kept after Quit.
 // Before the new engine compiles anything, every module forgets the GL names and engine program numbers
@@ -3630,6 +3644,7 @@ void* h_createCtx(void* dpy, void* cfg, void* share, const int* attr) {
     gPhysScene = nullptr;
     sbgl::forget();
     clgl::lost();
+    flgl::forget();
     bmgl::forgetGl();
     smgl::forget();
     dlgl::forget();
@@ -3694,6 +3709,17 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
         const int n = sbg::groundLight(atoi(cmd + 16), k, &under);
         snprintf(out, sizeof out, "ground lights %d head %.3f tail %.3f reverse %.3f signal %.3f under %.3f", n, k[sb::LAMP_HEAD],
                  k[sb::LAMP_TAIL], k[sb::LAMP_REVERSE], k[sb::LAMP_SIGNAL], under);
+        return out;
+    }
+    if (!strncmp(cmd, "flare", 5) && (cmd[5] == 0 || cmd[5] == ' ')) {  // v91: the flares (native/flare_gl.h)
+        const char* a = cmd[5] ? cmd + 6 : "";
+        if (!strcmp(a, "off")) flgl::gOff = true;
+        else if (!strcmp(a, "on")) flgl::gOff = flgl::gAll = false;
+        else if (!strcmp(a, "all")) flgl::gOff = false, flgl::gAll = true;
+        static char out[144];
+        snprintf(out, sizeof out, "flare n %d facing %d why %d gain %.2f drawn %d program %d off %d all %d forced %d", flgl::gN, flgl::gFacing,
+                 flgl::gWhy, flgl::gGain, gSwaps - flgl::gAt <= 2u ? 1 : 0, flgl::gOk ? 1 : 0, flgl::gOff ? 1 : 0, flgl::gAll ? 1 : 0,
+                 flgl::gForced);
         return out;
     }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);

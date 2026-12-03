@@ -124,6 +124,19 @@ Converted cars and BeamNG's data are never kept in git.
   breaks (as `DFG1`'s groups). Harness: `sb lamps`, `sb lamptest`, `lights n`, `signal n`, `carlight`,
   `carlight ground i` (the brightest ground each kind of lamp lights, and under the car);
   `tools/harness/rh_carlights.py` (a night street, and the game closed and opened again).
+- **Glowing lenses and flares** (v91; the user: "the headlights dont glow, im wondering if you can add
+  flares into it"). A lit lens draws no darker than its light's colour x 0.85 (`softbody_gl.h` `uLit`;
+  the glass pass untouched): the pickup's headlights are two lamp layers and the front one, 1.6 cm ahead
+  of the bright one, lit with a dark green-grey look (the converter's `bake_lit` does not read BeamNG's
+  emissive maps). Each lit lamp also glares at the camera (`native/flare_gl.h`, from `sbg::lampFlares`):
+  over the finished frame before the HUD and the held weapon, a soft core, a halo and a thin horizontal
+  streak in its colour, strongest looking into the lamp (headlights most, high beam more; braking tail
+  lamps, reverse lamps and blinking indicators less; tail lamps with the lights a little), a
+  lens's world radius on screen (at least 3 pixels, at most 9 % of the height). The lens is tested in
+  the vertex shader against this frame's G-buffer depth (9 taps): a lamp behind a wall, or the car's own
+  body seen from behind, shows none. A quarter as strong by day (the engine's light and sky light).
+  Placed with the unjittered view-projection (drawn after the anti-aliasing). Harness: `flare`, `flare
+  off|on|all`; `rh_carlights.py` (glare from in front, none of the headlights' from behind, faint by day).
 - **The mixer** (`native/sb_audio.h`). The engine plays clips by name with a volume only, so the cars
   bring their own mixer, added to each block `Audio::mixInto` fills on the audio thread (44.1 kHz
   stereo), at the player's sound volume (`Audio::setVolumes`). The Ogg samples are decoded by the

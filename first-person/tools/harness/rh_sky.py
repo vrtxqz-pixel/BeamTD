@@ -77,7 +77,11 @@ def parse_stat(r):
 
 
 def sun_dir(hours, heading, height):
-    h, e, hd = (hours - 12) * math.pi / 12, max(1, min(90, height)) * math.pi / 180, heading * math.pi / 180
+    h = (hours - 12) * math.pi / 12
+    e = max(1, min(90, height))
+    if math.cos(h) < 0:
+        e = max(e, 20)  # v91: native/daylight.h pathHeight (kNightDepth), the night side at least 20 degrees under
+    e, hd = e * math.pi / 180, heading * math.pi / 180
     n, r = (math.sin(hd), 0, math.cos(hd)), (-math.cos(hd), 0, math.sin(hd))
     v = [n[i] * math.cos(h) * math.cos(e) + r[i] * math.sin(h) for i in range(3)]
     v[1] += math.cos(h) * math.sin(e)

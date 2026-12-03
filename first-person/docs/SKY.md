@@ -11,9 +11,9 @@ each change as it is made:
 | Row | Range | Meaning |
 |---|---|---|
 | Custom sky | On / Off | Off: the level's own sky and light. Moving any slider switches it on. |
-| Time of day | 00:00 - 23:59 | The sun rises at 06:00 and sets at 18:00 (an equinox day); the moon lights the night. |
+| Time of day | 00:00 - 23:59 | The sun rises at 06:00 and sets at 18:00 (an equinox day); the moon lights the night, dimly (v91: 1/400 of the sun's sky, 1/80 of its light), so the night is dark as in real life. |
 | Sun direction | 0 - 359 degrees | The compass direction of the noon sun (0 = the level's +Z). It rises a quarter turn to its left, sets a quarter turn to its right. |
-| Sun height | 5 - 90 degrees | How high the noon sun climbs: low for long shadows all day, 90 overhead. |
+| Sun height | 5 - 90 degrees | How high the noon sun climbs: low for long shadows all day, 90 overhead. At night the sun still goes at least 20 degrees under (v91), so a low setting no longer keeps the whole night in twilight. |
 | Brightness | 25 - 200 % | The auto exposure's target; above 100 % it also lets the night brighten further. |
 
 Buttons: Sunrise (06:20), Noon, Sunset (17:40), Night (23:00), **Level's sun** (the hour and

@@ -774,6 +774,53 @@ inline int lampLights(int i, LampLight* out, int maxn) {
         }
     return n;
 }
+// The flares car i's lit lamps show the camera (v91, native/flare_gl.h): each lamp's lens point and the way
+// its lens faces, its light's colour, and how wide (m) and strongly it glares by kind: headlights most (high
+// beam more), braking tail lamps, reverse lamps and lit indicators less, tail lamps lit with the lights a
+// little; indicators lit only as markers none. Lamps of a kind within 0.15 m share one (the pickup's
+// headlights are two lamp layers 1.6 cm apart). At most maxn, headlights first.
+struct LampFlare { Vec3 at, dir, colour; float radius, strength; uint8_t kind; };
+inline int lampFlares(int i, LampFlare* out, int maxn) {
+    if (!hasLamps(i)) return 0;
+    const Slot& s = gCars[i];
+    const sb::Car& c = s.car;
+    const sb::Def& d = *c.d;
+    static const uint8_t order[4] = {sb::LAMP_HEAD, sb::LAMP_TAIL, sb::LAMP_REVERSE, sb::LAMP_SIGNAL};
+    int n = 0;
+    for (int pass = 0; pass < 4; ++pass)
+        for (int l = 0; l < d.nLamp && n < maxn; ++l) {
+            const sb::LampDef& L = d.lamps[l];
+            const float cast = s.lampCast[l];
+            if (L.kind != order[pass] || s.lampLevel[l] <= 0) continue;
+            if (L.kind == sb::LAMP_SIGNAL && cast <= 0) continue;
+            sb::V3 dir, p = sb::lampAt(c, L, &dir);
+            bool dup = false;
+            for (int k = 0; k < n && !dup; ++k)
+                dup = out[k].kind == L.kind && sb::len(sb::v3(out[k].at.x, out[k].at.y, out[k].at.z) - p) < 0.15f;
+            if (dup) continue;
+            LampFlare f;
+            f.kind = L.kind;
+            if (L.kind == sb::LAMP_HEAD) {
+                const bool high = s.lampBeams == 2;
+                f.radius = high ? 0.55f : 0.4f;
+                f.strength = high ? 1.4f : 1.0f;
+            } else if (L.kind == sb::LAMP_TAIL) {
+                f.radius = cast >= 1 ? 0.25f : 0.18f;
+                f.strength = cast >= 1 ? 0.6f : 0.2f;
+            } else if (L.kind == sb::LAMP_REVERSE) {
+                f.radius = 0.25f;
+                f.strength = 0.5f;
+            } else {
+                f.radius = 0.2f;
+                f.strength = 0.55f;
+            }
+            f.at = Vec3{p.x, p.y, p.z};
+            f.dir = Vec3{dir.x, dir.y, dir.z};
+            f.colour = Vec3{L.colour[0], L.colour[1], L.colour[2]};
+            out[n++] = f;
+        }
+    return n;
+}
 // What one light adds at p (surface normal n), as carlight_gl.h's shader adds it (keep the two alike),
 // by its brightest channel.
 inline float lampLightAt(const LampLight& L, sb::V3 p, sb::V3 n) {

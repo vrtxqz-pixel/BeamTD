@@ -1,4 +1,21 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89 and v90 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90 and v91 below)
+
+## v91: a dark night, headlights that glow with flares, the frame time (draft release FIRSTPERSON_BETA91, draft PR stacked on #18)
+- The user's v89 overlay at Render scale 75 % with Sharp upscaling (Pepper Valley at night, the pickup, low
+  beams): forest 23 FPS (GPU 24.8 ms: shadow maps 2.5, world 12.7, rest 9.6; World draw 21.4 ms), few trees
+  42 FPS (GPU 14.7 ms, Frame 24.3 ms); "i noticed that the night sky looks too bright, make it darker like
+  real life, also the headlights dont glow, im wondering if you can add flares into it".
+- Night (`native/daylight.h`, `docs/SKY.md`): the moon 1/400 of the sun's sky (was 1/16, a second sunset),
+  fading in with the night; moonlight 1/80 of the sun's light and cooler; the airglow a quarter. The
+  overlay's "sun 5 degrees up" was the moon at the Sky panel's 5-degree Sun height, where the sun never
+  went more than 5 degrees under: twilight all night. The night side of the sun's path now goes at least
+  20 degrees under (`pathHeight`, `kNightDepth`; the same at 06:00 and 18:00). rh_sky's night frame:
+  27 of 255 against the morning's 135 (v90 72).
+- Lamps (`docs/SOFTBODY.md`, "Glowing lenses and flares"): lit lenses no darker than their light's colour;
+  flares (`native/flare_gl.h`, `sbg::lampFlares`), forgotten on a new context like every GL module.
+- The frame time (`docs/BEAMNG-MAP.md`, v91): the map's instance upload sized to the rows drawn; shadow
+  maps rest under the moonlight (status 7); the held weapon's frame copy skipped while driving with no
+  placed item in view (`weapon_gl.h`).
 
 ## v90: car lights after reopening the game, lights that stay out from under the car (draft release FIRSTPERSON_BETA90, draft PR stacked on #17)
 - The user's v89 phone test (Adreno 740, 2400 x 1080, night, low beams): "the reversing lights looks like

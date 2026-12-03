@@ -91,9 +91,18 @@ int main() {
     // night: the moon (opposite the sun) lights it, dim and blue; stars; the exposure may rise
     dl::compute(set(23, 0, 55), &st);
     CHECK(st.night == 1 && angle(st.light, st.moon) < 0.01f && st.moon.y > 0.5f, "at night the light is the moon, up");
-    CHECK(lum(st.lightColor) < 0.1f * 0.68f && lum(st.lightColor) > 0.02f && st.lightColor.z >= st.lightColor.x, "moonlight: dim, blue: %.3f %.3f %.3f",
+    CHECK(lum(st.lightColor) < 0.02f && lum(st.lightColor) > 0.002f && st.lightColor.z >= st.lightColor.x, "moonlight: dim, blue (v91: 1/80 of the sun's): %.4f %.4f %.4f",
           st.lightColor.x, st.lightColor.y, st.lightColor.z);
-    CHECK(st.stars > 0 && st.expMax > 3.5f && lum(st.ambient) < 0.05f, "night: stars, room for the exposure");
+    CHECK(st.stars > 0 && st.expMax > 3.5f && lum(st.ambient) < 0.006f, "night: stars, room for the exposure, a dark sky light (v91): %.4f", lum(st.ambient));
+    // v91: a low Sun height (the slider's 5 degrees) still gets a dark night - the sun at least 20 degrees
+    // under at midnight - and its path does not jump where the night side begins (18:00, the horizon)
+    dl::State lo;
+    dl::compute(set(23, 0, 5), &lo);
+    CHECK(lo.night == 1 && lo.sun.y < -0.3f && lum(lo.ambient) < 0.006f, "Sun height 5: full night at 23:00 (the sun %.1f degrees under)", -asinf(lo.sun.y) * 57.2958f);
+    float jump = 0;
+    for (int m = -30; m < 30; ++m)
+        jump = fmaxf(jump, angle(dl::sunDir(set(18 + m / 60.0f, 0, 5)), dl::sunDir(set(18 + (m + 1) / 60.0f, 0, 5))));
+    CHECK(jump < 0.3f, "Sun height 5: the sun's path continuous at 18:00 (%.3f degrees a minute at most)", jump);
     V3 atMoon = dl::sky(st, st.moon), nearMoon = dl::sky(st, dl::unit(st.moon + dl::v3(0.3f, 0, 0)));
     CHECK(lum(atMoon) > 20 * lum(nearMoon), "the moon's disc where the light comes from");
     dl::Settings b2 = set(23, 0, 55, 2);

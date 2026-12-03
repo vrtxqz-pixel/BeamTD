@@ -917,8 +917,9 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
             gStats.inst = n;
             if (n) {
                 glBindBuffer(GL_ARRAY_BUFFER, g.inst);
-                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(float) * 12 * (m.nInst + 1)), nullptr, GL_STREAM_DRAW);
-                glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(float) * 12 * (size_t)n), g.rows);
+                // v91: a buffer of the n rows drawn, as the shadow pass makes its own (v90 orphaned one for every
+                // instance of the map each frame: 34.8 MB on Pepper Valley to send about 7,400 rows)
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(float) * 12 * (size_t)n), g.rows, GL_STREAM_DRAW);
                 glUseProgram(mp.p);
                 setMatrices(mp, vp, stable, old, frame);
                 if (forward && light) setLight(mp, light);

@@ -53,9 +53,14 @@ const float kOzoneMid = 25000.0f, kOzoneHalf = 15000.0f;
 inline float ozone(float h) { return fmaxf(0.0f, 1.0f - fabsf(h - kOzoneMid) / kOzoneHalf); }
 const int kViewSteps = 16, kLightSteps = 8;
 // Radiance scale: puts the noon sky (sun 55 degrees up) at the brightness of the engine's own day
-// sky (data/env/day.dds: zenith 0.21 0.41 0.86); the moon is 1/16 of the sun (a game's moonlight,
-// bright enough to play in once the exposure has adapted).
-const float kSunI = 42.0f, kMoonI = kSunI / 16.0f;
+// sky (data/env/day.dds: zenith 0.21 0.41 0.86). The moon is 1/400 of the sun (v91; 1/16 before, which
+// the user saw as dusk all night): with the exposure at its night maximum the moonlit sky is a deep
+// navy and the land barely shows, as in real life, while the cars' lamps keep their brightness.
+const float kSunI = 42.0f, kMoonI = kSunI / 400.0f;
+// The sun's least depth below the horizon at midnight (degrees, v91): Sun height sets the noon sun, so a
+// low one (the slider's 5 degrees) kept the whole night in twilight. sunDir() uses this on the night side
+// (cos of the hour angle < 0), where it changes nothing at 06:00 and 18:00 (the horizon) and so never jumps.
+const float kNightDepth = 20.0f;
 // The sun's light (env 5-7) for a sun in clear air: the engine's day sky gives 0.72 0.69 0.63 at
 // noon, the sky light (env 11-13) 0.35 0.47 0.72, its fog 0.62 0.72 0.85; these land near them.
 const float kSunLight = 0.77f;
@@ -141,8 +146,8 @@ struct State {
     V3 sun, moon;          // unit directions towards them
     float sunUp, night;    // the sun's elevation sin; 0 day .. 1 full night
     V3 light;              // the shadow-casting light: towards the sun or the moon
-    V3 lightColor;         // its colour (the engine's sun colour, env 11-13)
-    V3 ambient;            // the sky light (env 5-7)
+    V3 lightColor;         // its colour (the engine's sun colour, env 5-7)
+    V3 ambient;            // the sky light (env 11-13)
     V3 fog;                // fog colour: the sky at the horizon
     float expMin, expMax, brightness, fogScale;  // env 19, 20, 21, 17
     V3 sunDisc, moonDisc;  // the discs' radiance in the sky
@@ -151,9 +156,15 @@ struct State {
     V3 nightSky;           // the sky's floor at night (airglow)
 };
 
+// The height of the sun's path for hour angle h: Sun height by day, at least kNightDepth by night.
+inline float pathHeight(float height, float h) {
+    const float e = clampf(height, 1.0f, 90.0f);
+    return cosf(h) < 0 ? fmaxf(e, kNightDepth) : e;
+}
+
 inline V3 sunDir(const Settings& s) {
     float h = (s.hours - 12.0f) * (3.14159265f / 12.0f);  // hour angle
-    float e = clampf(s.height, 1.0f, 90.0f) * (3.14159265f / 180.0f), hd = s.heading * (3.14159265f / 180.0f);
+    float e = pathHeight(s.height, h) * (3.14159265f / 180.0f), hd = s.heading * (3.14159265f / 180.0f);
     V3 N = v3(sinf(hd), 0, cosf(hd)), up = v3(0, 1, 0), R = cross(N, up);
     return unit(up * (cosf(h) * sinf(e)) + N * (cosf(h) * cosf(e)) + R * sinf(h));
 }
@@ -220,9 +231,11 @@ inline void compute(const Settings& s, State* st) {
     st->sunUp = st->sun.y;
     // dusk: the sun from 2 degrees above to 8 below the horizon hands the light to the moon
     st->night = smooth(0.035f, -0.14f, st->sunUp);
-    st->nightSky = v3(0.0016f, 0.0022f, 0.0045f) * st->night;
+    // the airglow under the moon's sky (v91: a quarter of v90's; above the CPU path's half-float floor)
+    st->nightSky = v3(0.0004f, 0.0007f, 0.0016f) * st->night;
     V3 ts = transmit(st->sun), tm = transmit(st->moon);
-    V3 sunLight = ts * kSunLight, moonLight = mul(tm, v3(0.75f, 0.85f, 1.0f)) * (kSunLight / 16.0f);
+    // moonlight: 1/80 of the sun's and cooler (v91; 1/16 before)
+    V3 sunLight = ts * kSunLight, moonLight = mul(tm, v3(0.6f, 0.75f, 1.0f)) * (kSunLight / 80.0f);
     st->light = st->night < 0.5f ? st->sun : st->moon;
     // the light fades out below the horizon and its partner fades in (no hard switch of shadows:
     // at the hand-over both are dim)
@@ -231,7 +244,7 @@ inline void compute(const Settings& s, State* st) {
     st->sunDisc = ts * 9.0f;
     st->moonDisc = mul(tm, v3(0.9f, 0.92f, 1.0f)) * (6.0f * st->night);
     st->stars = 0.2f * st->night;
-    st->moonI = st->night > 0.001f ? kMoonI : 0.0f;
+    st->moonI = kMoonI * st->night;  // v91: fades in with the night (a step at sun +1.8 degrees before)
     // ambient: the upper hemisphere's sky, cosine weighted (a fixed spiral of 48 directions)
     V3 acc = v3(0, 0, 0);
     float wsum = 0;
@@ -268,7 +281,8 @@ inline Settings fromSun(V3 sun, float height) {
     Settings s;
     s.height = height;
     sun = unit(sun);
-    float e = clampf(height, 1.0f, 90.0f) * (3.14159265f / 180.0f);
+    // a sun below the horizon is on the night side, where sunDir() takes the path at least kNightDepth high
+    float e = (sun.y < 0 ? fmaxf(clampf(height, 1.0f, 90.0f), kNightDepth) : clampf(height, 1.0f, 90.0f)) * (3.14159265f / 180.0f);
     // the hour whose elevation matches (morning side); heading: rotate the noon direction so the
     // sun's azimuth at that hour is the level's
     float ce = clampf(sun.y / sinf(e), -1.0f, 1.0f);
