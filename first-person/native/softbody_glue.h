@@ -46,6 +46,16 @@ struct Slot {
     float boost;
     float coolant = 30;
     double gaugeAt;
+    // lamps (v89, sb::LampDef): each one's level this frame (lampsFrame), the groups gone for good, and
+    // the harness's "sb lamptest" (electrics as if the car were driven: lights, signal, brake, reverse)
+    float lampLevel[sb::kMaxLamps];
+    float lampCast[sb::kMaxLamps];  // the light it casts: 0 none, else a brightness (a tail lamp's 1 braking)
+    uint8_t lampGone[sb::kMaxLampGroups];
+    int lampBeams;  // the lights as the lamps were worked out: 0 off, 1 low, 2 high beam
+    bool lampTest;
+    int testLights, testSignal;
+    float testBrake;
+    bool testReverse;
 };
 Slot gCars[kMaxCars];
 bool gSbEngineOff;  // the driving HUD's START / STOP: the driven car's engine switched off
@@ -638,6 +648,112 @@ inline void discard() {
 }
 inline void waitStep() { job::wait(); }
 
+// ---- lamps (v89, sb::LampDef) -------------------------------------------------------------------------
+// Once a frame on the game's thread, from the cars as their last step left them: the driven car's
+// electrics from the driving HUD (lights, the indicators blinking, the brake, reverse gear), every other
+// car's off (unless the harness's "sb lamptest" sets them, indicators steady), the groups gone for good,
+// each lamp's level and the light it casts: headlights and reverse lamps while lit, tail lamps dim with
+// the lights and bright braking, indicators only while their own signal is lit (not as marker lamps).
+inline void lampsFrame() {
+    const bool blink = blinkOn();
+    for (int i = 0; i < kMaxCars; ++i) {
+        Slot& s = gCars[i];
+        if (!s.used || !s.car.d || !s.car.d->nLamp) continue;
+        const sb::Car& c = s.car;
+        const sb::Def& d = *c.d;
+        float el[sb::E_COUNT] = {};
+        s.lampBeams = 0;
+        if (s.lampTest) {
+            sb::electrics(c, s.testLights, s.testSignal, s.testSignal != 0, el);
+            el[sb::E_BRAKE] = s.testBrake;
+            el[sb::E_REVERSE] = el[sb::E_AUTO_R] = s.testReverse ? 1.0f : 0.0f;
+            s.lampBeams = s.testLights;
+        } else if (i == gSbDrive) {
+            sb::electrics(c, gLights, gSignal, blink, el);
+            s.lampBeams = gLights;
+        }
+        sb::lampGroups(c, s.lampGone);
+        for (int l = 0; l < d.nLamp; ++l) {
+            const sb::LampDef& L = d.lamps[l];
+            const float lv = L.group != 0xFFFF && s.lampGone[L.group] ? 0.0f : sb::lampLevel(L, el);
+            s.lampLevel[l] = lv;
+            float cast = 0;
+            if (lv > 0) {
+                bool braking = false, signalling = false;
+                for (int k = 0; k < L.nE; ++k) {
+                    braking = braking || (L.e[k] == sb::E_BRAKE && el[sb::E_BRAKE] > 0.1f);
+                    signalling = signalling || ((L.e[k] == sb::E_SIGNAL_L || L.e[k] == sb::E_SIGNAL_R || L.e[k] == sb::E_HAZARD) && el[L.e[k]] > 0);
+                }
+                if (L.kind == sb::LAMP_HEAD || L.kind == sb::LAMP_REVERSE) cast = 1;
+                else if (L.kind == sb::LAMP_TAIL) cast = braking ? 1.0f : 0.3f;
+                else if (L.kind == sb::LAMP_SIGNAL) cast = signalling ? 1.0f : 0.0f;
+            }
+            s.lampCast[l] = cast;
+        }
+    }
+}
+inline bool hasLamps(int i) { return i >= 0 && i < kMaxCars && gCars[i].used && gCars[i].car.d && gCars[i].car.d->nLamp > 0; }
+
+// The light car i's lit lamps cast this frame (native/carlight_gl.h adds it to the engine's light buffer
+// after its own lamps): each headlight a cone from its lens (low beam a little down and wide, high beam
+// level, narrow and long), reverse lamps a wide cone behind, braking tail lamps red round them, the
+// indicators amber while their signal is lit. A lamp of a kind within 0.3 m of one already cast shares
+// its light. At most maxn, headlights first.
+struct LampLight { Vec3 at, colour; float reach; Vec3 dir; float cosOuter, cosInner; };  // cosOuter < -1: all round
+inline int lampLights(int i, LampLight* out, int maxn) {
+    if (!hasLamps(i)) return 0;
+    const Slot& s = gCars[i];
+    const sb::Car& c = s.car;
+    const sb::Def& d = *c.d;
+    static const uint8_t order[4] = {sb::LAMP_HEAD, sb::LAMP_REVERSE, sb::LAMP_TAIL, sb::LAMP_SIGNAL};
+    int n = 0;
+    sb::V3 placed[32];
+    uint8_t placedKind[32];
+    int nPlaced = 0;
+    for (int pass = 0; pass < 4; ++pass)
+        for (int l = 0; l < d.nLamp && n < maxn; ++l) {
+            const sb::LampDef& L = d.lamps[l];
+            const float cast = s.lampCast[l];
+            if (L.kind != order[pass] || cast <= 0) continue;
+            if (L.kind == sb::LAMP_TAIL && cast < 1) continue;  // lights on, not braking: the lens glows, no light
+            sb::V3 dir, p = sb::lampAt(c, L, &dir);
+            bool dup = false;
+            for (int k = 0; k < nPlaced && !dup; ++k) dup = placedKind[k] == L.kind && sb::len(placed[k] - p) < 0.3f;
+            if (dup || nPlaced >= 32) continue;
+            placed[nPlaced] = p;
+            placedKind[nPlaced++] = L.kind;
+            LampLight o;
+            float k = 1.5f, ahead = 0.3f;
+            o.reach = 4.0f;
+            o.cosOuter = o.cosInner = -2.0f;
+            sb::V3 aim = dir;
+            if (L.kind == sb::LAMP_HEAD) {
+                const bool high = s.lampBeams == 2;
+                aim = sb::unit(dir - c.up * (high ? 0.0f : 0.06f));
+                k = high ? 90.0f : 45.0f;
+                o.reach = high ? 60.0f : 32.0f;
+                o.cosOuter = high ? 0.914f : 0.848f;  // 24 / 32 degrees
+                o.cosInner = high ? 0.985f : 0.951f;  // 10 / 18 degrees
+                ahead = 0.15f;
+            } else if (L.kind == sb::LAMP_REVERSE) {
+                k = 14.0f;
+                o.reach = 12.0f;
+                o.cosOuter = 0.707f;  // 45 degrees
+                o.cosInner = 0.906f;
+                ahead = 0.15f;
+            } else if (L.kind == sb::LAMP_SIGNAL) {
+                k = 1.6f;
+                o.reach = 3.5f;
+            }
+            const sb::V3 at = p + dir * ahead;
+            o.at = Vec3{at.x, at.y, at.z};
+            o.colour = Vec3{L.colour[0] * k, L.colour[1] * k, L.colour[2] * k};
+            o.dir = Vec3{aim.x, aim.y, aim.z};
+            out[n++] = o;
+        }
+    return n;
+}
+
 inline void frame(void* phys, void* sc, float dt) {
     if (!sc) return;
     __atomic_store_n(&sba::gFade, 0, __ATOMIC_RELAXED);  // the game runs: the cars' sounds play on
@@ -651,6 +767,7 @@ inline void frame(void* phys, void* sc, float dt) {
     gGridMs = gPoseMs = 0;
     finish();  // the last frame's step, from the worker
     if (job::gPostDue) post(phys, sc, job::gFdt, now);
+    lampsFrame();  // the lamps from the cars as that step left them
     // the controls, and each car's box grown by 0.3 m and how far it goes this frame
     sb::V3 lo[kMaxCars], hi[kMaxCars];
     int group[kMaxCars];
@@ -787,6 +904,22 @@ inline float rayCars(Vec3 o, Vec3 d, float maxDist) {
     }
     return best;
 }
+// As rayCars, but each car where the step on the worker will leave it (v89: the cars shown are one step
+// behind): moved on by its mean velocity for that step. Pushing the player out of the car as shown let
+// a car driven into them overlap them by that much.
+inline float rayCarsAhead(Vec3 o, Vec3 d, float maxDist) {
+    const float lag = job::gOut ? job::gDt : 0.0f;
+    float best = maxDist;
+    for (int i = 0; i < kMaxCars; ++i) {
+        if (!gCars[i].used) continue;
+        const sb::V3 v = gCars[i].car.vel * lag;
+        const Vec3 oi = {o.x - v.x, o.y - v.y, o.z - v.z};
+        if (!rayHitsBox(oi, d, best, gBoxLo[i], gBoxHi[i])) continue;
+        float t = sb::rayCar(gCars[i].car, sb::v3(oi.x, oi.y, oi.z), sb::v3(d.x, d.y, d.z), best);
+        if (t >= 0 && t < best) best = t;
+    }
+    return best;
+}
 
 // Whether the body (eye at p, eye above the feet) is close to a car: walk then pushes it out of
 // the car every frame, so a car driven into a standing player shoves them aside.
@@ -808,7 +941,7 @@ inline void pushFromCars(Vec3& p, float eye) {
         for (float h = 0.15f;; h += 0.3f) {
             if (h > eye) h = eye;
             for (const auto& d : dirs) {
-                float hit = rayCars(Vec3{p.x, p.y - eye + h, p.z}, Vec3{d[0], 0, d[1]}, r);
+                float hit = rayCarsAhead(Vec3{p.x, p.y - eye + h, p.z}, Vec3{d[0], 0, d[1]}, r);
                 if (hit < r) {
                     float push = r - hit;
                     if (d[0] * px < push * fabsf(d[0])) px = -d[0] * push;  // strongest push per axis
@@ -1071,8 +1204,13 @@ inline bool repairDriven() {
     sb::Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
     sb::V3 off = sb::qrot(q, rc);
     sb::V3 at;
+    // where it stood, else up to a metre along or beside it (a kerb under its overhang must not refuse it)
+    const float along[7] = {0, 0.5f, -0.5f, 0, 0, 1.0f, -1.0f}, side[7] = {0, 0, 0, 0.6f, -0.6f, 0, 0};
+    bool ok = false;
     s.used = false;  // fits keeps clear of the other cars, not of this one
-    bool ok = fits(ci, c.origin.x - off.x, c.origin.z - off.z, yaw, c.origin.y + 3.0f, &at);
+    for (int k = 0; k < 7 && !ok; ++k)
+        ok = fits(ci, c.origin.x - off.x + f.x * along[k] - f.z * side[k], c.origin.z - off.z + f.z * along[k] + f.x * side[k], yaw,
+                  c.origin.y + 3.0f, &at);
     s.used = true;
     if (!ok) { say("No room to repair it here"); return false; }
     freeSlot(s, false);
@@ -1306,6 +1444,62 @@ inline const char* debugCommand(const char* cmd) {
                  job::gFailed ? 1 : 0, gStepMs, gGridMs, gPoseMs);
         return out;
     }
+    // the lamps (v89): "lights n" (0 off, 1 low, 2 high beam) and "signal n" (0 off, 1 left, 2 right, 3 hazard),
+    // the driving HUD's buttons; "lamptest i lights signal brake reverse" car i's electrics as if it were driven
+    // (indicators steady; "lamptest i" alone: off again); "lamps [i]" what car i's lamps do
+    if (!strncmp(cmd, "lights", 6) || !strncmp(cmd, "signal", 6)) {
+        int v = 0;
+        if (sscanf(cmd + 6, "%d", &v) == 1) {
+            if (cmd[0] == 'l') {
+                gLights = v < 0 ? 0 : v > 2 ? 2 : v;
+            } else {
+                gSignal = v < 0 ? 0 : v > 3 ? 3 : v;
+                gSignalAt = nowSec();
+            }
+        }
+        snprintf(out, sizeof out, "lights %d signal %d", gLights, gSignal);
+        return out;
+    }
+    if (!strncmp(cmd, "lamptest", 8) || !strncmp(cmd, "lamps", 5)) {
+        int i = gSbDrive >= 0 ? gSbDrive : 0;
+        if (cmd[4] == 't') {
+            int lights = 0, sig = 0, rev = 0;
+            float br = 0;
+            const int got = sscanf(cmd + 8, "%d %d %d %f %d", &i, &lights, &sig, &br, &rev);
+            if (i >= 0 && i < kMaxCars && gCars[i].used) {
+                Slot& s = gCars[i];
+                s.lampTest = got >= 2;
+                s.testLights = lights; s.testSignal = sig; s.testBrake = br; s.testReverse = rev != 0;
+            }
+        } else {
+            sscanf(cmd + 5, "%d", &i);
+        }
+        if (!hasLamps(i)) {
+            snprintf(out, sizeof out, "lamps: car %d has none", i);
+            return out;
+        }
+        lampsFrame();
+        const Slot& s = gCars[i];
+        const sb::Def& d = *s.car.d;
+        int lit[6] = {}, all[6] = {}, gone = 0;
+        float top = 0;
+        for (int l = 0; l < d.nLamp; ++l) {
+            const int k = d.lamps[l].kind;
+            ++all[k];
+            lit[k] += s.lampLevel[l] > 0;
+            top = fmaxf(top, s.lampLevel[l]);
+        }
+        for (int g = 0; g < d.nLampGroup; ++g) gone += s.lampGone[g];
+        LampLight ll[8];
+        const int nl = lampLights(i, ll, 8);
+        int at = snprintf(out, sizeof out, "lamps %d groups %d gone %d dash %d/%d head %d/%d tail %d/%d reverse %d/%d signal %d/%d other %d/%d top %.2f lights %d",
+                          d.nLamp, d.nLampGroup, gone, lit[sb::LAMP_DASH], all[sb::LAMP_DASH], lit[sb::LAMP_HEAD], all[sb::LAMP_HEAD],
+                          lit[sb::LAMP_TAIL], all[sb::LAMP_TAIL], lit[sb::LAMP_REVERSE], all[sb::LAMP_REVERSE], lit[sb::LAMP_SIGNAL],
+                          all[sb::LAMP_SIGNAL], lit[sb::LAMP_OTHER], all[sb::LAMP_OTHER], top, nl);
+        for (int k = 0; k < nl && at > 0 && at < (int)sizeof out - 48; ++k)
+            at += snprintf(out + at, sizeof out - at, " (%.2f %.2f %.2f r%.0f)", ll[k].at.x, ll[k].at.y, ll[k].at.z, ll[k].reach);
+        return out;
+    }
     if (!strncmp(cmd, "damage", 6)) {  // "damage [setting]": the damage setting, set when given
         float s = 0;
         if (sscanf(cmd + 6, "%f", &s) == 1) setDamage(s);
@@ -1350,14 +1544,20 @@ inline const char* debugCommand(const char* cmd) {
         sscanf(cmd + 6, "%39s %d", part, &i);
         if (i < 0 || i >= kMaxCars || !gCars[i].used) { snprintf(out, sizeof out, "no car %d", i); return out; }
         sb::Car& c = gCars[i].car;
-        int hit = 0;
+        int hit = 0, lamps = 0;
         for (int g = 0; g < c.d->nDg; ++g) {
             if (c.dgOn[g] || !strstr(c.d->dg[g].name, part)) continue;
             for (int t = 0; t < c.d->nDgTrig; ++t)
                 if (c.d->dgTrig[t].group == g) { c.broken[c.d->dgTrig[t].beam] = 1; break; }  // deformGroups() takes it next frame
             ++hit;
         }
-        snprintf(out, sizeof out, "break %s: %d groups", part, hit);
+        for (int g = 0; g < c.d->nLampGroup; ++g) {  // a lamp's own group (LMP1): lampsFrame() takes it next frame
+            if (gCars[i].lampGone[g] || !strstr(c.d->lampGroupName[g], part)) continue;
+            for (int t = 0; t < c.d->nLampTrig; ++t)
+                if (c.d->lampTrig[t].group == g) { c.broken[c.d->lampTrig[t].beam] = 1; break; }
+            ++lamps;
+        }
+        snprintf(out, sizeof out, "break %s: %d groups, %d lamp groups", part, hit, lamps);
     } else if (!strncmp(cmd, "audio", 5)) {  // "audio [ms] [file.wav]": the cars' mix rendered here (the harness has no audio device)
         int ms = 500;
         char file[200] = "";
@@ -1547,7 +1747,8 @@ inline void drawCars(bool forward, const float* vp, const float* stable, const f
     sbgl::Frame f;
     if (!sbgl::begin(f, forward, vp, stable, old, light, gSwaps)) return;
     for (int i = 0; i < kMaxCars; ++i)
-        if (gCars[i].used && gDefOk[gCars[i].cat]) sbgl::drawSlot(f, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car);
+        if (gCars[i].used && gDefOk[gCars[i].cat])
+            sbgl::drawSlot(f, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car, hasLamps(i) ? gCars[i].lampLevel : nullptr);
     sbgl::end(f);
 }
 

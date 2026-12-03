@@ -33,8 +33,9 @@ rr, shim, out = os.path.abspath(render_run), os.path.abspath(shim), os.path.absp
 os.makedirs(out, exist_ok=True)
 files = '/data/data/' + rr + '/files'
 EYE, AT = (-1398.0, 121.5, 1332.0), (-1380.0, 118.4, 1348.0)  # the forecourt and the canopy over it
-# fractions of the frame: the forecourt in the canopy's shadow, the open ground in front of it
-SHADE, OPEN = (0.40, 0.36, 0.70, 0.42), (0.06, 0.46, 0.30, 0.54)
+# fractions of the frame: the forecourt in the canopy's shadow, the open ground in front of it (below the
+# FPS overlay's panel, which v89's GPU and car-physics lines bring down to about 0.51)
+SHADE, OPEN = (0.40, 0.36, 0.70, 0.42), (0.06, 0.53, 0.30, 0.61)
 
 
 def level_assets(src, tag):

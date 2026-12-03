@@ -357,6 +357,9 @@ def main():
     builder = br.Builder()
     missing, used, area = [], [], {}
     switches, dg_sound = {}, {}  # key -> (group, base, damaged); group -> (deformSound, volume)
+    glow = v.sections.get('glowMap') if isinstance(v.sections.get('glowMap'), dict) else {}
+    lamp_keys = {k: e for k, e in glow.items() if br.lamp_usable(e) and br.lamp_terms(e.get('simpleFunction'))}
+    lamp_parts = {}  # lamp key -> [(triangles, vertex normals, node groups)]: where its light is
     for fi, fb in enumerate(v.flexbodies):
         if fb['mesh'].endswith('_dmg') and not switched(fb):
             continue
@@ -386,6 +389,17 @@ def main():
                 continue  # crack lines whose material is not the switched one: never shown
             if fb.get('deformSound') and g not in dg_sound:
                 dg_sound[g] = (fb['deformSound'], float(fb.get('deformVolume', 1.0)))
+        # lamps (v89, LMP1): a glowMap key is the lamp's mesh material; it is keyed "material@group" by its
+        # flexbody's deform group, so each lamp (left, right, front, back) goes dark when its own beams go
+        lg = fb.get('deformGroup') or ''
+        for m in sorted(set(tri_mats)) if wi is None else ():
+            if m.split('@')[0] not in lamp_keys:
+                continue
+            key = m if ('@' in m or not lg) else m + '@' + lg
+            if key != m:
+                tri_mats = [key if x == m else x for x in tri_mats]
+            sel = np.array([x == key for x in tri_mats], dtype=bool)
+            lamp_parts.setdefault(key, []).append((tris[sel], nrms[sel], tuple(fb['groups'])))
         builder.add(tuple(fb['groups']) if wi is None else ('wheel', wi), wi, tris, nrms, mesh.uvs, tri_mats)
         tri_area = 0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
         names, inv = np.unique(np.array(mesh.mat, dtype=object), return_inverse=True)
@@ -443,6 +457,75 @@ def main():
             base, paintp = plain, cls_params[METAL]  # the trim between the panels; the paint
         mats_out.append((ti, flags, colour, base, paintp))
         mat_rep.append({'name': mname, 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': round(ar, 3)})
+    # lamps (LMP1): each lit look is a material of its own (no triangles: drawn instead of the lamp while
+    # it is on, opaque, its emissive set by the game), and each lamp's light sits at its lens, bound to
+    # the nodes like a vertex, with its outward direction in the same frame
+    assert len(mats_out) == len(builder.mat_ids)
+    lamp_keys_used = [k for k in sorted(lamp_parts) if k in builder.mat_ids]
+    lamp_groups = sorted({k.split('@', 1)[1] for k in lamp_keys_used if '@' in k})
+    lg_index = {g: i for i, g in enumerate(lamp_groups)}
+    lit_of, lamp_rows, lamp_pts, lamp_nrm, lamp_sets = {}, [], [], [], {}
+    for key in lamp_keys_used:
+        lname = key.split('@')[0]
+        e = lamp_keys[lname]
+        terms = br.lamp_terms(e.get('simpleFunction'))
+        kind = br.lamp_kind(lname, terms)
+        mid = builder.mat_ids[key]
+        two = mats_out[mid][1] & br.FLAG_TWO_SIDED
+        cut = kind == br.LAMP_DASH and e.get('off') in HIDDEN_MATS  # a telltale BeamNG hides when off: its icon's shape
+        if (e['on'], cut, two) not in lit_of:
+            rgba = br.bake_lit(mats, e['on'], 256, cut)
+            ti = -1
+            if rgba is not None:
+                levels = br.etc2_levels(rgba)
+                ti = len(textures)
+                textures.append((rgba.shape[1], rgba.shape[0], levels))
+                tex_bytes += sum(len(lv) for lv in levels)
+            colour = (1.0, 1.0, 1.0, 1.0) if rgba is not None else tuple(br.LAMP_FLAT[kind]) + (1.0,)
+            flags = (br.FLAG_CUTOUT if cut and rgba is not None else 0) | two
+            lit_of[(e['on'], cut, two)] = len(mats_out)
+            mats_out.append((ti, flags, colour, plain, plain))
+            mat_rep.append({'name': e['on'] + ' (lit)', 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': 0.0})
+        intense = e.get('on_intense')
+        strengths = (0.7, 1.0) if isinstance(intense, str) and br.lamp_usable({'on': intense}) else (1.0, 1.0)
+        tr = np.concatenate([t for t, _, _ in lamp_parts[key]])
+        nv = np.concatenate([n for _, n, _ in lamp_parts[key]])
+        w = 0.5 * np.linalg.norm(np.cross(tr[:, 1] - tr[:, 0], tr[:, 2] - tr[:, 0]), axis=1) + 1e-9
+        out_n = (nv.mean(axis=1) * w[:, None]).sum(axis=0)
+        lamp_sets.setdefault(lamp_parts[key][0][2], []).append(len(lamp_pts))
+        lamp_pts.append((tr.mean(axis=1) * w[:, None]).sum(axis=0) / w.sum())
+        lamp_nrm.append(out_n / (np.linalg.norm(out_n) or 1.0))
+        lamp_rows.append((key, mid, lit_of[(e['on'], cut, two)], lg_index.get(key.split('@', 1)[1], 0xFFFF) if '@' in key else 0xFFFF,
+                          kind, terms, strengths))
+    lamp_bytes = b''
+    lamp_rep = []
+    if lamp_rows:
+        pts = np.array(lamp_pts)
+        ln, lc = bind(pts, lamp_sets)
+        ltrig = [(bi, lg_index[b['deformGroup']], float(b.get('deformationTriggerRatio', 0.0)))
+                 for bi, b in enumerate(v.beams) if b.get('deformGroup') in lg_index]
+        lamp_bytes = bytearray(b'LMP1') + struct.pack('<4I', len(lamp_rows), len(lamp_groups), len(ltrig), 0)
+        for i, (key, mid, lit, gi, kind, terms, (s_on, s_int)) in enumerate(lamp_rows):
+            n0, n1, n2 = (int(x) for x in ln[i])
+            e1, e2 = npos[n1] - npos[n0], npos[n2] - npos[n0]
+            cr = np.cross(e1, e2)
+            e3 = cr / math.sqrt(np.linalg.norm(cr)) if np.linalg.norm(cr) > 1e-9 else np.zeros(3)
+            try:
+                dc = np.linalg.solve(np.stack([e1, e2, e3], axis=1), lamp_nrm[i])
+            except np.linalg.LinAlgError:
+                dc = np.zeros(3)
+            ev = [t[0] for t in terms] + [0] * (4 - len(terms))
+            wv = [t[1] for t in terms] + [0.0] * (4 - len(terms))
+            lamp_bytes += br.LAMP.pack(mid, lit, gi, kind, len(terms), *ev, *wv, s_on, s_int, *br.LAMP_LIGHT.get(kind, (0.0, 0.0, 0.0)),
+                                    n0, n1, n2, 0, *(float(x) for x in lc[i]), *(float(x) for x in dc))
+            lamp_rep.append({'key': key, 'kind': kind, 'electrics': {br.ELECTRICS[t[0]]: t[1] for t in terms},
+                             'group': lamp_groups[gi] if gi != 0xFFFF else None, 'at': [round(float(x), 3) for x in lamp_pts[i]],
+                             'facing': [round(float(x), 2) for x in lamp_nrm[i]]})
+        for g in lamp_groups:
+            lamp_bytes += struct.pack('<32s', g.encode('utf-8')[:31])
+        for bi, gi, ratio in ltrig:
+            lamp_bytes += struct.pack('<HHf', bi, gi, ratio)
+        step('lamps: %d (%d lit looks, %d groups, %d trigger beams)' % (len(lamp_rows), len(lit_of), len(lamp_groups), len(ltrig)))
     step('materials: %d (%d two-sided), textures: %d (%.1f MB ETC2)' % (
         len(mats_out), sum(1 for m in mats_out if m[1] & br.FLAG_TWO_SIDED), len(textures), tex_bytes / 1e6))
     section, n_sub = br.pack(rmesh, mats_out, textures)
@@ -537,6 +620,8 @@ def main():
         out += struct.pack('<HHf', bi, gi, ratio)
     step('deform groups: %d (%d switched materials, %d trigger beams)' % (len(dg_names), len(switches), len(trig)))
     out += snd
+    # LMP1 (optional, after SND1): the lamps (v89; older games stop reading at SND1)
+    out += lamp_bytes
     Path(a.out).write_bytes(bytes(out))
 
     rep = {
@@ -550,6 +635,7 @@ def main():
         'bind_error_max_m': round(float(bind_err.max(initial=0)), 5), 'bind_over_1cm': int((bind_err > 0.01).sum()),
         'break_groups': len(groups), 'collision_triangles': len(tris), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
         'deform_groups': dg_names, 'switched_materials': len(switches), 'deform_triggers': len(trig),
+        'lamps': len(lamp_rep), 'lamp_list': lamp_rep, 'lamp_groups': lamp_groups,
         'sounds': snd_rep if a.audio else None,
         'torque_peak': max(t for _, t in torque), 'bytes': len(out), 'seconds': round(time.time() - t0, 1), 'log': log[:20],
     }

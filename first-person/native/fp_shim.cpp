@@ -141,6 +141,7 @@ void (*l_setfield)(lua_State*, int, const char*);
 lua_Number (*l_tonumber)(lua_State*, int);
 int (*l_toboolean)(lua_State*, int);
 void (*l_pushnumber)(lua_State*, lua_Number);
+int (*l_checkstack)(lua_State*, int);
 void (*l_pushboolean)(lua_State*, int);
 void (*l_pushnil)(lua_State*);
 int (*l_gettop)(lua_State*);
@@ -3128,6 +3129,10 @@ extern "C" __attribute__((visibility("default"))) void* fp_debug_scene() { retur
 // Frame ms and worst; then for physics, breaking, particle simulation, particle
 // drawing and world drawing: ms and worst; then contacts made and kept.
 int lua_FpGetPerf(lua_State* L) {
+    // 31 values: Lua 5.1 only promises a C function 20 free slots (v89's 10 more wrote past the stack
+    // while the overlay was up, and the frame came out different)
+    const int kValues = 7 + 2 * Perf::SHADOWS + 4 + 10;
+    if (!l_checkstack || !l_checkstack(L, kValues)) return 0;
     gpuT::asked();  // the overlay is up: the GPU's time is measured while it is
     const Perf& p = gPerf;
     l_pushnumber(L, p.frameMs); l_pushnumber(L, p.frameMax);
@@ -3142,7 +3147,7 @@ int lua_FpGetPerf(lua_State* L) {
     l_pushnumber(L, gpuT::gLast[gpuT::SHADOWMAPS]); l_pushnumber(L, gpuT::gLast[gpuT::GBUFFER]);
     l_pushnumber(L, gpuT::gLast[gpuT::BEFORE] + gpuT::gLast[gpuT::AFTER]);
     l_pushnumber(L, gpuT::gState);
-    return 7 + 2 * Perf::SHADOWS + 4 + 10;
+    return kValues;
 }
 int lua_FpSetTool(lua_State* L) {
     int t = (int)l_tonumber(L, 1);
@@ -3485,6 +3490,16 @@ bool h_readAsset(const LcxxString* name, ByteVec* out) {
 }
 #include "bmap_glue.h"
 #include "softbody_glue.h"
+#include "carlight_gl.h"
+// The engine's deferred lamp pass, then the soft-body cars' lamps into the same light buffer (native/carlight_gl.h, v89).
+typedef void (*LampRenderFn)(void* self, void* hdr, const void* scene, const void* cull, const void* cam, int w, int h, float f,
+                             const void* sv, unsigned a, unsigned b, unsigned c);
+LampRenderFn o_lampRender;
+void h_lampRender(void* self, void* hdr, const void* scene, const void* cull, const void* cam, int w, int h, float f, const void* sv,
+                  unsigned a, unsigned b, unsigned c) {
+    o_lampRender(self, hdr, scene, cull, cam, w, h, f, sv, a, b, c);
+    if (gActive) clgl::afterLamps(hdr, gSwaps);
+}
 #include "shadowmap_gl.h"
 
 // ---- shadow maps (native/shadowmap_gl.h): Options > Graphics > Shadow maps -------------------------
@@ -3589,8 +3604,9 @@ int lua_FpShadowMapInfo(lua_State* L) {
 #include "daylight_glue.h"
 // The driven car's headlights (the HUD's button: low, then high beam), as the engine's lights for this
 // frame: two warm lamps a little ahead of its nose, and on high beam a third further down the road.
+// Soft-body cars with BeamNG's lamps (LMP1, v89) light the world through native/carlight_gl.h instead.
 void carHeadlights(FakeBridge* bridge) {
-    if (gLights <= 0 || !gDriving()) return;
+    if (gLights <= 0 || !gDriving() || sbg::hasLamps(gSbDrive)) return;
     Vec3 o, f, r;
     float half;
     if (gSbDrive >= 0 && sbg::gCars[gSbDrive].used) {
@@ -3628,6 +3644,11 @@ void modWeather(float snow, const char* id);  // FpModWeather, further down
 // "modplay [id]" for the map the menu is about to start (as FpModWeather), anything else for the mods.
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
     if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
+    if (!strcmp(cmd, "carlight")) {  // the cars' lamp light pass (native/carlight_gl.h): lights drawn last frame, why not
+        static char out[96];
+        snprintf(out, sizeof out, "carlight drawn %d why %d program %d", clgl::gDrawn, clgl::gWhy, clgl::gOk ? 1 : 0);
+        return out;
+    }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
     if (!strncmp(cmd, "shadowmaps ", 11)) return smapg::debugCommand(cmd + 11);
     if (!strncmp(cmd, "modplay", 7) && (!cmd[7] || cmd[7] == ' ')) {
@@ -4644,6 +4665,8 @@ __attribute__((constructor)) void init() {
     sym(core, "lua_tonumber", l_tonumber);
     sym(core, "lua_toboolean", l_toboolean);
     sym(core, "lua_pushnumber", l_pushnumber);
+    sym(core, "lua_checkstack", l_checkstack);
+    sym(core, "_ZNK9HdrTarget15bindLightBufferEv", clgl::e_bindLight);
     sym(core, "lua_pushboolean", l_pushboolean);
     sym(core, "lua_pushnil", l_pushnil);
     sym(core, "lua_gettop", l_gettop);
@@ -4702,6 +4725,7 @@ __attribute__((constructor)) void init() {
         {"_ZN5Audio7mixIntoEPsi", (void*)h_mixInto, (void**)&o_mixInto},
         {"_ZN5Audio10setVolumesEff", (void*)h_setVolumes, (void**)&o_setVolumes},
         {"_ZN3App14stepFireSystemEv", (void*)h_stepFire, (void**)&o_stepFire},
+        {"_ZN8LampPass6renderER9HdrTargetRK9SceneDataRK9CullQueueRK6CameraiifRK12ShadowVolumejjj", (void*)h_lampRender, (void**)&o_lampRender},
         {"_ZN3App7explodeERK4Vec3f", (void*)h_explode, (void**)&o_explode},
         {"_ZN11SkyRenderer4loadERK9SceneData", (void*)h_skyLoad, (void**)&o_skyLoad},
         {"_Z15readSceneHeaderR11SceneReaderR10SceneStatsP9SceneData", (void*)h_sceneHeader, (void**)&o_sceneHeader},

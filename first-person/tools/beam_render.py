@@ -66,6 +66,92 @@ def lamp_colour(name):
     return None
 
 
+# ---- lamps (v89, the LMP1 section): BeamNG's glowMap -----------------------------------------------
+# The electrics a glowMap simpleFunction may name that the game drives (native/softbody.h, enum Elec);
+# any other (fog, light bars, shift LEDs, afterFire...) stays 0, so a lamp of only those never lights.
+ELECTRICS = ('lowbeam', 'highbeam', 'lowhighbeam', 'brake', 'reverse', 'signal_L', 'signal_R', 'hazard',
+             'parkingbrake', 'auto_p', 'auto_r', 'auto_n', 'auto_d')
+LAMP_DASH, LAMP_HEAD, LAMP_TAIL, LAMP_REVERSE, LAMP_SIGNAL, LAMP_OTHER = range(6)
+# an LMP1 lamp (80 B, native/softbody.h LampDef): material, lit material, group, kind, terms, electrics,
+# factors, on / intense strength, light colour, three nodes, coefficients, direction
+LAMP = struct.Struct('<HhHBB4B4f2f3f3HH3f3f')
+# the light a lamp of each kind casts (linear); dashboard and other lamps only glow
+LAMP_LIGHT = {LAMP_HEAD: (1.0, 0.95, 0.82), LAMP_TAIL: (1.0, 0.05, 0.02), LAMP_REVERSE: (1.0, 1.0, 1.0),
+              LAMP_SIGNAL: (1.0, 0.5, 0.06)}
+LAMP_FLAT = {LAMP_HEAD: (1.0, 0.97, 0.9), LAMP_TAIL: (1.0, 0.08, 0.04), LAMP_REVERSE: (1.0, 1.0, 1.0),
+             LAMP_SIGNAL: (1.0, 0.6, 0.1), LAMP_DASH: (0.3, 1.0, 0.4), LAMP_OTHER: (1.0, 0.9, 0.75)}
+
+
+def lamp_terms(fn):
+    """BeamNG's simpleFunction (a string: one electric; a table: electric -> factor) as the (electric,
+    factor) pairs the game drives, at most four."""
+    if isinstance(fn, str):
+        fn = {fn: 1.0}
+    if not isinstance(fn, dict):
+        return []
+    out = []
+    for k, f in fn.items():
+        try:
+            f = float(f)
+        except (TypeError, ValueError):
+            continue
+        if k in ELECTRICS and f != 0:
+            out.append((ELECTRICS.index(k), f))
+    return out[:4]
+
+
+def lamp_kind(name, terms):
+    """What a lamp is for, from its glowMap key and electrics: the light it casts (LAMP_LIGHT)."""
+    low = name.lower()
+    names = {ELECTRICS[i] for i, _ in terms}
+    if low in TELLTALES or 'gauge' in low or any(n.startswith('auto_') for n in names) or names == {'parkingbrake'}:
+        return LAMP_DASH
+    if any(k in low for k in ('chmsl', 'parking', 'fog', 'marker', 'running')):
+        return LAMP_OTHER
+    if 'reverse' in low or names == {'reverse'}:
+        return LAMP_REVERSE
+    if any(k in low for k in ('signal', 'blinker', 'indicator')):
+        return LAMP_SIGNAL
+    if 'tail' in low or 'brake' in low:
+        return LAMP_TAIL
+    if 'head' in low or 'beam' in low or names & {'lowbeam', 'highbeam'}:
+        return LAMP_HEAD
+    if 'brake' in names:
+        return LAMP_TAIL
+    if names & {'signal_L', 'signal_R', 'hazard'}:
+        return LAMP_SIGNAL
+    return LAMP_OTHER
+
+
+def lamp_usable(entry):
+    """A glowMap entry whose "on" material draws something."""
+    on = entry.get('on') if isinstance(entry, dict) else None
+    return isinstance(on, str) and bool(on) and on not in ('invis', 'glass_invisible')
+
+
+def bake_lit(materials, on_name, cap, cutout):
+    """A lamp's lit look (sRGB RGBA, rows bottom-up as bake's): the colour map of its "on" material's
+    emissive (glow) stage, else of its last textured stage; None when it has none. Opaque, or (cutout:
+    a dashboard telltale) the texture's alpha as the shape that glows."""
+    info = materials.info(on_name)
+    if info is None:
+        return None
+    raw = materials.mats.get(on_name) or {}
+    stages = info['stages']
+    for st in [s for s in stages if s.get('emissive') or s.get('glow')] + list(reversed(stages)):
+        cm = st.get('colorMap') or st.get('baseColorMap')
+        if not (isinstance(cm, str) and cm and not cm.endswith('null.dds')):
+            continue
+        img = materials.texture(cm, cap, raw.get('_dir'))
+        if img is None:
+            continue
+        h, w = _pow2_at_most(img.shape[0], cap), _pow2_at_most(img.shape[1], cap)
+        c = _resize(img, w, h)
+        a = c[..., 3:4] if cutout else np.ones((h, w, 1), dtype=np.float32)
+        return np.ascontiguousarray(np.concatenate([np.clip(c[..., :3], 0, 1), a], axis=2)[::-1])
+    return None
+
+
 def _switch_on(v):
     """A BeamNG material switch: true, 1, "1" or "true"."""
     if isinstance(v, str):

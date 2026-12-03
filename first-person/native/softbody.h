@@ -145,6 +145,30 @@ struct SndBand { uint16_t sample; uint8_t layer, load; float ref, in0, in1, out0
 struct SndSet { char name[16]; float gain; int n; const uint16_t* samples; };
 static_assert(sizeof(SndBand) == 28, "sbc layout");
 const int kMaxSndSamples = 256, kMaxSndSets = 32;
+// Lamps (the optional LMP1 section after SND1, v89, tools/beam_convert.py): BeamNG's glowMap. A lamp is a
+// mesh material drawn as its lit material (opaque, the engine's emissive set) while the sum of its
+// electrics x factors (BeamNG's simpleFunction) is over 0.0001: `on` below 0.5, `intense` from there. It
+// goes dark for good once a trigger beam of its group has bent past its ratio or broken (as DFG1's). Its
+// light (kinds HEAD to SIGNAL) is cast from its lens, bound to three nodes like a vertex
+// (p = n0 + c0 e1 + c1 e2 + c2 e3), facing dir in the same frame.
+enum Elec { E_LOWBEAM, E_HIGHBEAM, E_LOWHIGHBEAM, E_BRAKE, E_REVERSE, E_SIGNAL_L, E_SIGNAL_R, E_HAZARD,
+            E_PARKINGBRAKE, E_AUTO_P, E_AUTO_R, E_AUTO_N, E_AUTO_D, E_COUNT };  // tools/beam_render.py ELECTRICS
+enum LampKind { LAMP_DASH, LAMP_HEAD, LAMP_TAIL, LAMP_REVERSE, LAMP_SIGNAL, LAMP_OTHER };
+struct LampDef {
+    uint16_t mat;        // the lamp's mesh material
+    int16_t lit;         // drawn instead while it is on (-1: it only casts light)
+    uint16_t group;      // its lamp group, 0xFFFF none
+    uint8_t kind, nE;    // LampKind; electrics terms
+    uint8_t e[4];        // Elec
+    float w[4];          // their factors
+    float on, intense;   // emissive strength
+    float colour[3];     // its light's colour (kinds HEAD to SIGNAL)
+    uint16_t n[3], pad;
+    float c[3], dir[3];
+};
+struct LampTrig { uint16_t beam, group; float ratio; };
+static_assert(sizeof(LampDef) == 80 && sizeof(LampTrig) == 8, "sbc layout");
+const int kMaxLamps = 128, kMaxLampGroups = 64;
 
 struct Def {
     uint8_t* blob = nullptr;  // the file, owned; the arrays point into it
@@ -185,11 +209,17 @@ struct Def {
     SndSample snd[kMaxSndSamples] = {};
     const SndBand* bands = nullptr;
     SndSet sets[kMaxSndSets] = {};
+    int nLamp = 0, nLampGroup = 0, nLampTrig = 0;  // LMP1: lamps (none before v89)
+    const LampDef* lamps = nullptr;
+    const char (*lampGroupName)[32] = nullptr;
+    const LampTrig* lampTrig = nullptr;
+    int16_t* lampOf = nullptr;  // owned: each material's lamp, or -1 (null without lamps)
 };
 
 inline void defFree(Def& d) {
     free(d.blob);
     free(d.tex);
+    free(d.lampOf);
     d = Def();
 }
 
@@ -410,6 +440,32 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
             if (d.bands[i].sample >= ns || !(d.bands[i].ref > 0)) return fail("engine band out of range");
         for (int i = 0; i < d.nDg; ++i)
             if (d.dg[i].sound != 0xFF && d.dg[i].sound >= nset) return fail("deform group sound out of range");
+    }
+    // optional lamps (LMP1, v89) last
+    if (r.n - r.at >= 20 && !memcmp(r.p + r.at, "LMP1", 4)) {
+        r.take(4);
+        uint32_t nl = 0, ng = 0, nt = 0, reserved = 0;
+        r.get(&nl); r.get(&ng); r.get(&nt); r.get(&reserved);
+        if (r.bad || nl > (uint32_t)kMaxLamps || ng > (uint32_t)kMaxLampGroups || nt > 65535) return fail("bad lamps");
+        d.lamps = (const LampDef*)r.take(sizeof(LampDef) * (size_t)nl);
+        d.lampGroupName = (const char(*)[32])r.take(32 * (size_t)ng);
+        d.lampTrig = (const LampTrig*)r.take(sizeof(LampTrig) * (size_t)nt);
+        if (r.bad) return fail("truncated lamps");
+        for (uint32_t i = 0; i < nl; ++i) {
+            const LampDef& L = d.lamps[i];
+            bool ok = L.mat < d.nMat && L.lit >= -1 && L.lit < d.nMat && (L.group == 0xFFFF || L.group < ng) && L.kind <= LAMP_OTHER &&
+                      L.nE <= 4 && L.on >= 0 && L.on <= 1 && L.intense >= 0 && L.intense <= 1;
+            for (int k = 0; k < L.nE && ok; ++k) ok = L.e[k] < E_COUNT && fabsf(L.w[k]) < 1e6f;
+            for (int k = 0; k < 3 && ok; ++k) ok = L.n[k] < d.nNodes && fabsf(L.c[k]) < 1e6f && fabsf(L.dir[k]) < 1e6f;
+            if (!ok) return fail("lamp out of range");
+        }
+        for (uint32_t i = 0; i < nt; ++i)
+            if (d.lampTrig[i].beam >= d.nBeams || d.lampTrig[i].group >= ng || !(d.lampTrig[i].ratio >= 0)) return fail("lamp trigger out of range");
+        d.lampOf = (int16_t*)malloc(sizeof(int16_t) * (size_t)(d.nMat > 0 ? d.nMat : 1));
+        if (!d.lampOf) return fail("out of memory");
+        for (int i = 0; i < d.nMat; ++i) d.lampOf[i] = -1;
+        for (uint32_t i = 0; i < nl; ++i) d.lampOf[d.lamps[i].mat] = (int16_t)i;
+        d.nLamp = (int)nl; d.nLampGroup = (int)ng; d.nLampTrig = (int)nt;
     }
     return true;
 }
@@ -2162,6 +2218,51 @@ inline int matNow(const Def& d, const Car& c, int mat) {
         if (s.mat == mat) return c.dgOn && c.dgOn[s.group] ? s.damaged : s.intact;
     }
     return mat;
+}
+
+// ---- lamps (LMP1) ----
+// A lamp by BeamNG's glowMap rule from the electrics (Elec): 0 dark, else its emissive strength.
+inline float lampLevel(const LampDef& L, const float* el) {
+    float s = 0;
+    for (int k = 0; k < L.nE; ++k) s += el[L.e[k]] * L.w[k];
+    return s <= 0.0001f ? 0.0f : s < 0.5f ? L.on : L.intense;
+}
+// A car's electrics as BeamNG's electrics.lua makes them. lights: 0 off, 1 low, 2 high beam; signal: 0
+// off, 1 left, 2 right, 3 hazard; blink: the lit half of the indicators' period.
+inline void electrics(const Car& c, int lights, int signal, bool blink, float* el) {
+    for (int i = 0; i < E_COUNT; ++i) el[i] = 0;
+    el[E_LOWBEAM] = lights == 1;
+    el[E_HIGHBEAM] = lights == 2;
+    el[E_LOWHIGHBEAM] = lights > 0;
+    el[E_BRAKE] = fminf(fmaxf(c.brake, 0.0f), 1.0f);
+    el[E_REVERSE] = el[E_AUTO_R] = c.gear == 0;
+    el[E_SIGNAL_L] = blink && (signal == 1 || signal == 3);
+    el[E_SIGNAL_R] = blink && (signal == 2 || signal == 3);
+    el[E_HAZARD] = blink && signal == 3;
+    el[E_PARKINGBRAKE] = c.handbrake;
+    el[E_AUTO_P] = c.gear == 1 && c.handbrake;
+    el[E_AUTO_N] = c.gear == 1 && !c.handbrake;
+    el[E_AUTO_D] = c.gear >= 2;
+}
+// The lamp groups gone (one byte each, kept once set): a trigger beam broken, or its rest length moved
+// from the one it was spawned with by more than its ratio (BeamNG's deformationTriggerRatio).
+inline void lampGroups(const Car& c, uint8_t* gone) {
+    const Def& d = *c.d;
+    for (int t = 0; t < d.nLampTrig; ++t) {
+        const LampTrig& tr = d.lampTrig[t];
+        if (gone[tr.group]) continue;
+        const float l0s = c.L0s[tr.beam];
+        if (c.broken[tr.beam] == 1 || (l0s > 0 && fabsf(c.L0[tr.beam] - l0s) > fmaxf(tr.ratio, 1e-4f) * l0s)) gone[tr.group] = 1;
+    }
+}
+// A lamp's lens where the car is now, and the way it faces (unit).
+inline V3 lampAt(const Car& c, const LampDef& L, V3* dir) {
+    V3 a = nodeP(c, L.n[0]), e1 = nodeP(c, L.n[1]) - a, e2 = nodeP(c, L.n[2]) - a;
+    V3 cr = cross(e1, e2);
+    float l = len(cr);
+    V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : v3(0, 0, 0);
+    if (dir) *dir = unit(e1 * L.dir[0] + e2 * L.dir[1] + e3 * L.dir[2]);
+    return a + e1 * L.c[0] + e2 * L.c[1] + e3 * L.c[2];
 }
 
 // Every frame after step(): piece poses, re-voxelized pieces (dirty), wheel poses, deform groups.
