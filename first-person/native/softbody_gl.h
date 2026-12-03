@@ -470,8 +470,10 @@ inline void prepare(Saved& s) {
 
 // One car: its nodes texture on unit 1, each submesh with its material on unit 0: the opaque ones, or
 // (glass) its windows and lenses. A window or lens that has gone (sb::matNow, its deform group) draws
-// its damaged material instead, or nothing.
-inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass) {
+// its damaged material instead, or nothing. A lamp that is on (lamps: each lamp's level, sb::lampLevel)
+// draws its lit material, opaque, with the engine's emissive (the material target's .w) at its level.
+inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass,
+                    const float* lamps = nullptr) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, cg.nodes);
     glUniform1i(pr.nodes, 1);
@@ -484,6 +486,14 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
         const sb::SubMesh& sm = d.subs[s];
         int mi = sb::matNow(d, car, (int)sm.mat);
         if (mi < 0) continue;
+        float emissive = -1;
+        if (lamps && d.lampOf && mi == (int)sm.mat) {
+            const int li = d.lampOf[mi];
+            if (li >= 0 && lamps[li] > 0 && d.lamps[li].lit >= 0) {
+                mi = d.lamps[li].lit;
+                emissive = lamps[li];
+            }
+        }
         const sb::MeshMat& m = d.mats[mi];
         if (((m.flags & sb::MAT_GLASS) != 0) != glass) continue;
         // as BeamNG: back faces culled unless the material is doubleSided (then the normal turns to
@@ -494,7 +504,12 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
         glUniform1i(pr.hasTex, m.tex >= 0 ? 1 : 0);
         glUniform1i(pr.flags, (GLint)m.flags);
         glUniform4fv(pr.colour, 1, m.colour);
-        glUniform4fv(pr.base, 1, m.base);
+        if (emissive >= 0) {
+            const float b[4] = {m.base[0], m.base[1], m.base[2], emissive};
+            glUniform4fv(pr.base, 1, b);
+        } else {
+            glUniform4fv(pr.base, 1, m.base);
+        }
         glUniform4fv(pr.paint, 1, m.paint);
         glDrawElements(GL_TRIANGLES, (GLsizei)sm.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)(sm.first * sizeof(uint32_t)));
         gTris += (int)sm.count / 3;
@@ -536,11 +551,41 @@ inline bool eyeFromVp(const float* m, float* eye) {
     return true;
 }
 
+// What the car lamps' light pass (native/carlight_gl.h, after the engine's lamp pass) reads, v89: this
+// frame's G-buffer depth and normals (textures attached to the framebuffer the cars are drawn into; the
+// normals where location 3 goes) and the matrix it is drawn with. 0: not textures, the pass is skipped.
+GLuint gGbDepth, gGbNormal;
+float gGbVp[16];
+unsigned gGbFrame = ~0u;
+inline void captureGbuffer(const Saved& s, const float* vp, unsigned frame) {
+    GLint type = GL_NONE, depth = 0, ntype = GL_NONE, normal = 0;
+    if (s.fbo && s.nDraw > 3) {
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        if (type == GL_TEXTURE) glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depth);
+        const GLenum at = (GLenum)s.draw[3];
+        if (at >= GL_COLOR_ATTACHMENT0 && at < GL_COLOR_ATTACHMENT0 + 8) {
+            glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, at, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &ntype);
+            if (ntype == GL_TEXTURE) glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, at, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &normal);
+        }
+    }
+    static bool told;
+    if (!told) {
+        told = true;
+        LOG("car lamps: G-buffer %d: depth %s %d, normals %s %d", s.fbo, type == GL_TEXTURE ? "texture" : type == GL_RENDERBUFFER ? "renderbuffer" : "none",
+            depth, ntype == GL_TEXTURE ? "texture" : "not a texture", normal);
+    }
+    gGbDepth = (GLuint)depth;
+    gGbNormal = (GLuint)normal;
+    memcpy(gGbVp, vp, sizeof gGbVp);
+    gGbFrame = frame;
+}
+
 inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, const float* old, const float* light, unsigned frame) {
     gDrawn = 0;
     gTris = 0;
     if (!programs(forward)) return false;
     prepare(f.saved);
+    if (!forward) captureGbuffer(f.saved, vp, frame);
     f.pr = forward ? &gForward : &gDeferred;
     f.vp = vp;
     f.frame = frame;
@@ -563,7 +608,7 @@ inline bool begin(Frame& f, bool forward, const float* vp, const float* stable, 
     return true;
 }
 // Car slot ci (model di): its nodes uploaded once a frame, drawn when its node box may be on screen.
-inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& c) {
+inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& c, const float* lamps = nullptr) {
     if (ci < 0 || ci >= kMaxCarsGl || !defReady(di, d)) return;
     DefGl& dg = gDef[di];
     if (!dg.graphTried) {
@@ -576,7 +621,7 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
     const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};
     if (!visible(f.vp, l, h)) return;
     ++gDrawn;
-    drawCar(*f.pr, d, gDef[di], gCar[ci], c, false);
+    drawCar(*f.pr, d, gDef[di], gCar[ci], c, false, lamps);
     // the windows: blended over the forward target (luma kept), or dithered into the G-buffer's albedo
     // and material only: a kept pixel keeps the depth, normal and motion of what is behind it, because
     // the engine's TAA averages only taps on one surface plane (and clamps its history to them), so a
@@ -592,7 +637,7 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
         glDrawBuffers(nGb, surface);
         glDepthMask(GL_FALSE);
     }
-    drawCar(*f.pr, d, gDef[di], gCar[ci], c, true);
+    drawCar(*f.pr, d, gDef[di], gCar[ci], c, true, lamps);
     if (f.forward) {
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);

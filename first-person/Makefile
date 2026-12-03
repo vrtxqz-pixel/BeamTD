@@ -63,6 +63,8 @@ test: all
 	# on a synthetic BeamNG map and, with BMAP_MOD, from the real level's spawn
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody tools/test_softbody.cpp
 	$(if $(BMAP),BMAP_FILE="$(BMAP)") $(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
+	# the converter's lamps (v89, LMP1): BeamNG's glowMap electrics and each lamp's kind (no BeamNG data needed)
+	python3 tools/test_beam_lamps.py
 	# softer crash creases for drawing (native/sb_smooth.h): spikes relaxed, dents kept, nothing unbent or a hub
 	# moved, tears left open; under ASan/UBSan (SB_CAR above: a real car's 90 km/h wreck, the front at the wall)
 	c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o $(OUT)/test/test_sb_smooth tools/test_sb_smooth.cpp
@@ -199,6 +201,9 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# the driving HUD (v83) with SB_CAR: its controls given to the shim, the engine's buttons gone, the car driven
 	# by its pedals, steering, START / STOP, horn and camera through the touch classifier; the damage diagram
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_drivehud.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/drivehud "$(SB_CAR)"
+	# BeamNG's lamps at night (v89) with SB_CAR: lit by the electrics as BeamNG's glowMap says, casting light, red
+	# braking and white reversing from behind, high beams on the street, a broken one dark. No SB_CAR or no lamps: skipped.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_carlights.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/carlights "$(SB_CAR)"
 	# BMAP_MOD in the engine: its scene as the level, the map loaded, drawn into the G-buffer (detail levels,
 	# draw distance) and on the mesh renderer, stood on, SB_CAR settling and driving on it, Pause > Map
 	# played with a finger, the map loading with its level as the menu starts it. No BMAP_MOD: skipped.

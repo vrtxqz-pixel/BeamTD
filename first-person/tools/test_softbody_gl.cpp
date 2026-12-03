@@ -386,6 +386,45 @@ int main() {
     CHECK(sb::matNow(d, c, 2) == 2 && sb::matNow(d, c, 1) == 1, "a whole window keeps its material");
     c.dgOn = nullptr;
 
+    {   // a lamp (v89, LMP1) on the glass lens: lit, drawn as its lit material, opaque, with the emissive in the
+        // material target's .w at its level (the engine's compose adds albedo * .w); dark, the glass it was
+        sb::MeshMat lit[7];
+        memcpy(lit, mats, sizeof mats);
+        lit[6] = mats[0];
+        lit[6].flags = 0;
+        lit[6].colour[0] = 1; lit[6].colour[1] = 0.5f; lit[6].colour[2] = 0.25f; lit[6].colour[3] = 1;
+        sb::LampDef lamp = {};
+        lamp.mat = 2; lamp.lit = 6; lamp.group = 0xFFFF; lamp.on = 0.7f; lamp.intense = 1.0f;
+        int16_t lampOf[7] = {-1, -1, 0, -1, -1, -1, -1};
+        d.mats = lit; d.nMat = 7; d.lamps = &lamp; d.nLamp = 1; d.lampOf = lampOf;
+        for (int k = 0; k < 2; ++k) {
+            const float level[1] = {k == 0 ? 0.8f : 0.0f};
+            glBindFramebuffer(GL_FRAMEBUFFER, gb);
+            glDrawBuffers(5, bufs);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDepthMask(GL_TRUE);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            CHECK(sbgl::begin(f, false, vp, vp, vp, nullptr, 7 + k), "deferred with a lamp");
+            sbgl::drawSlot(f, 0, 0, d, c, level);
+            sbgl::end(f);
+            CHECK(glGetError() == GL_NO_ERROR, "no GL error (lamp)");
+            glassShare(&gHits, &gPaint, &gMat);
+            unsigned char q[4];
+            win(vp, -0.65f, 0.65f, -4, &x, &y);
+            px(gb, 0, x, y, p);
+            px(gb, 2, x, y, q);
+            if (k == 0)
+                CHECK(near3(p, 255, 56, 12, 4) && abs(q[3] - 204) <= 2 && gHits == 0 && gPaint == 0,
+                      "a lit lamp: its lit colour (sRGB 1 0.5 0.25 read linear) on every pixel of the lens, emissive 0.8: %d %d %d, .w %d, %d glass %d paint pixels",
+                      p[0], p[1], p[2], q[3], gHits, gPaint);
+            else
+                CHECK(gHits + gPaint > 200 && fabsf(gHits / (float)(gHits + gPaint) - 0.25f) < 0.08f && gMat,
+                      "a dark lamp: the glass it was (%d glass, %d paint pixels)", gHits, gPaint);
+        }
+        d.mats = mats; d.nMat = 6; d.lamps = nullptr; d.nLamp = 0; d.lampOf = nullptr;
+    }
+
     if (failures) printf("%d soft-body GL checks failed\n", failures);
     else printf("soft-body GL: all checks passed\n");
     return failures ? 1 : 0;

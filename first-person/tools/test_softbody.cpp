@@ -260,6 +260,207 @@ static WallCrash wallCrash(const sb::Def& d, TestWorld& tw, float kmh, float dam
     return r;
 }
 
+// Bit for bit: every buffer and the solver's state (not the contacts, which stay with the copy stepped).
+static bool sameCar(const sb::Car& a, const sb::Car& b) {
+    const sb::Def& d = *a.d;
+    const size_t nn = (size_t)d.nNodes, nb = (size_t)d.nBeams;
+    bool eq = !memcmp(a.x, b.x, nn * 11 * sizeof(float)) && !memcmp(a.L0, b.L0, (nb * 7 + 1) * sizeof(float)) &&
+              !memcmp(a.broken, b.broken, nb) && !memcmp(a.bent, b.bent, nb) && !memcmp(a.hL0, b.hL0, sizeof(float) * d.nHydros) &&
+              !memcmp(a.hBroken, b.hBroken, (size_t)d.nHydros) && !memcmp(a.tBroken, b.tBroken, (size_t)d.nTors) &&
+              !memcmp(a.sBroken, b.sBroken, (size_t)d.nSlides) && !memcmp(a.groupBroken, b.groupBroken, (size_t)a.nGroups) &&
+              !memcmp(a.dgOn, b.dgOn, (size_t)d.nDg) && !memcmp(a.restPos, b.restPos, nn * sizeof(sb::V3));
+    eq = eq && !memcmp(a.wOmega, b.wOmega, sizeof a.wOmega) && !memcmp(a.wAngle, b.wAngle, sizeof a.wAngle) &&
+         !memcmp(a.wLoad, b.wLoad, sizeof a.wLoad) && !memcmp(a.wContact, b.wContact, sizeof a.wContact) &&
+         !memcmp(a.wPrevPen, b.wPrevPen, sizeof a.wPrevPen) && !memcmp(a.wPos, b.wPos, sizeof a.wPos);
+    eq = eq && !memcmp(&a.origin, &b.origin, sizeof a.origin) && !memcmp(&a.vel, &b.vel, sizeof a.vel) &&
+         !memcmp(&a.anchor, &b.anchor, sizeof a.anchor) && a.gear == b.gear && !memcmp(&a.rpm, &b.rpm, sizeof a.rpm) &&
+         !memcmp(&a.steerState, &b.steerState, sizeof a.steerState) && !memcmp(&a.acc, &b.acc, sizeof a.acc) &&
+         !memcmp(&a.deformation, &b.deformation, sizeof a.deformation) && a.beamsBroken == b.beamsBroken &&
+         a.beamsDeformed == b.beamsDeformed && a.asleep == b.asleep && a.dead == b.dead && a.nDgEvents == b.nDgEvents;
+    return eq;
+}
+
+// v89: the game steps a copy of each car (sb::carCopy, on a worker thread) and copies it back. Through a
+// 120 km/h wall crash at the High damage setting (beams bending and breaking, glass going, impacts) the car
+// stepped that way matches the car stepped itself, bit for bit, every frame.
+// ---- lamps (v89, LMP1) ------------------------------------------------------------------------------
+static sb::LampDef lampOf(std::initializer_list<std::pair<int, float>> terms, float on = 0.7f, float intense = 1.0f) {
+    sb::LampDef L = {};
+    for (const auto& t : terms) { L.e[L.nE] = (uint8_t)t.first; L.w[L.nE++] = t.second; }
+    L.on = on;
+    L.intense = intense;
+    return L;
+}
+// BeamNG's glowMap rule (the sum of electrics x factors: <= 0.0001 off, < 0.5 on, else on_intense) on the
+// hatch's own functions, with the electrics as electrics.lua makes them from the driving HUD.
+static void testLampRules() {
+    const sb::LampDef tail = lampOf({{sb::E_BRAKE, 0.49f}, {sb::E_LOWHIGHBEAM, 0.49f}}), chmsl = lampOf({{sb::E_BRAKE, 100}});
+    const sb::LampDef sigL = lampOf({{sb::E_LOWHIGHBEAM, 0.49f}, {sb::E_SIGNAL_L, 0.49f}}), sigR = lampOf({{sb::E_LOWHIGHBEAM, 0.49f}, {sb::E_SIGNAL_R, 0.49f}});
+    const sb::LampDef head = lampOf({{sb::E_LOWBEAM, 0.49f}, {sb::E_HIGHBEAM, 0.49f}}), park = lampOf({{sb::E_HIGHBEAM, 1}});
+    const sb::LampDef rev = lampOf({{sb::E_REVERSE, 0.49f}}), tellR = lampOf({{sb::E_AUTO_R, 1}}, 1, 1), tellD = lampOf({{sb::E_AUTO_D, 1}}, 1, 1);
+    sb::Car c;
+    c.gear = 1;
+    c.handbrake = false;
+    float el[sb::E_COUNT];
+    sb::electrics(c, 0, 0, false, el);
+    CHECK(!sb::lampLevel(tail, el) && !sb::lampLevel(head, el) && !sb::lampLevel(sigL, el) && !sb::lampLevel(rev, el), "lamps: all dark with nothing on");
+    sb::electrics(c, 1, 0, false, el);
+    CHECK(sb::lampLevel(head, el) == 0.7f && sb::lampLevel(tail, el) == 0.7f && sb::lampLevel(sigL, el) == 0.7f && !sb::lampLevel(park, el) &&
+          !sb::lampLevel(chmsl, el), "lamps: low beam: headlights, tail lamps and the indicators (as markers) on, parking and CHMSL dark");
+    sb::electrics(c, 2, 0, false, el);
+    CHECK(sb::lampLevel(head, el) == 0.7f && sb::lampLevel(park, el) == 1.0f, "lamps: high beam: the headlights on, the parking lamp intense");
+    c.brake = 1;
+    sb::electrics(c, 0, 0, false, el);
+    CHECK(sb::lampLevel(tail, el) == 0.7f && sb::lampLevel(chmsl, el) == 1.0f, "lamps: braking with the lights off: tail lamps on, CHMSL intense");
+    sb::electrics(c, 1, 0, false, el);
+    CHECK(sb::lampLevel(tail, el) == 1.0f, "lamps: braking with the lights on: the tail lamps intense");
+    c.brake = 0;
+    sb::electrics(c, 0, 1, true, el);
+    CHECK(sb::lampLevel(sigL, el) == 0.7f && !sb::lampLevel(sigR, el), "lamps: left indicator lit (lights off): on, the right one dark");
+    sb::electrics(c, 0, 1, false, el);
+    CHECK(!sb::lampLevel(sigL, el), "lamps: left indicator in the dark half of its blink");
+    sb::electrics(c, 1, 3, true, el);
+    CHECK(sb::lampLevel(sigL, el) == 1.0f && sb::lampLevel(sigR, el) == 1.0f && el[sb::E_HAZARD] == 1, "lamps: hazard with the lights on: both intense");
+    c.gear = 0;
+    sb::electrics(c, 0, 0, false, el);
+    CHECK(sb::lampLevel(rev, el) == 0.7f && sb::lampLevel(tellR, el) == 1 && !sb::lampLevel(tellD, el), "lamps: reverse gear: reverse lamps and the R telltale");
+    c.gear = 3;
+    sb::electrics(c, 0, 0, false, el);
+    CHECK(!sb::lampLevel(rev, el) && sb::lampLevel(tellD, el) == 1, "lamps: a forward gear: reverse lamps dark, D lit");
+}
+// A converted car's lamps (SB_CAR from v89's tools/beam_convert.py): the table, each lens on the car
+// facing out (headlights forward, tail and reverse lamps back), the electrics lighting the right ones,
+// and a lamp group gone when one of its beams breaks.
+static void testLamps(const sb::Def& d) {
+    if (!d.nLamp) {
+        printf("%s: no lamps (converted before v89)\n", d.name);
+        return;
+    }
+    int kinds[6] = {};
+    bool table = true;
+    for (int l = 0; l < d.nLamp; ++l) {
+        const sb::LampDef& L = d.lamps[l];
+        ++kinds[L.kind];
+        table = table && d.lampOf[L.mat] == l && (L.lit < 0 || !(d.mats[L.lit].flags & sb::MAT_GLASS)) && L.nE > 0;
+    }
+    CHECK(table && kinds[sb::LAMP_HEAD] >= 2 && kinds[sb::LAMP_TAIL] >= 2 && kinds[sb::LAMP_SIGNAL] >= 2,
+          "%s: %d lamps (%d head, %d tail, %d reverse, %d signal, %d dash): each its material's, lit looks opaque", d.name, d.nLamp,
+          kinds[sb::LAMP_HEAD], kinds[sb::LAMP_TAIL], kinds[sb::LAMP_REVERSE], kinds[sb::LAMP_SIGNAL], kinds[sb::LAMP_DASH]);
+    sb::Car c;
+    initCar(c, d, sb::v3(0, 0.05f, -12), 0.7f);
+    sb::V3 lo, hi, front = sb::v3(0, 0, 0), back = sb::v3(0, 0, 0);
+    sb::bounds(c, &lo, &hi);
+    int nf = 0, nb = 0;
+    for (int l = 0; l < d.nLamp; ++l) {
+        const sb::LampDef& L = d.lamps[l];
+        sb::V3 p = sb::lampAt(c, L, nullptr);
+        if (L.kind == sb::LAMP_HEAD) { front = front + p; ++nf; }
+        if (L.kind == sb::LAMP_TAIL) { back = back + p; ++nb; }
+    }
+    const sb::V3 F = sb::unit(front * (1.0f / (float)(nf ? nf : 1)) - back * (1.0f / (float)(nb ? nb : 1)));
+    int onCar = 0, facing = 0, faced = 0;
+    for (int l = 0; l < d.nLamp; ++l) {
+        const sb::LampDef& L = d.lamps[l];
+        sb::V3 dir, p = sb::lampAt(c, L, &dir);
+        onCar += p.x > lo.x - 0.25f && p.x < hi.x + 0.25f && p.y > lo.y - 0.25f && p.y < hi.y + 0.25f && p.z > lo.z - 0.25f && p.z < hi.z + 0.25f;
+        if (L.kind == sb::LAMP_HEAD || L.kind == sb::LAMP_TAIL || L.kind == sb::LAMP_REVERSE) {
+            ++faced;
+            const float f = sb::dot(dir, F);
+            facing += (L.kind == sb::LAMP_HEAD ? f > 0.5f : f < -0.5f) && fabsf(sb::len(dir) - 1) < 1e-3f;
+        }
+    }
+    CHECK(onCar == d.nLamp && facing == faced, "%s: lenses on the car %d/%d, headlights forward and tail / reverse lamps back %d/%d",
+          d.name, onCar, d.nLamp, facing, faced);
+    float el[sb::E_COUNT];
+    auto lit = [&](int kind) { int n = 0; for (int l = 0; l < d.nLamp; ++l) n += d.lamps[l].kind == kind && sb::lampLevel(d.lamps[l], el) > 0; return n; };
+    c.gear = 2;
+    c.brake = 0;
+    sb::electrics(c, 0, 0, false, el);
+    const int dark = lit(sb::LAMP_HEAD) + lit(sb::LAMP_TAIL) + lit(sb::LAMP_REVERSE) + lit(sb::LAMP_SIGNAL);
+    sb::electrics(c, 1, 0, false, el);
+    const int headOn = lit(sb::LAMP_HEAD), tailOn = lit(sb::LAMP_TAIL);
+    // low beam lights some headlights, high beam some (the Gavril's are separate lamps): together all of them
+    bool lowLit[sb::kMaxLamps] = {};
+    for (int l = 0; l < d.nLamp; ++l) lowLit[l] = sb::lampLevel(d.lamps[l], el) > 0;
+    sb::electrics(c, 2, 0, false, el);
+    int headEither = 0;
+    for (int l = 0; l < d.nLamp; ++l) headEither += d.lamps[l].kind == sb::LAMP_HEAD && (lowLit[l] || sb::lampLevel(d.lamps[l], el) > 0);
+    c.brake = 1;
+    sb::electrics(c, 0, 0, false, el);
+    const int braking = lit(sb::LAMP_TAIL);
+    c.brake = 0;
+    c.gear = 0;
+    sb::electrics(c, 0, 0, false, el);
+    const int reversing = lit(sb::LAMP_REVERSE);
+    c.gear = 2;
+    sb::electrics(c, 0, 3, true, el);
+    const int hazard = lit(sb::LAMP_SIGNAL);
+    CHECK(!dark && headOn >= 2 && headEither == kinds[sb::LAMP_HEAD] && tailOn >= 2 && braking >= 2 && reversing == kinds[sb::LAMP_REVERSE] && hazard >= 2,
+          "%s: lamps lit: none with nothing on, headlights %d on low beam, %d/%d on low or high, tail lamps %d (lights) %d (brake), reverse %d/%d, hazard %d", d.name,
+          headOn, headEither, kinds[sb::LAMP_HEAD], tailOn, braking, reversing, kinds[sb::LAMP_REVERSE], hazard);
+    if (d.nLampGroup && d.nLampTrig) {
+        uint8_t gone[sb::kMaxLampGroups] = {};
+        sb::lampGroups(c, gone);
+        int before = 0, after = 0;
+        for (int g = 0; g < d.nLampGroup; ++g) before += gone[g];
+        const sb::LampTrig& t = d.lampTrig[0];
+        c.broken[t.beam] = 1;
+        sb::lampGroups(c, gone);
+        for (int g = 0; g < d.nLampGroup; ++g) after += gone[g];
+        CHECK(before == 0 && after >= 1 && gone[t.group], "%s: lamp group %s gone when its beam %d breaks (%d -> %d gone)", d.name,
+              d.lampGroupName[t.group], t.beam, before, after);
+    }
+    printf("%s: %d lamps (%d head, %d tail, %d reverse, %d signal, %d dash, %d other), %d groups: lit by BeamNG's glowMap rule\n", d.name,
+           d.nLamp, kinds[sb::LAMP_HEAD], kinds[sb::LAMP_TAIL], kinds[sb::LAMP_REVERSE], kinds[sb::LAMP_SIGNAL], kinds[sb::LAMP_DASH],
+           kinds[sb::LAMP_OTHER], d.nLampGroup);
+    sb::carFree(c);
+}
+
+static void testCopyStep(const sb::Def& d) {
+    TestWorld tw;
+    tw.build(25);
+    sb::Car a, b, run;
+    initCar(a, d, sb::v3(0, 0.05f, -12), 0);
+    initCar(b, d, sb::v3(0, 0.05f, -12), 0);
+    CHECK(initCar(run, d, sb::v3(5, 0, 5), 1), "%s: the step's copy", d.name);  // its own state is overwritten
+    a.deformScale = b.deformScale = sb::kDamageHigh;
+    int frames = 0, same = 0, impacts = 0, glass = 0;
+    bool copied = true;
+    auto frame = [&](float dt) {
+        sb::step(a, tw.w, dt);
+        sb::visuals(a);
+        copied = copied && sb::carCopy(run, b);
+        sb::step(run, tw.w, dt);
+        copied = copied && sb::carCopy(b, run);
+        sb::visuals(b);
+        sb::Impact ia[sb::kMaxImpacts], ib[sb::kMaxImpacts];
+        const int na = sb::takeImpacts(a, ia, sb::kMaxImpacts), nb = sb::takeImpacts(b, ib, sb::kMaxImpacts);
+        impacts += na;
+        glass += a.nDgEvents;
+        bool eq = na == nb && !memcmp(ia, ib, sizeof(sb::Impact) * (size_t)na) && sameCar(a, b);
+        a.nDgEvents = b.nDgEvents = 0;
+        ++frames;
+        same += eq;
+    };
+    for (int f = 0; f < 90; ++f) frame(1.0f / 30);
+    const float v = 120 / 3.6f;
+    for (int i = 0; i < a.n; ++i) { a.vz[i] -= v; b.vz[i] -= v; }
+    for (int i = 0; i < d.nWheels; ++i) a.wOmega[i] = b.wOmega[i] = a.wSign[i] * v / d.wheels[i].radius;
+    a.handbrake = b.handbrake = false;
+    for (int f = 0; f < 120; ++f) frame(1.0f / 30);
+    printf("%s stepped on a copy (the worker's way): %d of %d frames bit for bit the same through a 120 km/h crash "
+           "(%d beams bent, %d broken, %d impacts, %d windows gone)\n", d.name, same, frames, a.beamsDeformed, a.beamsBroken, impacts, glass);
+    CHECK(copied, "%s: carCopy copies the car both ways", d.name);
+    CHECK(same == frames, "%s: a step on a copy is the car's own step (%d of %d frames the same)", d.name, same, frames);
+    CHECK(a.beamsDeformed > 100 && a.beamsBroken > 0 && impacts > 0, "%s: the crash bends and breaks beams (%d, %d) and hits (%d)",
+          d.name, a.beamsDeformed, a.beamsBroken, impacts);
+    sb::Car other;
+    CHECK(!sb::carCopy(other, a), "%s: no copy into a car that was never set up", d.name);
+    sb::carFree(a);
+    sb::carFree(b);
+    sb::carFree(run);
+}
+
 static void testBox() {
     Blob b;
     sb::Def d;
@@ -699,6 +900,8 @@ static void testReal(const char* path, const char* ppm) {
         }
         sb::carFree(h);
     }
+    testCopyStep(d);
+    testLamps(d);
     if (ppm) writePPM(ppm, k);
     {   // the damage setting (the Spawn panel): BeamNG's values (Low) crumple least, High most; at Normal a
         // 50 km/h wall crash crushes the front about as a real one does
@@ -1203,6 +1406,7 @@ int main(int argc, char** argv) {
     }
     testDihedral();
     testBox();
+    testLampRules();
     {
         Blob b;
         sb::Def d;

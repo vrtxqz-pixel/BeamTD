@@ -72,6 +72,8 @@ script = lines([
 
 
 def run(tag, assets_dir, lines):
+    if os.environ.get('RH_SB_THREAD'):  # RH_SB_THREAD=0: the cars' step inline (v89's worker thread off)
+        lines = ['+1 sb thread %s' % os.environ['RH_SB_THREAD']] + lines
     d = os.path.join(out, tag)
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)

@@ -145,6 +145,30 @@ struct SndBand { uint16_t sample; uint8_t layer, load; float ref, in0, in1, out0
 struct SndSet { char name[16]; float gain; int n; const uint16_t* samples; };
 static_assert(sizeof(SndBand) == 28, "sbc layout");
 const int kMaxSndSamples = 256, kMaxSndSets = 32;
+// Lamps (the optional LMP1 section after SND1, v89, tools/beam_convert.py): BeamNG's glowMap. A lamp is a
+// mesh material drawn as its lit material (opaque, the engine's emissive set) while the sum of its
+// electrics x factors (BeamNG's simpleFunction) is over 0.0001: `on` below 0.5, `intense` from there. It
+// goes dark for good once a trigger beam of its group has bent past its ratio or broken (as DFG1's). Its
+// light (kinds HEAD to SIGNAL) is cast from its lens, bound to three nodes like a vertex
+// (p = n0 + c0 e1 + c1 e2 + c2 e3), facing dir in the same frame.
+enum Elec { E_LOWBEAM, E_HIGHBEAM, E_LOWHIGHBEAM, E_BRAKE, E_REVERSE, E_SIGNAL_L, E_SIGNAL_R, E_HAZARD,
+            E_PARKINGBRAKE, E_AUTO_P, E_AUTO_R, E_AUTO_N, E_AUTO_D, E_COUNT };  // tools/beam_render.py ELECTRICS
+enum LampKind { LAMP_DASH, LAMP_HEAD, LAMP_TAIL, LAMP_REVERSE, LAMP_SIGNAL, LAMP_OTHER };
+struct LampDef {
+    uint16_t mat;        // the lamp's mesh material
+    int16_t lit;         // drawn instead while it is on (-1: it only casts light)
+    uint16_t group;      // its lamp group, 0xFFFF none
+    uint8_t kind, nE;    // LampKind; electrics terms
+    uint8_t e[4];        // Elec
+    float w[4];          // their factors
+    float on, intense;   // emissive strength
+    float colour[3];     // its light's colour (kinds HEAD to SIGNAL)
+    uint16_t n[3], pad;
+    float c[3], dir[3];
+};
+struct LampTrig { uint16_t beam, group; float ratio; };
+static_assert(sizeof(LampDef) == 80 && sizeof(LampTrig) == 8, "sbc layout");
+const int kMaxLamps = 128, kMaxLampGroups = 64;
 
 struct Def {
     uint8_t* blob = nullptr;  // the file, owned; the arrays point into it
@@ -185,11 +209,17 @@ struct Def {
     SndSample snd[kMaxSndSamples] = {};
     const SndBand* bands = nullptr;
     SndSet sets[kMaxSndSets] = {};
+    int nLamp = 0, nLampGroup = 0, nLampTrig = 0;  // LMP1: lamps (none before v89)
+    const LampDef* lamps = nullptr;
+    const char (*lampGroupName)[32] = nullptr;
+    const LampTrig* lampTrig = nullptr;
+    int16_t* lampOf = nullptr;  // owned: each material's lamp, or -1 (null without lamps)
 };
 
 inline void defFree(Def& d) {
     free(d.blob);
     free(d.tex);
+    free(d.lampOf);
     d = Def();
 }
 
@@ -410,6 +440,32 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
             if (d.bands[i].sample >= ns || !(d.bands[i].ref > 0)) return fail("engine band out of range");
         for (int i = 0; i < d.nDg; ++i)
             if (d.dg[i].sound != 0xFF && d.dg[i].sound >= nset) return fail("deform group sound out of range");
+    }
+    // optional lamps (LMP1, v89) last
+    if (r.n - r.at >= 20 && !memcmp(r.p + r.at, "LMP1", 4)) {
+        r.take(4);
+        uint32_t nl = 0, ng = 0, nt = 0, reserved = 0;
+        r.get(&nl); r.get(&ng); r.get(&nt); r.get(&reserved);
+        if (r.bad || nl > (uint32_t)kMaxLamps || ng > (uint32_t)kMaxLampGroups || nt > 65535) return fail("bad lamps");
+        d.lamps = (const LampDef*)r.take(sizeof(LampDef) * (size_t)nl);
+        d.lampGroupName = (const char(*)[32])r.take(32 * (size_t)ng);
+        d.lampTrig = (const LampTrig*)r.take(sizeof(LampTrig) * (size_t)nt);
+        if (r.bad) return fail("truncated lamps");
+        for (uint32_t i = 0; i < nl; ++i) {
+            const LampDef& L = d.lamps[i];
+            bool ok = L.mat < d.nMat && L.lit >= -1 && L.lit < d.nMat && (L.group == 0xFFFF || L.group < ng) && L.kind <= LAMP_OTHER &&
+                      L.nE <= 4 && L.on >= 0 && L.on <= 1 && L.intense >= 0 && L.intense <= 1;
+            for (int k = 0; k < L.nE && ok; ++k) ok = L.e[k] < E_COUNT && fabsf(L.w[k]) < 1e6f;
+            for (int k = 0; k < 3 && ok; ++k) ok = L.n[k] < d.nNodes && fabsf(L.c[k]) < 1e6f && fabsf(L.dir[k]) < 1e6f;
+            if (!ok) return fail("lamp out of range");
+        }
+        for (uint32_t i = 0; i < nt; ++i)
+            if (d.lampTrig[i].beam >= d.nBeams || d.lampTrig[i].group >= ng || !(d.lampTrig[i].ratio >= 0)) return fail("lamp trigger out of range");
+        d.lampOf = (int16_t*)malloc(sizeof(int16_t) * (size_t)(d.nMat > 0 ? d.nMat : 1));
+        if (!d.lampOf) return fail("out of memory");
+        for (int i = 0; i < d.nMat; ++i) d.lampOf[i] = -1;
+        for (uint32_t i = 0; i < nl; ++i) d.lampOf[d.lamps[i].mat] = (int16_t)i;
+        d.nLamp = (int)nl; d.nLampGroup = (int)ng; d.nLampTrig = (int)nt;
     }
     return true;
 }
@@ -811,6 +867,7 @@ struct Car {
     float *L0 = nullptr, *Lmin, *Lmax;  // beam rest length now (plastic) and its limits
     float* cS = nullptr;                // beam damping scale (carInit)
     float* L0s = nullptr;               // beam rest length at spawn (BeamNG's hardening is measured from it)
+    float *rr = nullptr, *rri = nullptr;  // L0 / L0s as the yield test takes it, and its inverse (restRatio)
     float deformScale = 1.0f;           // every beam's beamDeform times this (the player's damage setting)
     uint8_t* broken = nullptr;          // beams
     uint8_t* bent = nullptr;            // beams that have deformed at least once
@@ -944,6 +1001,49 @@ inline void framePiece(Car& c, int pi);
 inline void voxelizePiece(Car& c, int pi, bool force);
 inline void updateFrame(Car& c);
 
+// Beam i's rest length against its spawn length, kept whenever L0 moves: the substep's yield test
+// reads it rather than dividing (two divisions a beam were a quarter of a step).
+inline void restRatio(Car& c, int i) {
+    const float r = fmaxf(c.L0s[i] > 1e-6f ? c.L0[i] / c.L0s[i] : 1.0f, 1e-3f);
+    c.rr[i] = r;
+    c.rri[i] = 1.0f / r;
+}
+
+// dst takes src's whole state and keeps its own buffers: both carInit'ed from the same Def, a version 2
+// car (no voxel pieces). softbody_glue.h runs a frame's step on such a copy on a worker thread and copies
+// the result back. The car-to-car contacts (cc) stay with the copy the step runs on. False: not copied.
+inline bool carCopy(Car& dst, const Car& src) {
+    if (!src.d || dst.d != src.d || src.d->nPieces || !dst.x || !src.x || dst.nGroups != src.nGroups) return false;
+    const Def& d = *src.d;
+    const size_t nn = (size_t)d.nNodes, nb = (size_t)d.nBeams;
+    memcpy(dst.x, src.x, nn * 11 * sizeof(float));
+    memcpy(dst.L0, src.L0, (nb * 7 + 1) * sizeof(float));
+    memcpy(dst.broken, src.broken, nb + 1);
+    memcpy(dst.bent, src.bent, nb + 1);
+    memcpy(dst.hL0, src.hL0, ((size_t)d.nHydros + 1) * sizeof(float));
+    memcpy(dst.hBroken, src.hBroken, (size_t)d.nHydros + 1);
+    memcpy(dst.tTheta0, src.tTheta0, ((size_t)d.nTors + 1) * sizeof(float));
+    memcpy(dst.tBroken, src.tBroken, (size_t)d.nTors + 1);
+    memcpy(dst.sBroken, src.sBroken, (size_t)d.nSlides + 1);
+    memcpy(dst.groupBroken, src.groupBroken, (size_t)src.nGroups);
+    memcpy(dst.dgOn, src.dgOn, (size_t)d.nDg + 1);
+    memcpy(dst.dgRest, src.dgRest, ((size_t)d.nDgTrig + 1) * sizeof(float));
+    memcpy(dst.restPos, src.restPos, nn * sizeof(V3));
+    memcpy(dst.pointCell, src.pointCell, ((size_t)d.nPoints + 1) * sizeof(uint32_t));
+    const Car keep = dst;
+    dst = src;  // every field that is not a buffer
+    dst.x = keep.x; dst.y = keep.y; dst.z = keep.z; dst.vx = keep.vx; dst.vy = keep.vy; dst.vz = keep.vz;
+    dst.fx = keep.fx; dst.fy = keep.fy; dst.fz = keep.fz; dst.im = keep.im; dst.mass = keep.mass;
+    dst.L0 = keep.L0; dst.Lmin = keep.Lmin; dst.Lmax = keep.Lmax; dst.cS = keep.cS; dst.L0s = keep.L0s;
+    dst.rr = keep.rr; dst.rri = keep.rri;
+    dst.broken = keep.broken; dst.bent = keep.bent; dst.hL0 = keep.hL0; dst.hBroken = keep.hBroken;
+    dst.tTheta0 = keep.tTheta0; dst.tBroken = keep.tBroken; dst.sBroken = keep.sBroken; dst.groupBroken = keep.groupBroken;
+    dst.restPos = keep.restPos; dst.piece = keep.piece; dst.pointCell = keep.pointCell;
+    dst.dgOn = keep.dgOn; dst.dgRest = keep.dgRest;
+    dst.cc = keep.cc; dst.nCc = keep.nCc; dst.capCc = keep.capCc;
+    return true;
+}
+
 // Places the car with its rest shape at world position `at` (its node frame's origin), turned
 // `yaw` about +Y. Allocates everything; false on out of memory.
 inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
@@ -952,7 +1052,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.n = d.nNodes;
     size_t nn = (size_t)d.nNodes;
     c.x = (float*)calloc(nn * 11, sizeof(float));
-    c.L0 = (float*)calloc((size_t)d.nBeams * 5 + 1, sizeof(float));
+    c.L0 = (float*)calloc((size_t)d.nBeams * 7 + 1, sizeof(float));
     c.broken = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.bent = (uint8_t*)calloc((size_t)d.nBeams + 1, 1);
     c.hL0 = (float*)calloc((size_t)d.nHydros + 1, sizeof(float));
@@ -981,6 +1081,8 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.Lmax = c.Lmin + d.nBeams;
     c.cS = c.Lmax + d.nBeams;
     c.L0s = c.cS + d.nBeams;
+    c.rr = c.L0s + d.nBeams;
+    c.rri = c.rr + d.nBeams;
     Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
     c.anchor = anchorFor(at);
     const V3 atL = at - c.anchor;  // exact: whole metres off a float within a factor of two
@@ -1000,6 +1102,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         c.Lmin[i] = lim < 1e29f ? c.L0[i] * fmaxf(0.02f, 1.0f - lim) : 0.0f;
         c.Lmax[i] = limx < 1e29f ? c.L0[i] * (1.0f + limx) : 1e30f;
         c.L0s[i] = c.L0[i];
+        restRatio(c, i);
         if (b.k <= 0 && b.type != B_BOUNDED) c.broken[i] = 2;  // springless rows (BeamNG skips them too)
     }
     for (int t = 0; t < d.nDgTrig; ++t) c.dgRest[t] = c.L0[d.dgTrig[t].beam];
@@ -1197,8 +1300,7 @@ inline void substep(Car& c, const World& world, float dt) {
             // gives at BeamNG's beamDeform, then holds only that share of it (a crush rail folds on at a
             // lower force than its first buckle), so spawning, parking and driving bend nothing that
             // BeamNG's values would not, and crashes crumple further.
-            const float r = fmaxf(c.L0s[i] > 1e-6f ? c.L0[i] / c.L0s[i] : 1.0f, 1e-3f);
-            const float hard = b.deform * (ext < 0 ? 1.0f / r : r);
+            const float hard = b.deform * (ext < 0 ? c.rri[i] : c.rr[i]);
             const float holdF = hard * c.deformScale;
             const float yieldF = c.bent[i] ? holdF : hard;
             const float Fd = b.c * vd;
@@ -1212,6 +1314,7 @@ inline void substep(Car& c, const World& world, float dt) {
                 if (!c.bent[i]) { c.bent[i] = 1; ++c.beamsDeformed; }
                 c.deformation += fabsf(nl - c.L0[i]);
                 c.L0[i] = nl;
+                restRatio(c, i);
                 // this substep already pushes with what the beam holds now: computed from the old rest
                 // length, a crushing beam passed on more than it yields at, the more the faster the crash
                 ext = L - nl;
@@ -2115,6 +2218,51 @@ inline int matNow(const Def& d, const Car& c, int mat) {
         if (s.mat == mat) return c.dgOn && c.dgOn[s.group] ? s.damaged : s.intact;
     }
     return mat;
+}
+
+// ---- lamps (LMP1) ----
+// A lamp by BeamNG's glowMap rule from the electrics (Elec): 0 dark, else its emissive strength.
+inline float lampLevel(const LampDef& L, const float* el) {
+    float s = 0;
+    for (int k = 0; k < L.nE; ++k) s += el[L.e[k]] * L.w[k];
+    return s <= 0.0001f ? 0.0f : s < 0.5f ? L.on : L.intense;
+}
+// A car's electrics as BeamNG's electrics.lua makes them. lights: 0 off, 1 low, 2 high beam; signal: 0
+// off, 1 left, 2 right, 3 hazard; blink: the lit half of the indicators' period.
+inline void electrics(const Car& c, int lights, int signal, bool blink, float* el) {
+    for (int i = 0; i < E_COUNT; ++i) el[i] = 0;
+    el[E_LOWBEAM] = lights == 1;
+    el[E_HIGHBEAM] = lights == 2;
+    el[E_LOWHIGHBEAM] = lights > 0;
+    el[E_BRAKE] = fminf(fmaxf(c.brake, 0.0f), 1.0f);
+    el[E_REVERSE] = el[E_AUTO_R] = c.gear == 0;
+    el[E_SIGNAL_L] = blink && (signal == 1 || signal == 3);
+    el[E_SIGNAL_R] = blink && (signal == 2 || signal == 3);
+    el[E_HAZARD] = blink && signal == 3;
+    el[E_PARKINGBRAKE] = c.handbrake;
+    el[E_AUTO_P] = c.gear == 1 && c.handbrake;
+    el[E_AUTO_N] = c.gear == 1 && !c.handbrake;
+    el[E_AUTO_D] = c.gear >= 2;
+}
+// The lamp groups gone (one byte each, kept once set): a trigger beam broken, or its rest length moved
+// from the one it was spawned with by more than its ratio (BeamNG's deformationTriggerRatio).
+inline void lampGroups(const Car& c, uint8_t* gone) {
+    const Def& d = *c.d;
+    for (int t = 0; t < d.nLampTrig; ++t) {
+        const LampTrig& tr = d.lampTrig[t];
+        if (gone[tr.group]) continue;
+        const float l0s = c.L0s[tr.beam];
+        if (c.broken[tr.beam] == 1 || (l0s > 0 && fabsf(c.L0[tr.beam] - l0s) > fmaxf(tr.ratio, 1e-4f) * l0s)) gone[tr.group] = 1;
+    }
+}
+// A lamp's lens where the car is now, and the way it faces (unit).
+inline V3 lampAt(const Car& c, const LampDef& L, V3* dir) {
+    V3 a = nodeP(c, L.n[0]), e1 = nodeP(c, L.n[1]) - a, e2 = nodeP(c, L.n[2]) - a;
+    V3 cr = cross(e1, e2);
+    float l = len(cr);
+    V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : v3(0, 0, 0);
+    if (dir) *dir = unit(e1 * L.dir[0] + e2 * L.dir[1] + e3 * L.dir[2]);
+    return a + e1 * L.c[0] + e2 * L.c[1] + e3 * L.c[2];
 }
 
 // Every frame after step(): piece poses, re-voxelized pieces (dirty), wheel poses, deform groups.
