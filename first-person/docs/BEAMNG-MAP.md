@@ -281,6 +281,25 @@ make test SB_CAR=hatch.sbc BMAP_MOD=gridmap-mod   # adds the real level to the m
   (each farther distance drawing more), stood on, a forest rock found near the spawn solid to the
   engine's rays through its shape's collision mesh, the car settling, driving and braking, VeryLow.
 
+## v91: the frame time on the phone
+
+The user's v89 overlay at Render scale 75 % with Sharp upscaling (Adreno 740, Pepper Valley at night):
+23 FPS in the forest (GPU 24.8 ms: shadow maps 2.5, world 12.7, rest 9.6; World draw 21.4 ms on the game
+thread), 42 FPS with few trees in view (GPU 14.7 ms, Frame 24.3 ms). Against 100 % (GPU 42.5: world
+17.8, rest 21.7) the "rest" fell with the pixels; the world less (the trees' geometry); the game thread
+now holds the frame as much as the GPU.
+- The instances' buffer (`bmap_gl.h`): v90 orphaned one for every instance of the map each frame (48
+  bytes x 725,000 on Pepper Valley: 34.8 MB) to send the rows drawn (about 7,400 at the garage);
+  now a buffer of the rows drawn, as the shadow pass already made its own.
+- Shadow maps rest while the engine's light is too dim for its shadows to show (`shadowmap_gl.h`
+  `kDimLight` 0.03, brightest channel; status 7, the overlay's "off (the light is too dim for shadows:
+  night)"): the moonlight is 1/80 of the sun's since v91 (`docs/SKY.md`), and the four cascades cost the
+  phone 2-2.5 ms of GPU and up to 10 ms of the game thread at night. `rh_shadowmaps.py` checks 23:00
+  (resting) and 15:00 (back).
+- Not changed yet: each frame culls every instance of every cell in view one by one, one draw per terrain
+  chunk, and the forest's far trees draw their smallest mesh to the draw distance (BeamNG's billboards are
+  not converted). Pause > Map 500 m and detail Low cut that work about 4 times.
+
 ## Limits
 
 Run only in the desktop harness so far, not on a phone: the GPU memory and frame time of a whole
