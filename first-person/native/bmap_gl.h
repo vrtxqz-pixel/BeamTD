@@ -1094,5 +1094,16 @@ inline void forget() {
         release(gGpu);
     }
 }
+// A new GL context (native/glgen.h): the map's upload and the programs were the old one's - forgotten, not
+// deleted (the CPU side freed); the next frame of a map uploads it again.
+inline void forgetGl() {
+    Gpu& g = gGpu;
+    free(g.idxBase); free(g.tex); free(g.rows); free(g.key); free(g.order); free(g.count); free(g.first); free(g.mirrored); free(g.chunkY);
+    free(g.cellStart); free(g.cellList); free(g.cellBox); free(g.wide);
+    g = Gpu();
+    gMeshDef = gMeshFwd = gTerDef = gTerFwd = gMeshDepth = gTerDepth = Prog();
+    gProgFailed = gDepthFailed = false;
+    gNDeadBuf = gNDeadTex = 0;
+}
 
 }  // namespace bmgl

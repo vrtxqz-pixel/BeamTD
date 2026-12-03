@@ -114,12 +114,16 @@ Converted cars and BeamNG's data are never kept in git.
   factors (BeamNG's simpleFunction) and its lit looks. A sum over 0.0001 draws the `on` look with the
   engine's emissive, from 0.5 the `intense` one. The driven car's electrics come from the driving HUD
   (lights off / low / high, the indicators and hazards blinking, the brake, reverse gear); every other
-  car's lamps are off. Lit headlights and reverse lamps cast cones from their lens, braking tail lamps
-  their red light, lit indicators theirs: at most 8 lights a frame, headlights first, added to the
+  car's lamps are off. Lit headlights cast cones from their lens; reverse lamps, braking tail lamps and
+  lit indicators cast as BeamNG's SPOTLIGHT props do (v90): tipped 35 degrees down out of their lens in
+  a 120-degree cone that fades from its axis, so nothing lands on the ground under the car (v89 cast them
+  all round, through the car), the reverse lamps at about a sixth of the low beams' brightest. At most 8
+  lights a frame, headlights first, added to the
   engine's light buffer right after its own lamps (its fire lights never reach the deferred lamp pass),
   no shadows. A lamp goes dark for good once a trigger beam of its group bends past its ratio or
-  breaks (as `DFG1`'s groups). Harness: `sb lamps`, `sb lamptest`, `lights n`, `signal n`, `carlight`;
-  `tools/harness/rh_carlights.py` (a night street).
+  breaks (as `DFG1`'s groups). Harness: `sb lamps`, `sb lamptest`, `lights n`, `signal n`, `carlight`,
+  `carlight ground i` (the brightest ground each kind of lamp lights, and under the car);
+  `tools/harness/rh_carlights.py` (a night street, and the game closed and opened again).
 - **The mixer** (`native/sb_audio.h`). The engine plays clips by name with a volume only, so the cars
   bring their own mixer, added to each block `Audio::mixInto` fills on the audio thread (44.1 kHz
   stereo), at the player's sound volume (`Audio::setVolumes`). The Ogg samples are decoded by the

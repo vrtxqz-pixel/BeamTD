@@ -25,6 +25,7 @@ struct State {
     GLuint prog = 0, vbo = 0;
     GLint uVP = -1;
 } gL;
+inline void forget() { gL = State(); }  // a new GL context (native/glgen.h): made again on the next draw
 float gVerts[kMax * 2 * kFloats];
 
 inline bool init() {

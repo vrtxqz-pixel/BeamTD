@@ -73,6 +73,25 @@ int gLive = 0;    // cascades in use (3, or 4 with the far one)
 float gFar = 0;   // m: how far the shadows reach
 float gSunEl = 0;  // degrees: the sun's height above the horizon as the engine last drew it (the overlay)
 
+// A new GL context (native/glgen.h), before the new engine compiles anything: the engine's shader and
+// program numbers noted so far and our maps' names were the old one's - forgotten, not deleted.
+inline void forget() {
+    for (SunProg& s : gSuns) s = SunProg();
+    gNSun = 0;
+    gUsedSun = -1;
+    gNPlain = 0;
+    gLastSun = 0;
+    gNShaders = 0;
+    gAo = AoProg();
+    gNAoShaders = 0;
+    gGpu = Gpu();
+    for (bool& h : gHave) h = false;
+    gFailedRes = 0;
+    gFailedErr = 0;
+    gApplied = false;
+    gLastMode = -1;
+}
+
 // ---- the engine's sun program (hooked glShaderSource / glLinkProgram) ------------------------------
 inline void remember(GLuint* list, int& n, GLuint s) {
     if (n == 8) {

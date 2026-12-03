@@ -31,6 +31,7 @@ struct State {
     GLint uTex = -1, uRed = -1, uBlack = -1;
     int texW = 0, texH = 0;
 } gFx;
+inline void forget() { gFx = State(); }  // a new GL context (native/glgen.h): made again on the next draw
 
 inline bool init() {
     State& s = gFx;
