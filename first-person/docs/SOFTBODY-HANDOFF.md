@@ -1,4 +1,23 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76 and v77 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77 and v89 below)
+
+## v89: the step on a worker thread, BeamNG's lamps (draft release FIRSTPERSON_BETA89, draft PR stacked on #16)
+- The user: "add real car lights (BeamNG glowMap lamps that glow, headlight/brake/reverse/blinker
+  lights)"; "Goal: stable 60-70 FPS on my phone (Adreno 740, 2400x1080)" (v86 on it: 29 FPS, the cars'
+  step 11.9 ms of a 23.4 ms frame on the game's thread).
+- Speed: each beam's rest ratio and its inverse cached (desktop solver 17-18 % faster, crash states
+  bit-exact). The cars step on a worker thread (`softbody_glue.h`, "the cars' step on a worker
+  thread"): frame() hands it a copy of the cars (`sb::carCopy`) and takes the result back the next
+  frame, so the cars run one step behind the controls; whatever changes a car outside frame() waits
+  for the step first. A car driven into a standing player shoves them from where it will be; the
+  driving HUD's repair tries nearby spots when the car's own is blocked. `sb thread 0` (harness:
+  `RH_SB_THREAD=0`) and cars with voxel pieces step inline as in v88. The FPS overlay adds "Car physics
+  (own thread)" and "GPU" (`native/gpu_time.h`, EXT_disjoint_timer_query, read three frames late).
+- Lamps: `docs/SOFTBODY.md`, "Lamps". Tests: `test_beam_lamps.py` (the converter), `test_softbody`
+  (electrics to lamp levels, broken lamps, the copy step), `test_softbody_gl` (emissive), and in
+  `make test` with `SB_CAR`: `rh_carlights.py` (hatch: braking red and reversing white from behind,
+  high beams lighting the street ahead, a broken lamp dark).
+- Not measured on the phone: whether the frame now waits for the step or for the GPU is what the
+  overlay's two new lines tell.
 
 ## v77: the engine heard rising (draft release FIRSTPERSON_BETA77, draft PR stacked on v76's)
 - The user, after v76: "The glass did work well, dont change anything about the glass. The fps is
