@@ -566,7 +566,11 @@ inline bool eyeFromVp(const float* m, float* eye) {
 // normals where location 3 goes) and the matrix it is drawn with. 0: not textures, the pass is skipped.
 GLuint gGbDepth, gGbNormal;
 float gGbVp[16];
-float gGbStable[16];  // v91: the frame's unjittered view-projection (the flares, drawn after its anti-aliasing)
+float gGbStable[16];  // v91: the engine's unjittered view-projection for the frame (VoxelRenderer::render's m0)
+// v92: Camera::viewProjStable for the very camera, size and field of view the cars were drawn with (gGbVp
+// without its jitter), set after them (sbg::drawDeferred). The flares use it: in the driving camera on the
+// phone the engine's m0 put them about 9 % nearer the screen's middle than the lamps.
+float gGbView[16];
 unsigned gGbFrame = ~0u;
 inline void captureGbuffer(const Saved& s, const float* vp, const float* stable, unsigned frame) {
     GLint type = GL_NONE, depth = 0, ntype = GL_NONE, normal = 0;

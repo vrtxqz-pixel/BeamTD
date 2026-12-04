@@ -200,7 +200,15 @@ if check(s4 is not None and fn is not None, 'night (23:00)'):
     moon = [-v for v in sun_dir(*NIGHT)]
     check(s4['night'] == 1 and angle(s4['light'], moon) < 0.2 and s4['light'][1] > 0.3, 'the light is the moon, up')
     check(fn.mean() < 0.6 * fa.mean(), 'the frame darker than the morning\'s, the same way (%.0f against %.0f)' % (fn.mean(), fa.mean()))
-    check(fn[..., 2].mean() >= fn[..., 0].mean(), 'and blue')
+    # v92: a moonless night, pitch black: the sky (the frame's top quarter, looking 10 degrees up; its median,
+    # past the HUD, the stars and the map's red beacons' glow) at most 6 of 255, the ambient passes' floor off
+    top = np.median(fn[:fn.shape[0] // 4].reshape(-1, 3), 0)
+    check(top.max() <= 6, 'a pitch-black night sky (%s of 255, the top quarter\'s median)' % top)
+    dk = re.search(r'dark (\S+) programs (\d+)', R.get((57, 'stat')) or '')
+    check(dk is not None and float(dk.group(1)) == 1 and int(dk.group(2)) >= 1,
+          'the ambient passes\' constant floor off at night (%s)' % (dk.group(0) if dk else 'no "dark" in the stat'))
+dk0 = re.search(r'dark (\S+) programs (\d+)', R.get((8, 'stat')) or '')
+check(dk0 is not None and float(dk0.group(1)) == 0, 'and on by day, as the engine has it (%s)' % (dk0.group(0) if dk0 else 'none'))
 em, _ = parse_env(R.get((62, 'env'), ''))
 check(len(em) == 33 and angle(em[8:11], e0[8:11]) < 1.0, '"Level\'s sun": the light where the level\'s own sun is (%.2f degrees)' % (angle(em[8:11], e0[8:11]) if em else -1))
 eo, texo = parse_env(R.get((67, 'env'), ''))

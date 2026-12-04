@@ -84,6 +84,9 @@ int gFacing;    // ... of them facing the camera
 int gForced;    // ... facing away but drawn by "flare all"
 int gWhy;       // 0 drawn or none to draw, 1 no program, 2 no G-buffer this frame
 float gGain;    // the day / night gain last used
+float gNdc[6];  // the harness: flare 0 on screen by gGbVp, the engine's m0 (gGbStable) and gGbView
+GLint gVpPic[4], gVpUi[4];  // the overlay: the viewport the flares were drawn through (the 3D picture's), the UI's
+bool gVpKnown;  // the 3D picture's viewport was seen this frame (else the UI's is used)
 unsigned gAt = ~0u;  // the frame last drawn
 
 inline void forget() { gTried = gOk = false; gProg = gVao = 0; }
@@ -120,9 +123,10 @@ inline float gainOf(const float* env) {
     return 1.0f - 0.75f * t;
 }
 
-// Over the finished frame (the framebuffer and viewport bound for it), this frame's flares; frame: gSwaps, as
-// the G-buffer was captured.
-inline void draw(unsigned frame, const float* env) {
+// Over the finished frame (the framebuffer bound for it), this frame's flares; frame: gSwaps, as the G-buffer
+// was captured; picVp: the viewport the engine's tonemap pass drew the 3D picture to the screen with this frame
+// (null: not seen, the current one), which the flares are drawn through so they land where the picture's lamps do.
+inline void draw(unsigned frame, const float* env, const GLint* picVp) {
     gN = gFacing = gForced = gWhy = 0;
     if (gOff) return;
     sbg::LampFlare f[kMax];
@@ -133,9 +137,22 @@ inline void draw(unsigned frame, const float* env) {
     if (gTried && gOk && !glIsProgram(gProg)) forget();
     if (!ready()) { gWhy = 1; return; }
     float inv[16];
-    // the unjittered view-projection: the flares are drawn after the engine's anti-aliasing, so they would
-    // otherwise shift by up to a pixel every frame (the depth taps 2 pixels apart do not mind the jitter)
-    const float* m = sbgl::gGbStable;
+    // the camera the cars were drawn with, without its anti-aliasing jitter (sbgl::gGbView): the flares are
+    // drawn after the anti-aliasing, so they would otherwise shift by up to a pixel every frame (the depth
+    // taps 2 pixels apart do not mind the jitter)
+    const float* m = sbgl::gGbView;
+    // the harness: the first flare's place on screen by the drawing's matrix, the engine's m0 and this one
+    {
+        const float* ms[3] = {sbgl::gGbVp, sbgl::gGbStable, m};
+        for (int k = 0; k < 3; ++k) {
+            const float* q = ms[k];
+            const float x = q[0] * f[0].at.x + q[4] * f[0].at.y + q[8] * f[0].at.z + q[12];
+            const float y = q[1] * f[0].at.x + q[5] * f[0].at.y + q[9] * f[0].at.z + q[13];
+            const float w = q[3] * f[0].at.x + q[7] * f[0].at.y + q[11] * f[0].at.z + q[15];
+            gNdc[2 * k] = w > 1e-6f ? x / w : 0;
+            gNdc[2 * k + 1] = w > 1e-6f ? y / w : 0;
+        }
+    }
     if (sbgl::gGbFrame != frame || !sbgl::gGbDepth || !glIsTexture(sbgl::gGbDepth) || !clgl::inverse4(m, inv) ||
         fabsf(inv[11]) < 1e-12f) { gWhy = 2; return; }
     // the eye: the point the view-projection sends to w = 0 (the inverse's third column); the depth's
@@ -158,6 +175,9 @@ inline void draw(unsigned frame, const float* env) {
     gForced = gAll ? n - gFacing : 0;
     GLint view[4], prog = 0, active = 0, vao = 0, t0 = 0, src[2], dst[2], eq[2];
     glGetIntegerv(GL_VIEWPORT, view);
+    const GLint* pv = picVp ? picVp : view;
+    gVpKnown = picVp != nullptr;
+    for (int k = 0; k < 4; ++k) gVpPic[k] = pv[k], gVpUi[k] = view[k];
     glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
@@ -173,7 +193,7 @@ inline void draw(unsigned frame, const float* env) {
 
     glUseProgram(gProg);
     glBindTexture(GL_TEXTURE_2D, sbgl::gGbDepth);
-    const float viewU[4] = {(float)view[2], (float)view[3], p11, gGain};
+    const float viewU[4] = {(float)pv[2], (float)pv[3], p11, gGain};
     glUniform1i(gLoc[0], 0);
     glUniformMatrix4fv(gLoc[1], 1, GL_FALSE, m);
     glUniform3fv(gLoc[2], 1, eye);
@@ -193,9 +213,11 @@ inline void draw(unsigned frame, const float* env) {
     glDisable(GL_STENCIL_TEST);
     glDepthMask(GL_FALSE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glViewport(pv[0], pv[1], pv[2], pv[3]);
     glDrawArrays(GL_TRIANGLES, 0, 6 * n);
     gAt = frame;
 
+    glViewport(view[0], view[1], view[2], view[3]);
     glColorMask(mask[0], mask[1], mask[2], mask[3]);
     glDepthMask(dmask);
     if (stencil) glEnable(GL_STENCIL_TEST);

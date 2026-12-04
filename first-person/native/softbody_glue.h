@@ -662,6 +662,7 @@ inline void newEngine() {
 // car's off (unless the harness's "sb lamptest" sets them, indicators steady), the groups gone for good,
 // each lamp's level and the light it casts: headlights and reverse lamps while lit, tail lamps dim with
 // the lights and bright braking, indicators only while their own signal is lit (not as marker lamps).
+const float kTailBlink = 0.6f;  // lampCast of a tail lamp blinking as its side's indicator (not braking)
 inline void lampsFrame() {
     const bool blink = blinkOn();
     for (int i = 0; i < kMaxCars; ++i) {
@@ -693,7 +694,9 @@ inline void lampsFrame() {
                     signalling = signalling || ((L.e[k] == sb::E_SIGNAL_L || L.e[k] == sb::E_SIGNAL_R || L.e[k] == sb::E_HAZARD) && el[L.e[k]] > 0);
                 }
                 if (L.kind == sb::LAMP_HEAD || L.kind == sb::LAMP_REVERSE) cast = 1;
-                else if (L.kind == sb::LAMP_TAIL) cast = braking ? 1.0f : 0.3f;
+                // v92: a tail lamp that is also its side's indicator (BeamNG's D-Series: the red stop / turn lamp
+                // of American trucks, signal_L x 0.49 + brake x 0.49) casts as an indicator while it blinks
+                else if (L.kind == sb::LAMP_TAIL) cast = braking ? 1.0f : signalling ? kTailBlink : 0.3f;
                 else if (L.kind == sb::LAMP_SIGNAL) cast = signalling ? 1.0f : 0.0f;
             }
             s.lampCast[l] = cast;
@@ -723,7 +726,7 @@ inline int lampLights(int i, LampLight* out, int maxn) {
             const sb::LampDef& L = d.lamps[l];
             const float cast = s.lampCast[l];
             if (L.kind != order[pass] || cast <= 0) continue;
-            if (L.kind == sb::LAMP_TAIL && cast < 1) continue;  // lights on, not braking: the lens glows, no light
+            if (L.kind == sb::LAMP_TAIL && cast < kTailBlink) continue;  // lights on, not braking: the lens glows, no light
             sb::V3 dir, p = sb::lampAt(c, L, &dir);
             bool dup = false;
             for (int k = 0; k < nPlaced && !dup; ++k) dup = placedKind[k] == L.kind && sb::len(placed[k] - p) < 0.3f;
@@ -758,10 +761,10 @@ inline int lampLights(int i, LampLight* out, int maxn) {
                 if (L.kind == sb::LAMP_REVERSE) {
                     k = 2.5f;
                     o.reach = 9.0f;
-                } else if (L.kind == sb::LAMP_TAIL) {
+                } else if (L.kind == sb::LAMP_TAIL && cast >= 1) {
                     k = 2.5f;
                     o.reach = 6.0f;
-                } else {
+                } else {  // indicators, and tail lamps blinking as one (v92)
                     k = 1.6f;
                     o.reach = 4.0f;
                 }
@@ -805,8 +808,9 @@ inline int lampFlares(int i, LampFlare* out, int maxn) {
                 f.radius = high ? 0.55f : 0.4f;
                 f.strength = high ? 1.4f : 1.0f;
             } else if (L.kind == sb::LAMP_TAIL) {
-                f.radius = cast >= 1 ? 0.25f : 0.18f;
-                f.strength = cast >= 1 ? 0.6f : 0.2f;
+                // braking; blinking as its side's indicator (v92) like one; lit with the lights a little
+                f.radius = cast >= 1 ? 0.25f : cast >= kTailBlink ? 0.2f : 0.18f;
+                f.strength = cast >= 1 ? 0.6f : cast >= kTailBlink ? 0.55f : 0.2f;
             } else if (L.kind == sb::LAMP_REVERSE) {
                 f.radius = 0.25f;
                 f.strength = 0.5f;
@@ -1880,6 +1884,8 @@ inline void drawDeferred(const void* cam, int w, int h, float fov, const void* s
     if (!fb || db == GL_NONE) return;  // not the G-buffer
     const Mat4Ret vp = h_viewProj(cam, w, h, fov);
     drawCars(false, vp.m, (const float*)stable, (const float*)old, nullptr);
+    const Mat4Ret sv = h_viewProjStable(cam, w, h, fov);
+    memcpy(sbgl::gGbView, sv.m, sizeof sbgl::gGbView);
 }
 
 // Before the mesh renderer's particles: its scene target is bound, depth and all.
