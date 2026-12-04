@@ -198,14 +198,17 @@ int main() {
     printf("sunset render: %.1f ms (llvmpipe)\n", (nowSec() - t0) * 1000);
     CHECK(dlgl::gGl.tex == tex && dlgl::gGl.renders == 2, "the same texture, rendered again");
     CHECK(compare(st, dlgl::gGl.tex, "GPU, sunset") < 0.04f, "the sunset sky is the model's");
-    // night: the moon's disc where the light comes from
+    // night (v92: moonless): the sky the model's, black, the light still from above where the moon would be
     s.hours = 23;
     dl::compute(s, &st);
     dlgl::render(st, 128);
     CHECK(compare(st, dlgl::gGl.tex, "GPU, night") < 0.06f, "the night sky is the model's");
-    V3 moonAt = brightestNear(dlgl::gGl.tex, st.light);
-    off = acosf(dl::clampf(dl::dot(moonAt, st.light), -1, 1)) * 57.2958f;
-    CHECK(off < 1.5f && dl::dot(st.light, st.moon) > 0.999f, "the moon's disc %.2f degrees from where the light comes from", off);
+    V3 nightAt = brightestNear(dlgl::gGl.tex, st.light);
+    V3 nightDirs[kN], nightSky[kN];
+    for (int i = 0; i < kN; ++i) nightDirs[i] = nightAt;
+    sample(dlgl::gGl.tex, nightDirs, 0, nightSky);
+    CHECK(dl::dot(st.light, st.moon) > 0.999f && st.light.y > 0.3f && dl::maxc(nightSky[0]) < 0.01f,
+          "no moon in the night sky (%.1e at its brightest near the light), the light from above", dl::maxc(nightSky[0]));
 
     // the CPU path: smaller faces, the same sky, its own mips
     dlgl::gForceCpu = true;

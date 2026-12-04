@@ -2371,6 +2371,7 @@ typedef long (*ParticleRenderFn)(void* r, void* ps, const void* cam, int w, int 
 ParticleRenderFn o_particleRender;
 int gParticleDrawDepth;  // renderForward calls render: count the outer call only
 Mat4Ret h_viewProj(const void* cam, int w, int h, float fov);
+Mat4Ret h_viewProjStable(const void* cam, int w, int h, float fov);  // v92: the flares' matrix (softbody_glue.h)
 // The overdraw budget (particle_par.h): the systems' vectors shortened for this draw only.
 float gFillBudget = pp::kFillBudget;  // harness "fillbudget <screens>" (0: off)
 double gFillCover[pp::kSystems], gFillTotal, gFillDrawn;  // harness "pfill": the last draw's screens of quads
@@ -2566,6 +2567,11 @@ unsigned h_swap(void* display, void* surface) {
 typedef long (*VoxelRenderFn)(void* r, const void* cam, int w, int h, float fov, unsigned a, const float* b,
                               unsigned c, float d, const void* m0, const void* m1, const void* cull);
 VoxelRenderFn o_voxelRender;
+// v92: the viewport the engine's tonemap pass put the 3D picture on the screen with (h_glDrawArrays), and the
+// frame: the flares are drawn through it, whatever viewport the UI starts with (on the phone the flares sat
+// about 9 % nearer the screen's middle than the lamps, a centred 0.905 scale the desktop never showed)
+GLint gFinalVp[4];
+unsigned gFinalSwap = ~0u;
 long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a, const float* b, unsigned c,
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
@@ -3622,7 +3628,15 @@ int lua_FpShadowMapInfo(lua_State* L) {
 #include "flare_gl.h"
 // v91: the lit lamps' flares over the finished frame (h_uiBeginFrame, before the held weapon), fainter by
 // day as the engine's environment says
-void drawFlares() { flgl::draw(gSwaps, sky::env()); }
+void drawFlares() { flgl::draw(gSwaps, sky::env(), gFinalSwap == gSwaps ? gFinalVp : nullptr); }
+// The FPS overlay (v92): the flares drawn last frame, the viewport they went through (the 3D picture's, as the
+// engine's tonemap pass drew it) and the UI's, which differ on a phone that draws the picture elsewhere.
+int lua_FpFlareInfo(lua_State* L) {
+    l_pushnumber(L, gSwaps - flgl::gAt <= 2u ? flgl::gN : 0);
+    for (int k = 0; k < 4; ++k) l_pushnumber(L, flgl::gVpPic[k]);
+    for (int k = 0; k < 4; ++k) l_pushnumber(L, flgl::gVpUi[k]);
+    return 9;
+}
 // v91: the engine's light (env 5-7), brightest channel: the shadow maps rest when it is too dim to cast
 // shadows that show (shadowmap_gl.h kDimLight); 1 without a scene
 float envLightMax() {
@@ -3716,10 +3730,19 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
         if (!strcmp(a, "off")) flgl::gOff = true;
         else if (!strcmp(a, "on")) flgl::gOff = flgl::gAll = false;
         else if (!strcmp(a, "all")) flgl::gOff = false, flgl::gAll = true;
-        static char out[144];
-        snprintf(out, sizeof out, "flare n %d facing %d why %d gain %.2f drawn %d program %d off %d all %d forced %d", flgl::gN, flgl::gFacing,
+        else if (!strcmp(a, "inside")) sbg::gFlareInside = true;   // v92: v91's points, inside the lamps
+        else if (!strcmp(a, "glass")) sbg::gFlareInside = false;   // v92: on the front glass (the default)
+        static char out[640];
+        int at = snprintf(out, sizeof out, "flare n %d facing %d why %d gain %.2f drawn %d program %d off %d all %d forced %d"
+                 " ndc vp %.4f %.4f m0 %.4f %.4f view %.4f %.4f picture %d %d %d %d known %d ui %d %d %d %d", flgl::gN, flgl::gFacing,
                  flgl::gWhy, flgl::gGain, gSwaps - flgl::gAt <= 2u ? 1 : 0, flgl::gOk ? 1 : 0, flgl::gOff ? 1 : 0, flgl::gAll ? 1 : 0,
-                 flgl::gForced);
+                 flgl::gForced, flgl::gNdc[0], flgl::gNdc[1], flgl::gNdc[2], flgl::gNdc[3], flgl::gNdc[4], flgl::gNdc[5],
+                 flgl::gVpPic[0], flgl::gVpPic[1], flgl::gVpPic[2], flgl::gVpPic[3], flgl::gVpKnown ? 1 : 0,
+                 flgl::gVpUi[0], flgl::gVpUi[1], flgl::gVpUi[2], flgl::gVpUi[3]);
+        // v92: every flare's place on screen (the picture's matrix), for tools/harness/rh_flarepos.py
+        if (at > 0 && at < (int)sizeof out) at += snprintf(out + at, sizeof out - at, " at");
+        for (int k = 0; k < flgl::gN && k < flgl::kMax && at > 0 && at < (int)sizeof out; ++k)
+            at += snprintf(out + at, sizeof out - at, " %.4f %.4f", flgl::gNdcAll[2 * k], flgl::gNdcAll[2 * k + 1]);
         return out;
     }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
@@ -4492,6 +4515,7 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpSetMovingShadows", lua_FpSetMovingShadows);
     reg(L, "FpSetShadowMaps", lua_FpSetShadowMaps);
     reg(L, "FpShadowMapInfo", lua_FpShadowMapInfo);
+    reg(L, "FpFlareInfo", lua_FpFlareInfo);
     reg(L, "FpSetSky", lua_FpSetSky);
     reg(L, "FpSky", lua_FpSky);
     reg(L, "FpMapView", bmapg::luaGet);
@@ -4577,8 +4601,14 @@ void h_glLinkProgram(GLuint p) {
     o_glLinkProgram(p);
     us::onLink(p);
     smgl::noteLink(p);
+    sky::noteLink(p);
 }
 void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (us::isTonemap()) {
+        GLint fb = -1;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+        if (fb == 0) glGetIntegerv(GL_VIEWPORT, gFinalVp), gFinalSwap = gSwaps;
+    }
     if (!us::draw(o_glDrawArrays, mode, first, count)) o_glDrawArrays(mode, first, count);
 }
 
@@ -4608,10 +4638,11 @@ void h_glShaderSource(GLuint s, GLsizei n, const GLchar* const* str, const GLint
             o_glShaderSource(s, 1, &one, nullptr);
             if (which & sfix::SUN) smgl::noteShader(s);
             if (which & sfix::AO) smgl::noteAoShader(s);
-            LOG("engine shader %u:%s%s%s%s", s, (which & sfix::SMOOTH) ? " normal smoothing shader fixed (the line across the ground 4 m ahead)" : "",
+            LOG("engine shader %u:%s%s%s%s%s", s, (which & sfix::SMOOTH) ? " normal smoothing shader fixed (the line across the ground 4 m ahead)" : "",
                 (which & (sfix::BOX | sfix::BOX2)) ? " rays skip the voxel volume's box when they miss it" : "",
                 (which & sfix::SUN) ? " sun shadow maps (Options > Graphics > Shadow maps)" : "",
-                (which & sfix::AO) ? " screen-space AO for BeamNG maps with Ray tracing on" : "");
+                (which & sfix::AO) ? " screen-space AO for BeamNG maps with Ray tracing on" : "",
+                (which & sfix::DARK) ? " the ambient floor follows the night (black nights)" : "");
             free(fixed);
             return;
         }

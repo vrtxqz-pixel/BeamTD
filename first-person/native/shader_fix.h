@@ -131,8 +131,26 @@ const Edit kAo[2] = {
      "glFragColor = vec4(ambientLight(worldPos, normal, uAmbientColorAvg) * fpAo(worldPos, normal), 1.0);", nullptr},
 };
 
+// The night's floor (v92): both ambient passes (traced, and the screen-space one with Ray tracing off)
+// add a constant light of 0.003 a sample, up to 4 times that in the open, so nothing is ever black: at
+// the night's exposure the land past the lamps stayed a flat grey (46 of 255 on Grid Map at midnight).
+// uFpDark takes it away (0 as a program links: the engine's floor); daylight_glue.h sets it to the
+// night's depth while Pause > Sky is on, so a moonless night is black where no lamp shines.
+const char* const kDarkMark = "        acc += vec3(0.003) * (incoming * max(1.0, hitDist / 4.0));";
+const Edit kDark[2] = {
+    {"vec3 ambientLight(vec3 pos, vec3 normal, vec3 ambientAvg) {", nullptr, "uniform float uFpDark;\n"},
+    {"        acc += vec3(0.003) * (incoming * max(1.0, hitDist / 4.0));",
+     "        acc += vec3(0.003 - 0.003 * uFpDark) * (incoming * max(1.0, hitDist / 4.0));", nullptr},
+};
+const char* const kDark2Mark = "             + vec3(0.003) * (incoming * mix(1.0, 4.0, ao));";
+const Edit kDark2[2] = {
+    {"uniform vec3 uAmbientColorAvg;", nullptr, "uniform float uFpDark;\n"},
+    {"             + vec3(0.003) * (incoming * mix(1.0, 4.0, ao));",
+     "             + vec3(0.003 - 0.003 * uFpDark) * (incoming * mix(1.0, 4.0, ao));", nullptr},
+};
+
 // The fixes (bits of Which), each applied when its mark is there and its done mark is not.
-enum Which { NONE = 0, SMOOTH = 1, SUN = 2, BOX = 4, BOX2 = 8, AO = 16 };
+enum Which { NONE = 0, SMOOTH = 1, SUN = 2, BOX = 4, BOX2 = 8, AO = 16, DARK = 32 };
 struct Fix { Which which; const char* mark; const char* done; const Edit* edits; int n; };
 const Fix kFixes[] = {
     {SMOOTH, kSmoothMark, "(texture(uNormal, tc).xyz * 2.0 - 1.0)", kSmooth, 3},
@@ -140,6 +158,8 @@ const Fix kFixes[] = {
     {BOX2, kBox2Mark, kBox2Done, kBox2, 1},
     {SUN, kSunMark, "fpShadow", kSun, 2},
     {AO, kAoMark, "fpAo(", kAo, 2},
+    {DARK, kDarkMark, "uFpDark", kDark, 2},
+    {DARK, kDark2Mark, "uFpDark", kDark2, 2},
 };
 
 inline int count(const char* s, const char* sub) {

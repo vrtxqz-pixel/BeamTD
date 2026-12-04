@@ -53,10 +53,11 @@ const float kOzoneMid = 25000.0f, kOzoneHalf = 15000.0f;
 inline float ozone(float h) { return fmaxf(0.0f, 1.0f - fabsf(h - kOzoneMid) / kOzoneHalf); }
 const int kViewSteps = 16, kLightSteps = 8;
 // Radiance scale: puts the noon sky (sun 55 degrees up) at the brightness of the engine's own day
-// sky (data/env/day.dds: zenith 0.21 0.41 0.86). The moon is 1/400 of the sun (v91; 1/16 before, which
-// the user saw as dusk all night): with the exposure at its night maximum the moonlit sky is a deep
-// navy and the land barely shows, as in real life, while the cars' lamps keep their brightness.
-const float kSunI = 42.0f, kMoonI = kSunI / 400.0f;
+// sky (data/env/day.dds: zenith 0.21 0.41 0.86). Nights are moonless (v92, the user: "make it look pitch
+// black like image 4", BeamNG at night): no moon in the sky (v91 a 1/400 sun, v90 1/16), a faint light
+// from above (kNightLight) and the airglow so dim that the land beyond the cars' lamps is black with the
+// exposure at its night maximum, while the lamps keep their brightness.
+const float kSunI = 42.0f, kMoonI = 0.0f;
 // The sun's least depth below the horizon at midnight (degrees, v91): Sun height sets the noon sun, so a
 // low one (the slider's 5 degrees) kept the whole night in twilight. sunDir() uses this on the night side
 // (cos of the hour angle < 0), where it changes nothing at 06:00 and 18:00 (the horizon) and so never jumps.
@@ -64,6 +65,9 @@ const float kNightDepth = 20.0f;
 // The sun's light (env 5-7) for a sun in clear air: the engine's day sky gives 0.72 0.69 0.63 at
 // noon, the sky light (env 11-13) 0.35 0.47 0.72, its fog 0.62 0.72 0.85; these land near them.
 const float kSunLight = 0.77f;
+// The night's light (env 5-7) from above, where the moon would be (v92): starlight, 1/80000 of the sun's
+// (v91's moonlight 1/80 lit the land a dim grey); it keeps the engine's light pointing up at night.
+const float kNightLight = kSunLight / 80000.0f;
 const float kSunDisc = 0.0006f;   // 1 - cos(angular radius): 2 degrees, as the engine's own sky draws it
 const float kMoonDisc = 0.0009f;  // 2.4 degrees
 
@@ -231,20 +235,22 @@ inline void compute(const Settings& s, State* st) {
     st->sunUp = st->sun.y;
     // dusk: the sun from 2 degrees above to 8 below the horizon hands the light to the moon
     st->night = smooth(0.035f, -0.14f, st->sunUp);
-    // the airglow under the moon's sky (v91: a quarter of v90's; above the CPU path's half-float floor)
-    st->nightSky = v3(0.0004f, 0.0007f, 0.0016f) * st->night;
+    // the airglow: the moonless sky's floor (v92: 1/250 of v91's; a blue-black, about 2 of 255 on screen)
+    st->nightSky = v3(0.000002f, 0.000003f, 0.000006f) * st->night;
     V3 ts = transmit(st->sun), tm = transmit(st->moon);
-    // moonlight: 1/80 of the sun's and cooler (v91; 1/16 before)
-    V3 sunLight = ts * kSunLight, moonLight = mul(tm, v3(0.6f, 0.75f, 1.0f)) * (kSunLight / 80.0f);
+    // the night's light: starlight from above, cool (v92; v91 moonlight 1/80 of the sun's)
+    V3 sunLight = ts * kSunLight, moonLight = mul(tm, v3(0.6f, 0.75f, 1.0f)) * kNightLight;
     st->light = st->night < 0.5f ? st->sun : st->moon;
     // the light fades out below the horizon and its partner fades in (no hard switch of shadows:
     // at the hand-over both are dim)
     float fadeSun = smooth(-0.01f, 0.05f, st->sunUp), fadeMoon = smooth(-0.01f, 0.05f, st->moon.y);
     st->lightColor = st->night < 0.5f ? sunLight * (fadeSun * (1 - st->night)) : moonLight * (fadeMoon * st->night);
     st->sunDisc = ts * 9.0f;
-    st->moonDisc = mul(tm, v3(0.9f, 0.92f, 1.0f)) * (6.0f * st->night);
-    st->stars = 0.2f * st->night;
-    st->moonI = kMoonI * st->night;  // v91: fades in with the night (a step at sun +1.8 degrees before)
+    st->moonDisc = v3(0, 0, 0);  // v92: moonless nights
+    // stars: faint points (v92: 1/70 of v91's, which a phone showed as big white blobs: a star is a texel
+    // or two of the cubemap, magnified); the brightest about 35 of 255 on screen at the night's exposure
+    st->stars = 0.003f * st->night;
+    st->moonI = kMoonI * st->night;
     // ambient: the upper hemisphere's sky, cosine weighted (a fixed spiral of 48 directions)
     V3 acc = v3(0, 0, 0);
     float wsum = 0;

@@ -100,6 +100,44 @@ inline void beamLight() {
     gBeamLit = on;
 }
 
+// The ambient passes' floor (shader_fix.h's DARK fix, v92): the linked programs that hold uFpDark,
+// and the value last given them (-1: a program linked since, which starts at 0).
+const int kMaxDark = 8;
+GLuint gDarkProg[kMaxDark];
+GLint gDarkLoc[kMaxDark];
+int gNDark;
+float gDarkSet = -1;
+inline void noteLink(GLuint p) {
+    int i = 0;
+    while (i < gNDark && gDarkProg[i] != p) ++i;
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    const GLint loc = ok ? glGetUniformLocation(p, "uFpDark") : -1;
+    if (loc < 0) {  // linked again without it: dropped
+        if (i < gNDark) gDarkProg[i] = gDarkProg[gNDark - 1], gDarkLoc[i] = gDarkLoc[gNDark - 1], --gNDark;
+        return;
+    }
+    if (i == gNDark) {
+        if (gNDark == kMaxDark) return;
+        ++gNDark;
+    }
+    gDarkProg[i] = p, gDarkLoc[i] = loc;
+    gDarkSet = -1;
+    LOG("ambient floor: program %u follows the night", p);
+}
+inline void setDark(float v) {
+    if (v == gDarkSet || !gNDark) return;
+    GLint prev = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
+    for (int i = 0; i < gNDark; ++i) {
+        if (!glIsProgram(gDarkProg[i])) continue;
+        glUseProgram(gDarkProg[i]);
+        glUniform1f(gDarkLoc[i], v);
+    }
+    glUseProgram((GLuint)prev);
+    gDarkSet = v;
+}
+
 // Every frame (eglSwapBuffers, the GL thread, after the frame): a level just loaded gives its own
 // environment; then ours is written over it, the cubemap rendered again when the setting moved
 // (at most 5 times a second while a slider is dragged, twice on the CPU path).
@@ -119,6 +157,7 @@ inline void frame() {
     if (!gSet.on) {
         restore();
         beamLight();
+        setDark(0);
         return;
     }
     double now = nowSec();
@@ -144,6 +183,7 @@ inline void frame() {
     gApplied = true;
     ++gApplies;
     beamLight();
+    setDark(s.night);
 }
 
 // The level's own sun as settings (Pause > Sky's "Level's sun"): the hour and heading that put the
@@ -177,10 +217,10 @@ inline const char* debugCommand(const char* cmd) {
     } else if (!strcmp(cmd, "stat")) {
         const dl::State& s = gState;
         snprintf(out, sizeof out,
-                 "sky %s applied %d applies %d loads %d tex %u (ours %u %s %d px, level %u) renders %d %.1f ms sun %.3f %.3f %.3f light %.3f %.3f %.3f colour %.3f %.3f %.3f ambient %.3f %.3f %.3f fog %.3f %.3f %.3f night %.2f",
+                 "sky %s applied %d applies %d loads %d tex %u (ours %u %s %d px, level %u) renders %d %.1f ms sun %.3f %.3f %.3f light %.3f %.3f %.3f colour %.3f %.3f %.3f ambient %.3f %.3f %.3f fog %.3f %.3f %.3f night %.2f dark %.2f programs %d",
                  gSet.on ? "on" : "off", gApplied, gApplies, gLoads, gSkyR ? skyTex() : 0, dlgl::gGl.tex, dlgl::gGl.cpu ? "cpu" : "gpu", dlgl::gGl.size, gOrigTex,
                  dlgl::gGl.renders, dlgl::gGl.ms, s.sun.x, s.sun.y, s.sun.z, s.light.x, s.light.y, s.light.z, s.lightColor.x, s.lightColor.y, s.lightColor.z,
-                 s.ambient.x, s.ambient.y, s.ambient.z, s.fog.x, s.fog.y, s.fog.z, s.night);
+                 s.ambient.x, s.ambient.y, s.ambient.z, s.fog.x, s.fog.y, s.fog.z, s.night, gDarkSet, gNDark);
     } else if (!strcmp(cmd, "level") || !strcmp(cmd, "match")) {  // "match": the settings for the level's own sun
         dl::Settings s = levelSun(gSet.height);
         if (cmd[0] == 'm') gSet.on = true, gSet.hours = s.hours, gSet.heading = s.heading, gSet.height = s.height;

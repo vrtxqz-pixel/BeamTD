@@ -262,6 +262,67 @@ static void v85Fixes() {
     check(missed > 15000 && wrongMiss == 0 && insideMiss == 0, "a ray skips the march only when it never enters the volume's box");
 }
 
+// ---- v92: the ambient floor follows the night ------------------------------------------------------------
+// The engine's traced ambient light (the chunk the traced ambient pass includes) and its screen-space
+// ambient pass (Ray tracing off), the floor's lines as in the library (the rest cut short).
+static const char* kAmbLight = R"(const float kAmbientDist = AMBIENT_DIST;
+float raycastAmbient(vec3 pos, vec3 normal, vec3 dir, float dist) {
+    return raycastShadowVolumeSuperSparse(pos, dir, dist);
+}
+vec3 ambientLight(vec3 pos, vec3 normal, vec3 ambientAvg) {
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < AMBIENT_SAMPLES; ++i) {
+        vec3 dir = normal;
+        float incoming = dir.y * 0.2 + 0.8;
+        float hitDist = raycastAmbient(pos, normal, dir, kAmbientDist);
+        float t = pow(hitDist / kAmbientDist, 1.3);
+        acc += ambientAvg * (incoming * t);
+        acc += vec3(0.003) * (incoming * max(1.0, hitDist / 4.0));
+    }
+    return acc / float(AMBIENT_SAMPLES);
+}
+)";
+static const char* kSsaoMain = R"(in vec2 vUv;
+uniform sampler2D uDepth;
+uniform sampler2D uNormal;
+uniform vec3 uAmbientColorAvg;
+layout(location=0) out vec4 glFragColor;
+void main() {
+    float ao = texture(uDepth, vUv).r;
+    vec3 normal = normalize(texture(uNormal, vUv).xyz * 2.0 - 1.0);
+    float incoming = normal.y * 0.2 + 0.8;
+    vec3 col = uAmbientColorAvg * (incoming * ao)
+             + vec3(0.003) * (incoming * mix(1.0, 4.0, ao));
+    glFragColor = vec4(col, 1.0);
+}
+)";
+static void v92Dark() {
+    static char amb[16384], ss[8192];
+    snprintf(amb, sizeof amb, "%s%s%s%s", kHead, kVolume, kAmbLight, strstr(kAmbMain, "in vec2 vUv;"));
+    sfix::Which w = sfix::NONE;
+    char* a = sfix::patch(amb, &w);
+    check(a && w == (sfix::AO | sfix::BOX | sfix::BOX2 | sfix::DARK), "v92: the traced ambient pass's floor follows the night (AO and the box as before)");
+    if (a) {
+        const char* u = strstr(a, "uniform float uFpDark;\nvec3 ambientLight(");
+        check(u && sfix::count(a, "uniform float uFpDark;") == 1, "uFpDark declared once, just before ambientLight");
+        check(strstr(a, "        acc += vec3(0.003 - 0.003 * uFpDark) * (incoming * max(1.0, hitDist / 4.0));") && !strstr(a, "vec3(0.003) *"),
+              "the floor scaled by 1 - uFpDark (0, as a program links: the engine's)");
+        check(sfix::patch(a) == nullptr, "a traced ambient pass already fixed is left alone");
+    }
+    free(a);
+    snprintf(ss, sizeof ss, "%s%s", kHead, kSsaoMain);
+    char* s = sfix::patch(ss, &w);
+    check(s && w == sfix::DARK, "v92: the screen-space ambient pass's floor follows the night too");
+    if (s) {
+        const char* u = strstr(s, "uniform float uFpDark;\nuniform vec3 uAmbientColorAvg;");
+        check(u && sfix::count(s, "uniform float uFpDark;") == 1 && u < strstr(s, "void main() {"), "uFpDark declared once, with the pass's uniforms");
+        check(strstr(s, "             + vec3(0.003 - 0.003 * uFpDark) * (incoming * mix(1.0, 4.0, ao));") && !strstr(s, "vec3(0.003) *"),
+              "its floor scaled the same way");
+        check(sfix::patch(s) == nullptr, "a screen-space ambient pass already fixed is left alone");
+    }
+    free(s);
+}
+
 int main(int argc, char** argv) {
     char src[8192];
     snprintf(src, sizeof src, "%s%s", kHead, kBody);
@@ -343,10 +404,15 @@ int main(int argc, char** argv) {
             for (const auto& e : sfix::kSun) v85 = v85 && has(e.find);
             for (const auto& e : sfix::kAo) v85 = v85 && has(e.find);
             check(v85, "... and every piece the sun shadow-map, volume-box and AO fixes look for (v85)");
+            bool v92 = bin && has(sfix::kDarkMark) && has(sfix::kDark2Mark);
+            for (const auto& e : sfix::kDark) v92 = v92 && has(e.find);
+            for (const auto& e : sfix::kDark2) v92 = v92 && has(e.find);
+            check(v92, "... and both ambient passes' floor lines (v92)");
             free(bin);
         }
     }
     v85Fixes();
+    v92Dark();
     free(fixed);
     printf("%s: %d failed\n", gFails ? "FAILED" : "OK", gFails);
     return gFails ? 1 : 0;

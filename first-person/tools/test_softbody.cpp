@@ -371,6 +371,89 @@ static void testLamps(const sb::Def& d) {
     }
     CHECK(onCar == d.nLamp && facing == faced, "%s: lenses on the car %d/%d, headlights forward and tail / reverse lamps back %d/%d",
           d.name, onCar, d.nLamp, facing, faced);
+    // v92: the flares sit on the front glass where the eye sees it (sb::lensAt). From 3 m, 25 degrees above,
+    // along the car's axis the lamp faces (ahead of it or behind), from its outer side and between, where the
+    // flare shows (the lamp facing the eye at least 0.35): the flare's place on screen against the centre of
+    // the front glass as that eye sees it (the projected-area-weighted centroid of the glass's own triangles
+    // near the lamp: the material farthest out along the facing, as sb::lampLenses picks it), in cm at the
+    // lamp; v91's point (the lamp's own) for comparison. On the car as spawned, not the rest pose.
+    {
+        auto vertAt = [&](uint32_t vi, sb::V3* p) {
+            const sb::MeshVert& v = d.verts[vi];
+            if (v.n[0] >= c.n || v.n[1] >= c.n || v.n[2] >= c.n) return false;
+            sb::V3 a = sb::nodeP(c, v.n[0]), e1 = sb::nodeP(c, v.n[1]) - a, e2 = sb::nodeP(c, v.n[2]) - a, cr = sb::cross(e1, e2);
+            float l = sb::len(cr);
+            sb::V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : sb::v3(0, 0, 0);
+            *p = a + e1 * v.c[0] + e2 * v.c[1] + e3 * v.c[2];
+            return true;
+        };
+        const sb::V3 mid = (lo + hi) * 0.5f, up = sb::unit(c.up);
+        float worst91 = 0, worst92 = 0;
+        int flared = 0, seen = 0;
+        for (int l = 0; l < d.nLamp; ++l) {
+            const sb::LampDef& L = d.lamps[l];
+            if (L.kind == sb::LAMP_DASH || L.kind == sb::LAMP_OTHER) continue;
+            ++flared;
+            sb::V3 f, p0 = sb::lampAt(c, L, &f);
+            float hit = -1, size = 0;
+            uint32_t glass = L.mat;
+            for (int s = 0; s < d.nSub; ++s) {
+                const sb::SubMesh& sm = d.subs[s];
+                const bool own = sm.mat == L.mat;
+                if (sm.wheel != 0xFFFFFFFFu || !(own || (d.mats[sm.mat].flags & sb::MAT_GLASS))) continue;
+                for (uint32_t k = sm.first; k < sm.first + sm.count; k += 3) {
+                    sb::V3 v[3];
+                    if (!vertAt(d.idx[k], &v[0]) || !vertAt(d.idx[k + 1], &v[1]) || !vertAt(d.idx[k + 2], &v[2])) continue;
+                    for (int j = 0; j < 3 && own; ++j) size = fmaxf(size, sb::len(v[j] - p0));
+                    const float t = sb::rayTri(p0, f, v[0], v[1], v[2]);
+                    if (t >= 0 && t <= 0.1f && t > hit) hit = t, glass = sm.mat;
+                }
+            }
+            const sb::V3 fh = sb::unit(f - up * sb::dot(f, up)), fwd = sb::unit(c.fwd - up * sb::dot(c.fwd, up));
+            const sb::V3 axis = sb::dot(fh, fwd) >= 0 ? fwd : fwd * -1.0f;  // the car's front or back, as the lamp faces
+            sb::V3 side = sb::unit(sb::cross(up, axis));
+            if (sb::dot(side, p0 - mid) < 0) side = side * -1.0f;
+            const sb::V3 ways[3] = {axis, side, sb::unit(axis + side)};
+            for (const sb::V3& w : ways) {
+                const sb::V3 eye = p0 + sb::unit(w * cosf(0.436f) + up * sinf(0.436f)) * 3.0f;
+                if (sb::dot(f, sb::unit(eye - p0)) < 0.35f) continue;  // the flare faint or none (flare_gl.h: look)
+                const sb::V3 fw = sb::unit(p0 - eye), rt = sb::unit(sb::cross(fw, up)), us = sb::cross(rt, fw);
+                auto screen = [&](sb::V3 q, float* x, float* y) {
+                    const sb::V3 r = q - eye;
+                    *x = sb::dot(r, rt) / sb::dot(r, fw), *y = sb::dot(r, us) / sb::dot(r, fw);
+                };
+                double sw = 0, sx = 0, sy = 0;
+                for (int s = 0; s < d.nSub; ++s) {
+                    const sb::SubMesh& sm = d.subs[s];
+                    if (sm.wheel != 0xFFFFFFFFu || sm.mat != glass) continue;
+                    for (uint32_t k = sm.first; k < sm.first + sm.count; k += 3) {
+                        sb::V3 v[3];
+                        if (!vertAt(d.idx[k], &v[0]) || !vertAt(d.idx[k + 1], &v[1]) || !vertAt(d.idx[k + 2], &v[2])) continue;
+                        const sb::V3 ct = (v[0] + v[1] + v[2]) * (1.0f / 3.0f), cr = sb::cross(v[1] - v[0], v[2] - v[0]);
+                        if (sb::len(ct - p0) > size + 0.05f || sb::len(cr) < 1e-10f) continue;
+                        const sb::V3 n = sb::dot(cr, f) < 0 ? cr * -1.0f : cr;
+                        const double wt = 0.5 * fmax(0.0, sb::dot(n, sb::unit(eye - ct)));
+                        float x, y;
+                        screen(ct, &x, &y);
+                        sw += wt, sx += wt * x, sy += wt * y;
+                    }
+                }
+                if (sw <= 0) continue;
+                ++seen;
+                float x91, y91, x92, y92;
+                screen(p0, &x91, &y91);
+                screen(sb::lensAt(c, l, eye), &x92, &y92);
+                const float cx = (float)(sx / sw), cy = (float)(sy / sw);
+                worst91 = fmaxf(worst91, 300 * hypotf(x91 - cx, y91 - cy));
+                worst92 = fmaxf(worst92, 300 * hypotf(x92 - cx, y92 - cy));
+            }
+        }
+        CHECK(d.lens && seen >= flared && worst92 < 0.8f,
+              "%s: flares on the front glass as the eye sees it: %d views of %d lamps, v92 up to %.2f cm off its centre (v91 %.2f)",
+              d.name, seen, flared, worst92, worst91);
+        printf("%s: flares on the front glass: %d views of %d lamps from 3 m, the flare up to %.2f cm off the glass's centre as the eye "
+               "sees it (v91's flares %.2f cm)\n", d.name, seen, flared, worst92, worst91);
+    }
     float el[sb::E_COUNT];
     auto lit = [&](int kind) { int n = 0; for (int l = 0; l < d.nLamp; ++l) n += d.lamps[l].kind == kind && sb::lampLevel(d.lamps[l], el) > 0; return n; };
     c.gear = 2;

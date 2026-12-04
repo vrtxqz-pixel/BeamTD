@@ -1,4 +1,44 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90 and v91 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91 and v92 below)
+
+## v92: a pitch-black night, the red rear blinkers, flares on the front glass (draft release FIRSTPERSON_BETA92, draft PR stacked on #19)
+- The user's v91 phone test (the pickup at night; a BeamNG night picture): "the fps is pretty good ngl, and
+  the glow looks great but the flare is displaced to high a litte bit as you can see, and why is the back
+  blinking lights are red? Also i want the night time looks like real life so make it look pitch black like
+  image 4" (BeamNG at night: black sky and land, only the lamps light anything).
+- Night (`docs/SKY.md`): moonless (`native/daylight.h`: no moon disc, starlight `kNightLight` 1/80000 of the
+  sun's light, the airglow 1/250 of v91's, stars 1/70). The land stayed grey (46 of 255) because both engine
+  ambient shaders add a constant `vec3(0.003)` a sample whatever the sky: the shader fix `DARK`
+  (`native/shader_fix.h`) scales it by `1 - uFpDark`, the night's depth while Pause > Sky is on
+  (`daylight_glue.h` `setDark`; 0 otherwise, the engine's look). Grid Map at 23:00: sky 26-39 -> 2-4 of 255,
+  land 46 -> about 5. Facing the headlights a grey veil (about 23 of 255, bloom or the lamps' scatter) is left.
+- The red rear blinkers: the D-Series (a US truck) has combined stop / turn tail lamps (lamps 11-14 and 27-30
+  run on signal_L / signal_R and brake; its data has no amber rear lamp; BeamNG shows them red). Kept red;
+  they now cast light and flare while blinking (`kTailBlink`, `softbody_glue.h`).
+- Flares on the front glass: the converter puts a lamp at the area-weighted centroid of its material's
+  triangles, inside the lamp behind the glass the camera sees (the outer lens is often another lamp layer,
+  itself glass): the pickup's headlights 1.7 cm, its tail lamps 3.5-4.1 cm (a lens wrapping round the bed's
+  corner), the Covet's headlights 2.7, the Pessima's 3.6. Seen from above, a point inside sits over its
+  lens. At car load (`sb::lampLenses`; the existing .sbc files work) each lamp's front glass (the material
+  hit farthest out along its facing, the car's glass or its own) is split into up to four patches by the
+  way its triangles face; each frame the flare is the patches' centres weighted by the area each shows the
+  eye (`sb::lensAt`; from behind a corner lens its back, from the side its side). The light is still cast
+  from the lamp's own point. `test_softbody` (SB_CAR): from 3 m, 25 degrees above, ahead of / behind the
+  car, its side and between, wherever the flare shows: the flare within 0.33 / 0.42 / 0.63 cm (pickup /
+  Covet / Pessima) of the glass's centre as that eye sees it; v91's points 4.64 / 4.94 / 5.83 cm.
+  `tools/harness/rh_flarepos.py` (on foot above the front, at its corner and behind it braking; frames with
+  the flares off, at v91's points (`flare inside`) and on the glass (`flare glass`); `drive` for the chase
+  camera; RH_W / RH_H for the phone's 2400 x 1080).
+- What the glass explains: from 3 m, v91's pickup flares sat about 1 cm off the headlights' glass and
+  3.4-4.6 cm off the tail lamps' (v92 0.04-0.15): about 2-3 px and up to 11-18 px on the phone at chase
+  distances. The 20-28 px the user saw over the headlights (about a centred 0.905 scale towards the
+  screen's middle in the v91 screenshots, by the v92 WIP) is more than that. The desktop does not show such
+  a scale, on foot or in the driving camera, ray tracing on or off, at 960 x 432 or 2400 x 1080: the
+  engine's m0 (v91's flare matrix), the flares' v92 matrix and the picture's agree within 1 pixel, and the
+  picture's viewport is the UI's. v92 draws the flares with the cars' own camera (`Camera::viewProjStable`
+  for the very camera, size and field of view the cars were drawn with, `sbgl::gGbView`) through the
+  viewport the engine's tonemap pass put the 3D picture on the screen with (`gFinalVp`), so either cause on
+  the phone is covered; the overlay's Flares line names both viewports when they differ. Ask for v92
+  screenshots from above and from the side with the overlay on.
 
 ## v91: a dark night, headlights that glow with flares, the frame time (draft release FIRSTPERSON_BETA91, draft PR stacked on #18)
 - The user's v89 overlay at Render scale 75 % with Sharp upscaling (Pepper Valley at night, the pickup, low

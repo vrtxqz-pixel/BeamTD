@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v91"
+FP_BUILD = "v92"
 
 function init()
 	villageColorSync()
@@ -408,6 +408,18 @@ function draw()
 					str = str .. "\n" .. string.format("Car lights: %d of %d", p[33], p[32])
 				else
 					str = str .. "\nCar lights: off (" .. (why[p[34]] or "not drawn") .. ")"
+				end
+			end
+			-- Ours (v92): the lit lamps' flares, and the viewport they were drawn through when the engine put the
+			-- 3D picture on the screen with another one than the UI's
+			if FpFlareInfo ~= nil then
+				local n, px, py, pw, ph, ux, uy, uw, uh = FpFlareInfo()
+				if n ~= nil and n > 0 then
+					local line = string.format("Flares: %d", n)
+					if pw ~= nil and uw ~= nil and (px ~= ux or py ~= uy or pw ~= uw or ph ~= uh) then
+						line = line .. string.format(" in the 3D picture's %dx%d at %d,%d (the UI's %dx%d at %d,%d)", pw, ph, px, py, uw, uh, ux, uy)
+					end
+					str = str .. "\n" .. line
 				end
 			end
 		end

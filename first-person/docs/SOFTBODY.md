@@ -135,8 +135,17 @@ Converted cars and BeamNG's data are never kept in git.
   lens's world radius on screen (at least 3 pixels, at most 9 % of the height). The lens is tested in
   the vertex shader against this frame's G-buffer depth (9 taps): a lamp behind a wall, or the car's own
   body seen from behind, shows none. A quarter as strong by day (the engine's light and sky light).
-  Placed with the unjittered view-projection (drawn after the anti-aliasing). Harness: `flare`, `flare
-  off|on|all`; `rh_carlights.py` (glare from in front, none of the headlights' from behind, faint by day).
+  Placed (v92) on the lamp's front glass where the eye sees it (`sb::lensAt`): at car load
+  (`sb::lampLenses`) the glass is the material hit farthest out along the lamp's facing (the car's glass
+  or the lamp's own), its triangles near the lamp split into up to four patches by the way they face; each
+  frame the flare is the patches' centres weighted by the area each shows the eye (a lens round a corner:
+  its back from behind, its side from the side). The converter's centroid, where the light is still cast
+  from, sits 1-4 cm inside the lamp. Drawn with the camera the cars were drawn with, unjittered
+  (`Camera::viewProjStable`, `sbgl::gGbView`; after the anti-aliasing), through the viewport the engine's
+  tonemap pass put the 3D picture on the screen with. Harness: `flare`, `flare off|on|all`, `flare
+  inside|glass` (v91's points or the glass); `rh_carlights.py` (glare from in front, none of the
+  headlights' from behind, faint by day); `rh_flarepos.py` (v92: views from above, the corner and behind,
+  each flare's centre against its lit lens).
 - **The mixer** (`native/sb_audio.h`). The engine plays clips by name with a volume only, so the cars
   bring their own mixer, added to each block `Audio::mixInto` fills on the audio thread (44.1 kHz
   stereo), at the player's sound volume (`Audio::setVolumes`). The Ogg samples are decoded by the

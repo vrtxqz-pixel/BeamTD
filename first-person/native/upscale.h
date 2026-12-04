@@ -265,15 +265,18 @@ inline bool ensureTarget(int w, int h) {
     return true;
 }
 
-// Engine glUseProgram: remember it, and on first sight whether it is the tonemap pass.
+// Engine glUseProgram: remember it, and on first sight whether it is the tonemap pass (v92: with the option
+// off too: the flares take the viewport the tonemap pass draws the picture to the screen with).
 inline void onUseProgram(GLuint p) {
     gS.cur = p;
-    if (!gS.enabled || !p || gS.kinds.get(p) != UNKNOWN) return;
+    if (!p || gS.kinds.get(p) != UNKNOWN) return;
     GLint hdr = glGetUniformLocation(p, "uHdr");
     bool comp = hdr >= 0 && glGetUniformLocation(p, "uBloom") >= 0 && glGetUniformLocation(p, "uExposure") >= 0;
     gS.kinds.set(p, comp ? COMPOSITE : OTHER);
     if (comp) { gS.compProg = p; gS.compHdr = hdr; }
 }
+// The engine's tonemap pass is the program in use (its draw puts the 3D picture on the screen).
+inline bool isTonemap() { return gS.cur && gS.cur == gS.compProg; }
 
 // Engine glLinkProgram: the name may now be another program.
 inline void onLink(GLuint p) {

@@ -91,20 +91,22 @@ int main() {
     // night: the moon (opposite the sun) lights it, dim and blue; stars; the exposure may rise
     dl::compute(set(23, 0, 55), &st);
     CHECK(st.night == 1 && angle(st.light, st.moon) < 0.01f && st.moon.y > 0.5f, "at night the light is the moon, up");
-    CHECK(lum(st.lightColor) < 0.02f && lum(st.lightColor) > 0.002f && st.lightColor.z >= st.lightColor.x, "moonlight: dim, blue (v91: 1/80 of the sun's): %.4f %.4f %.4f",
+    CHECK(lum(st.lightColor) < 2e-5f && lum(st.lightColor) > 0 && st.lightColor.z >= st.lightColor.x, "the night's light: starlight, faint, blue (v92): %.2e %.2e %.2e",
           st.lightColor.x, st.lightColor.y, st.lightColor.z);
-    CHECK(st.stars > 0 && st.expMax > 3.5f && lum(st.ambient) < 0.006f, "night: stars, room for the exposure, a dark sky light (v91): %.4f", lum(st.ambient));
+    CHECK(st.stars > 0 && st.expMax > 3.5f && lum(st.ambient) < 1e-5f, "night: stars, room for the exposure, a black sky light (v92): %.2e", lum(st.ambient));
     // v91: a low Sun height (the slider's 5 degrees) still gets a dark night - the sun at least 20 degrees
     // under at midnight - and its path does not jump where the night side begins (18:00, the horizon)
     dl::State lo;
     dl::compute(set(23, 0, 5), &lo);
-    CHECK(lo.night == 1 && lo.sun.y < -0.3f && lum(lo.ambient) < 0.006f, "Sun height 5: full night at 23:00 (the sun %.1f degrees under)", -asinf(lo.sun.y) * 57.2958f);
+    CHECK(lo.night == 1 && lo.sun.y < -0.3f && lum(lo.ambient) < 1e-5f, "Sun height 5: full night at 23:00 (the sun %.1f degrees under)", -asinf(lo.sun.y) * 57.2958f);
     float jump = 0;
     for (int m = -30; m < 30; ++m)
         jump = fmaxf(jump, angle(dl::sunDir(set(18 + m / 60.0f, 0, 5)), dl::sunDir(set(18 + (m + 1) / 60.0f, 0, 5))));
     CHECK(jump < 0.3f, "Sun height 5: the sun's path continuous at 18:00 (%.3f degrees a minute at most)", jump);
-    V3 atMoon = dl::sky(st, st.moon), nearMoon = dl::sky(st, dl::unit(st.moon + dl::v3(0.3f, 0, 0)));
-    CHECK(lum(atMoon) > 20 * lum(nearMoon), "the moon's disc where the light comes from");
+    // v92: a moonless night, pitch black: no disc where the light comes from, the zenith and the horizon black
+    V3 atMoon = dl::sky(st, st.moon), zenN = dl::sky(st, dl::v3(0, 1, 0)), horN = dl::sky(st, dl::unit(dl::v3(1, 0.05f, 0)));
+    CHECK(lum(atMoon) < 1e-4f && dl::maxc(zenN) < 1e-5f && dl::maxc(horN) < 1e-5f && zenN.z >= zenN.x,
+          "a moonless night: no moon, a blue-black sky (zenith %.1e %.1e %.1e)", zenN.x, zenN.y, zenN.z);
     dl::Settings b2 = set(23, 0, 55, 2);
     dl::State st2;
     dl::compute(b2, &st2);

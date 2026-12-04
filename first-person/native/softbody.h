@@ -214,13 +214,148 @@ struct Def {
     const char (*lampGroupName)[32] = nullptr;
     const LampTrig* lampTrig = nullptr;
     int16_t* lampOf = nullptr;  // owned: each material's lamp, or -1 (null without lamps)
+    struct LensPatch* lens = nullptr;  // owned (v92): each lamp's front glass, kLensPatches each (lampLenses)
 };
 
 inline void defFree(Def& d) {
     free(d.blob);
     free(d.tex);
     free(d.lampOf);
+    free(d.lens);
     d = Def();
+}
+
+// ---- the lamps' front glass (v92) ----
+// The converter puts each lamp at the area-weighted centroid of its material's triangles, 1-4 cm behind
+// the glass the camera sees in BeamNG's cars (the outer lens is often another lamp layer, glass itself), so
+// seen from above a flare there sat over its lens. The flares belong on that glass, where the camera sees
+// it: the front glass is the material hit farthest out from the lamp's point along its facing within
+// kLensReach (the car's glass or the lamp's own; none: the lamp's own), its triangles near the lamp split
+// into up to kLensPatches patches by the way they face (a lens wrapping round a corner shows its back from
+// behind, its side from the side). Kept like a vertex in the lamp's frame (as LampDef::c and dir), each
+// frame the flare is the patches' centres weighted by the area each shows the eye (lensAt).
+const float kLensReach = 0.1f;
+const int kLensPatches = 4;
+struct LensPatch { float c[3], dir[3], area; };  // area 0: unused
+// A vertex bound to three nodes (p = n0 + c0 e1 + c1 e2 + c2 e3), at rest; false on the wheels' pseudo-nodes.
+inline bool restAt(const Def& d, const uint16_t* n, const float* c, V3* p, V3* frame = nullptr) {
+    if (n[0] >= d.nNodes || n[1] >= d.nNodes || n[2] >= d.nNodes) return false;
+    const float *q0 = d.nodes[n[0]].pos, *q1 = d.nodes[n[1]].pos, *q2 = d.nodes[n[2]].pos;
+    const V3 a = v3(q0[0], q0[1], q0[2]), e1 = v3(q1[0], q1[1], q1[2]) - a, e2 = v3(q2[0], q2[1], q2[2]) - a;
+    const V3 cr = cross(e1, e2);
+    const float l = len(cr);
+    const V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : v3(0, 0, 0);
+    *p = a + e1 * c[0] + e2 * c[1] + e3 * c[2];
+    if (frame) frame[0] = e1, frame[1] = e2, frame[2] = e3;
+    return true;
+}
+// The ray p + t f against triangle a b c, either face: t, or -1 when it misses.
+inline float rayTri(V3 p, V3 f, V3 a, V3 b, V3 c) {
+    const V3 e1 = b - a, e2 = c - a, h = cross(f, e2);
+    const float det = dot(e1, h);
+    if (fabsf(det) < 1e-12f) return -1;
+    const float inv = 1.0f / det;
+    const V3 s = p - a;
+    const float u = dot(s, h) * inv;
+    if (u < 0 || u > 1) return -1;
+    const V3 q = cross(s, e1);
+    const float v = dot(f, q) * inv;
+    if (v < 0 || u + v > 1) return -1;
+    return dot(e2, q) * inv;
+}
+inline bool lampLenses(Def& d) {
+    if (!d.nLamp) return true;
+    d.lens = (LensPatch*)calloc((size_t)d.nLamp * kLensPatches, sizeof(LensPatch));
+    V3* rest = (V3*)malloc(sizeof(V3) * (size_t)d.nVert);
+    uint8_t* bound = (uint8_t*)malloc((size_t)d.nVert);
+    if (!d.lens || !rest || !bound) { free(rest); free(bound); return false; }
+    for (int i = 0; i < d.nVert; ++i) bound[i] = restAt(d, d.verts[i].n, d.verts[i].c, &rest[i]);
+    for (int l = 0; l < d.nLamp; ++l) {
+        const LampDef& L = d.lamps[l];
+        LensPatch* P = d.lens + (size_t)l * kLensPatches;
+        V3 p, fr[3];
+        if (!restAt(d, L.n, L.c, &p, fr)) continue;
+        const float* q0 = d.nodes[L.n[0]].pos;
+        const V3 a = v3(q0[0], q0[1], q0[2]);
+        const V3 D = fr[0] * L.dir[0] + fr[1] * L.dir[1] + fr[2] * L.dir[2];
+        const V3 r0 = cross(fr[1], fr[2]), r1 = cross(fr[2], fr[0]), r2 = cross(fr[0], fr[1]);  // the frame's inverse x det
+        const float dl = len(D), det = dot(fr[0], r0);
+        if (dl < 1e-9f || fabsf(det) < 1e-12f) continue;
+        const V3 f = D * (1.0f / dl);
+        // the front glass: the material hit farthest out along the facing (else the lamp's own); the lamp's size
+        float hit = -1, size = 0;
+        uint32_t glass = L.mat;
+        for (int s = 0; s < d.nSub; ++s) {
+            const SubMesh& sm = d.subs[s];
+            const bool own = sm.mat == L.mat;
+            if (sm.wheel != 0xFFFFFFFFu || !(own || (d.mats[sm.mat].flags & MAT_GLASS))) continue;
+            for (uint32_t k = sm.first; k < sm.first + sm.count; k += 3) {
+                const uint32_t i0 = d.idx[k], i1 = d.idx[k + 1], i2 = d.idx[k + 2];
+                if (!bound[i0] || !bound[i1] || !bound[i2]) continue;
+                if (own) size = fmaxf(size, fmaxf(len(rest[i0] - p), fmaxf(len(rest[i1] - p), len(rest[i2] - p))));
+                const float t = rayTri(p, f, rest[i0], rest[i1], rest[i2]);
+                if (t >= 0 && t <= kLensReach && t > hit) hit = t, glass = sm.mat;
+            }
+        }
+        // its triangles within the lamp's size (+5 cm) of its point, each facing out (along the facing)
+        auto each = [&](auto&& fn) {
+            for (int s = 0; s < d.nSub; ++s) {
+                const SubMesh& sm = d.subs[s];
+                if (sm.wheel != 0xFFFFFFFFu || sm.mat != glass) continue;
+                for (uint32_t k = sm.first; k < sm.first + sm.count; k += 3) {
+                    const uint32_t i0 = d.idx[k], i1 = d.idx[k + 1], i2 = d.idx[k + 2];
+                    if (!bound[i0] || !bound[i1] || !bound[i2]) continue;
+                    const V3 ctr = (rest[i0] + rest[i1] + rest[i2]) * (1.0f / 3.0f), cr = cross(rest[i1] - rest[i0], rest[i2] - rest[i0]);
+                    const float ar = 0.5f * len(cr);
+                    if (ar < 1e-10f || len(ctr - p) > size + 0.05f) continue;
+                    fn(ctr, dot(cr, f) < 0 ? cr * (-0.5f / ar) : cr * (0.5f / ar), ar);
+                }
+            }
+        };
+        // patches by the way the triangles face: the mean, then the farthest from those already taken while
+        // over 15 degrees off, four rounds of k-means
+        V3 anchor[kLensPatches], sumN = v3(0, 0, 0);
+        each([&](V3, V3 n, float ar) { sumN = sumN + n * ar; });
+        if (len(sumN) < 1e-12f) continue;
+        anchor[0] = unit(sumN);
+        int na = 1;
+        while (na < kLensPatches) {
+            float worst = 0.966f;
+            V3 far = v3(0, 0, 0);
+            each([&](V3, V3 n, float) {
+                float best = -1;
+                for (int k = 0; k < na; ++k) best = fmaxf(best, dot(n, anchor[k]));
+                if (best < worst) worst = best, far = n;
+            });
+            if (len(far) < 0.5f) break;
+            anchor[na++] = far;
+        }
+        V3 sc[kLensPatches], sn[kLensPatches];
+        float sa[kLensPatches];
+        for (int round = 0; round < 4; ++round) {
+            for (int k = 0; k < na; ++k) sc[k] = sn[k] = v3(0, 0, 0), sa[k] = 0;
+            each([&](V3 ctr, V3 n, float ar) {
+                int b = 0;
+                for (int k = 1; k < na; ++k) if (dot(n, anchor[k]) > dot(n, anchor[b])) b = k;
+                sc[b] = sc[b] + ctr * ar, sn[b] = sn[b] + n * ar, sa[b] += ar;
+            });
+            for (int k = 0; k < na; ++k) if (sa[k] > 0 && len(sn[k]) > 1e-12f) anchor[k] = unit(sn[k]);
+        }
+        float total = 0;
+        for (int k = 0; k < na; ++k) total += sa[k];
+        int np = 0;
+        for (int k = 0; k < na; ++k) {
+            if (!(sa[k] > 0.03f * total) || len(sn[k]) < 1e-12f) continue;  // a sliver: left out
+            const V3 c = sc[k] * (1.0f / sa[k]) - a, n = unit(sn[k]);
+            LensPatch& o = P[np++];
+            o.c[0] = dot(r0, c) / det; o.c[1] = dot(r1, c) / det; o.c[2] = dot(r2, c) / det;
+            o.dir[0] = dot(r0, n) / det; o.dir[1] = dot(r1, n) / det; o.dir[2] = dot(r2, n) / det;
+            o.area = sa[k];
+        }
+    }
+    free(rest);
+    free(bound);
+    return true;
 }
 
 struct Reader {
@@ -466,6 +601,7 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
         for (int i = 0; i < d.nMat; ++i) d.lampOf[i] = -1;
         for (uint32_t i = 0; i < nl; ++i) d.lampOf[d.lamps[i].mat] = (int16_t)i;
         d.nLamp = (int)nl; d.nLampGroup = (int)ng; d.nLampTrig = (int)nt;
+        if (!lampLenses(d)) return fail("out of memory");
     }
     return true;
 }
@@ -2263,6 +2399,30 @@ inline V3 lampAt(const Car& c, const LampDef& L, V3* dir) {
     V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : v3(0, 0, 0);
     if (dir) *dir = unit(e1 * L.dir[0] + e2 * L.dir[1] + e3 * L.dir[2]);
     return a + e1 * L.c[0] + e2 * L.c[1] + e3 * L.c[2];
+}
+// Lamp l's flare point (v92): the centre of its front glass as the eye sees it, its patches each weighted by
+// the area it shows the eye (by area alone when none faces it); without patches the lamp's own point.
+// seen: that area (m2; 0 when none faces the eye), for flares shared by lamps of a kind.
+inline V3 lensAt(const Car& c, int l, V3 eye, float* seen = nullptr) {
+    const Def& d = *c.d;
+    const LampDef& L = d.lamps[l];
+    const LensPatch* P = d.lens ? d.lens + (size_t)l * kLensPatches : nullptr;
+    if (seen) *seen = 0;
+    if (!P || !(P[0].area > 0)) return lampAt(c, L, nullptr);
+    const V3 a = nodeP(c, L.n[0]), e1 = nodeP(c, L.n[1]) - a, e2 = nodeP(c, L.n[2]) - a, cr = cross(e1, e2);
+    const float cl = len(cr);
+    const V3 e3 = cl > 1e-9f ? cr * (1.0f / sqrtf(cl)) : v3(0, 0, 0);
+    V3 vis = v3(0, 0, 0), all = v3(0, 0, 0);
+    float ws = 0, wa = 0;
+    for (int k = 0; k < kLensPatches && P[k].area > 0; ++k) {
+        const V3 q = a + e1 * P[k].c[0] + e2 * P[k].c[1] + e3 * P[k].c[2];
+        const V3 n = unit(e1 * P[k].dir[0] + e2 * P[k].dir[1] + e3 * P[k].dir[2]);
+        const float w = P[k].area * fmaxf(0.0f, dot(n, unit(eye - q)));
+        vis = vis + q * w, ws += w;
+        all = all + q * P[k].area, wa += P[k].area;
+    }
+    if (seen) *seen = ws;
+    return ws > 1e-9f ? vis * (1.0f / ws) : all * (1.0f / wa);
 }
 
 // Every frame after step(): piece poses, re-voxelized pieces (dirty), wheel poses, deform groups.
