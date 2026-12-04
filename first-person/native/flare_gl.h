@@ -85,6 +85,7 @@ int gForced;    // ... facing away but drawn by "flare all"
 int gWhy;       // 0 drawn or none to draw, 1 no program, 2 no G-buffer this frame
 float gGain;    // the day / night gain last used
 float gNdc[6];  // the harness: flare 0 on screen by gGbVp, the engine's m0 (gGbStable) and gGbView
+float gNdcAll[2 * kMax];  // the harness (v92): every flare on screen by gGbVp, the picture's own matrix
 GLint gVpPic[4], gVpUi[4];  // the overlay: the viewport the flares were drawn through (the 3D picture's), the UI's
 bool gVpKnown;  // the 3D picture's viewport was seen this frame (else the UI's is used)
 unsigned gAt = ~0u;  // the frame last drawn
@@ -129,18 +130,21 @@ inline float gainOf(const float* env) {
 inline void draw(unsigned frame, const float* env, const GLint* picVp) {
     gN = gFacing = gForced = gWhy = 0;
     if (gOff) return;
+    // the camera the cars were drawn with, without its anti-aliasing jitter (sbgl::gGbView): the flares are
+    // drawn after the anti-aliasing, so they would otherwise shift by up to a pixel every frame (the depth
+    // taps 2 pixels apart do not mind the jitter). The eye: the point it sends to w = 0 (the inverse's third
+    // column); each flare sits on its lens's glass as seen from there (v92, sb::lensAt).
+    float inv[16];
+    const float* m = sbgl::gGbView;
+    const bool eyeOk = clgl::inverse4(m, inv) && fabsf(inv[11]) >= 1e-12f;
+    const Vec3 eyeV = eyeOk ? Vec3{inv[8] / inv[11], inv[9] / inv[11], inv[10] / inv[11]} : Vec3{0, 0, 0};
     sbg::LampFlare f[kMax];
     int n = 0;
-    for (int i = 0; i < sbg::kMaxCars && n < kMax; ++i) n += sbg::lampFlares(i, f + n, kMax - n);
+    for (int i = 0; i < sbg::kMaxCars && n < kMax; ++i) n += sbg::lampFlares(i, f + n, kMax - n, eyeOk ? &eyeV : nullptr);
     gN = n;
     if (!n) return;
     if (gTried && gOk && !glIsProgram(gProg)) forget();
     if (!ready()) { gWhy = 1; return; }
-    float inv[16];
-    // the camera the cars were drawn with, without its anti-aliasing jitter (sbgl::gGbView): the flares are
-    // drawn after the anti-aliasing, so they would otherwise shift by up to a pixel every frame (the depth
-    // taps 2 pixels apart do not mind the jitter)
-    const float* m = sbgl::gGbView;
     // the harness: the first flare's place on screen by the drawing's matrix, the engine's m0 and this one
     {
         const float* ms[3] = {sbgl::gGbVp, sbgl::gGbStable, m};
@@ -152,12 +156,18 @@ inline void draw(unsigned frame, const float* env, const GLint* picVp) {
             gNdc[2 * k] = w > 1e-6f ? x / w : 0;
             gNdc[2 * k + 1] = w > 1e-6f ? y / w : 0;
         }
+        const float* q = sbgl::gGbVp;
+        for (int k = 0; k < n; ++k) {
+            const float x = q[0] * f[k].at.x + q[4] * f[k].at.y + q[8] * f[k].at.z + q[12];
+            const float y = q[1] * f[k].at.x + q[5] * f[k].at.y + q[9] * f[k].at.z + q[13];
+            const float w = q[3] * f[k].at.x + q[7] * f[k].at.y + q[11] * f[k].at.z + q[15];
+            gNdcAll[2 * k] = w > 1e-6f ? x / w : 9;
+            gNdcAll[2 * k + 1] = w > 1e-6f ? y / w : 9;
+        }
     }
-    if (sbgl::gGbFrame != frame || !sbgl::gGbDepth || !glIsTexture(sbgl::gGbDepth) || !clgl::inverse4(m, inv) ||
-        fabsf(inv[11]) < 1e-12f) { gWhy = 2; return; }
-    // the eye: the point the view-projection sends to w = 0 (the inverse's third column); the depth's
-    // clip w: z = a w + b along the view (its third row a multiple of the fourth, plus b)
-    const float eye[3] = {inv[8] / inv[11], inv[9] / inv[11], inv[10] / inv[11]};
+    if (sbgl::gGbFrame != frame || !sbgl::gGbDepth || !glIsTexture(sbgl::gGbDepth) || !eyeOk) { gWhy = 2; return; }
+    // the depth's clip w: z = a w + b along the view (its third row a multiple of the fourth, plus b)
+    const float eye[3] = {eyeV.x, eyeV.y, eyeV.z};
     const float r3l = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
     if (r3l < 1e-12f) { gWhy = 2; return; }
     const float a = (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / r3l, b = m[14] - a * m[15];

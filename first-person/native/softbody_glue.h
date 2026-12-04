@@ -663,6 +663,7 @@ inline void newEngine() {
 // each lamp's level and the light it casts: headlights and reverse lamps while lit, tail lamps dim with
 // the lights and bright braking, indicators only while their own signal is lit (not as marker lamps).
 const float kTailBlink = 0.6f;  // lampCast of a tail lamp blinking as its side's indicator (not braking)
+bool gFlareInside;  // the harness's "flare inside": v91's flare points (the lamps' centroids), to compare
 inline void lampsFrame() {
     const bool blink = blinkOn();
     for (int i = 0; i < kMaxCars; ++i) {
@@ -777,13 +778,14 @@ inline int lampLights(int i, LampLight* out, int maxn) {
         }
     return n;
 }
-// The flares car i's lit lamps show the camera (v91, native/flare_gl.h): each lamp's lens point and the way
-// its lens faces, its light's colour, and how wide (m) and strongly it glares by kind: headlights most (high
+// The flares car i's lit lamps show the camera (v91, native/flare_gl.h): each lamp on its front glass as the
+// eye sees it (v92, sb::lensAt; null eye: the lamp's own point, where its light is still cast from) and the
+// way its lens faces, its light's colour, and how wide (m) and strongly it glares by kind: headlights most (high
 // beam more), braking tail lamps, reverse lamps and lit indicators less, tail lamps lit with the lights a
 // little; indicators lit only as markers none. Lamps of a kind within 0.15 m share one (the pickup's
-// headlights are two lamp layers 1.6 cm apart). At most maxn, headlights first.
-struct LampFlare { Vec3 at, dir, colour; float radius, strength; uint8_t kind; };
-inline int lampFlares(int i, LampFlare* out, int maxn) {
+// headlights are two lamp layers 1.6 cm apart, its tail lamps two sections). At most maxn, headlights first.
+struct LampFlare { Vec3 at, dir, colour; float radius, strength, seen; uint8_t kind; };  // seen: lensAt's area
+inline int lampFlares(int i, LampFlare* out, int maxn, const Vec3* eye) {
     if (!hasLamps(i)) return 0;
     const Slot& s = gCars[i];
     const sb::Car& c = s.car;
@@ -797,11 +799,22 @@ inline int lampFlares(int i, LampFlare* out, int maxn) {
             if (L.kind != order[pass] || s.lampLevel[l] <= 0) continue;
             if (L.kind == sb::LAMP_SIGNAL && cast <= 0) continue;
             sb::V3 dir, p = sb::lampAt(c, L, &dir);
-            bool dup = false;
-            for (int k = 0; k < n && !dup; ++k)
-                dup = out[k].kind == L.kind && sb::len(sb::v3(out[k].at.x, out[k].at.y, out[k].at.z) - p) < 0.15f;
-            if (dup) continue;
+            float seen = 0;
+            if (eye && !gFlareInside) p = sb::lensAt(c, l, sb::v3(eye->x, eye->y, eye->z), &seen);  // v92: on its front glass
+            int dup = -1;
+            for (int k = 0; k < n && dup < 0; ++k)
+                if (out[k].kind == L.kind && sb::len(sb::v3(out[k].at.x, out[k].at.y, out[k].at.z) - p) < 0.15f) dup = k;
+            if (dup >= 0) {
+                // v92: one flare for lamps of a kind this close (a tail lamp's two sections), at their glass's
+                // centre as the eye sees it, each by the area it shows (v91 kept the first lamp's point)
+                LampFlare& o = out[dup];
+                const float w = fmaxf(seen, 1e-7f), t = eye && !gFlareInside ? w / (o.seen + w) : 0.0f;
+                o.at = Vec3{o.at.x + (p.x - o.at.x) * t, o.at.y + (p.y - o.at.y) * t, o.at.z + (p.z - o.at.z) * t};
+                o.seen += w;
+                continue;
+            }
             LampFlare f;
+            f.seen = fmaxf(seen, 1e-7f);
             f.kind = L.kind;
             if (L.kind == sb::LAMP_HEAD) {
                 const bool high = s.lampBeams == 2;

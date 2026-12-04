@@ -3730,13 +3730,19 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
         if (!strcmp(a, "off")) flgl::gOff = true;
         else if (!strcmp(a, "on")) flgl::gOff = flgl::gAll = false;
         else if (!strcmp(a, "all")) flgl::gOff = false, flgl::gAll = true;
-        static char out[320];
-        snprintf(out, sizeof out, "flare n %d facing %d why %d gain %.2f drawn %d program %d off %d all %d forced %d"
+        else if (!strcmp(a, "inside")) sbg::gFlareInside = true;   // v92: v91's points, inside the lamps
+        else if (!strcmp(a, "glass")) sbg::gFlareInside = false;   // v92: on the front glass (the default)
+        static char out[640];
+        int at = snprintf(out, sizeof out, "flare n %d facing %d why %d gain %.2f drawn %d program %d off %d all %d forced %d"
                  " ndc vp %.4f %.4f m0 %.4f %.4f view %.4f %.4f picture %d %d %d %d known %d ui %d %d %d %d", flgl::gN, flgl::gFacing,
                  flgl::gWhy, flgl::gGain, gSwaps - flgl::gAt <= 2u ? 1 : 0, flgl::gOk ? 1 : 0, flgl::gOff ? 1 : 0, flgl::gAll ? 1 : 0,
                  flgl::gForced, flgl::gNdc[0], flgl::gNdc[1], flgl::gNdc[2], flgl::gNdc[3], flgl::gNdc[4], flgl::gNdc[5],
                  flgl::gVpPic[0], flgl::gVpPic[1], flgl::gVpPic[2], flgl::gVpPic[3], flgl::gVpKnown ? 1 : 0,
                  flgl::gVpUi[0], flgl::gVpUi[1], flgl::gVpUi[2], flgl::gVpUi[3]);
+        // v92: every flare's place on screen (the picture's matrix), for tools/harness/rh_flarepos.py
+        if (at > 0 && at < (int)sizeof out) at += snprintf(out + at, sizeof out - at, " at");
+        for (int k = 0; k < flgl::gN && k < flgl::kMax && at > 0 && at < (int)sizeof out; ++k)
+            at += snprintf(out + at, sizeof out - at, " %.4f %.4f", flgl::gNdcAll[2 * k], flgl::gNdcAll[2 * k + 1]);
         return out;
     }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
