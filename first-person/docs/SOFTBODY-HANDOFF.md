@@ -36,9 +36,9 @@
   reflector; broken glass drawn as before.
   `tools/harness/rh_carlook.py`: 13 views (day, night lamps, inside); before/after sheets in the skill ZIP's
   `logs/first-person/v93/evidence/`.
-- Flares: TBD-FLARE
-- Tests: TBD-SUITE
-- APK: TBD-APK
+- Flares: rh_flarepos at 2400 x 1080 on foot: Barrel distortion on, the flares within 1-4 px of the lit lens (v91's points 4-10 px); off, within 0.5-2.7 px (v91's 3-10 px); no box round them. The driving-camera views could not be measured: the chase camera leaves the lamps under the HUD at the bottom of the frame.
+- Tests: the full suite 372 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves classes.dex aside; v92: 361), 18 min on 2 vCPUs; new in it: test_barrel and rh_repair.py (the Covet on Grid Map: repaired clear of the wall, drives away, recovered upright); test_softbody on all three v93 cars; test_softbody_gl. Log: `logs/first-person/v93/make-test.txt`.
+- APK: `Breakdown-zylxdev-FirstPerson-v93.apk`: 258,559,958 bytes, sha256 `4a212361122d18a2bffb2a1e7b52ce8803b1d2d3954db044a87b61bb94417b95`, same certificate (7e519bac...92dccb), v1 + v2 signatures and zipalign verified; against v92 only the four native libraries, `hud.lua` and the three re-converted cars change; packaged like v92 (base88 APK, the v93 cars, the v88 maps); not phone-tested.
 - Next: the user's phone test (FPS overlay by day and at night, outside and in the inside view; a crash into a
   wall then repair; a pole at speed; the night flares with barrel distortion on). The 60-70 FPS goal on the
   Adreno 740 at 2400 x 1080 is not measured: no device here.
