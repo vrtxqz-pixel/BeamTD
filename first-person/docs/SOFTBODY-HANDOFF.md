@@ -1,4 +1,34 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93 and v94 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94 and v95 below)
+
+## v95: rain, fog, wet ground and puddles, drops on the screen, the wheel's pace, more reflections (draft release FIRSTPERSON_BETA95, draft PR stacked on #22)
+- The user's asks after v94 ("Actually so great!"): the steering wheel spins too fast; the car body and glass
+  reflect more; fog and rain, the ground wet and a bit reflective, reflective puddles with rain splashes, less
+  grip when wet, the rain as cheap as possible; realistic rain drops on the screen (their reference picture
+  is in the skill ZIP's `references/v95-wip/user-rain-reference.jpg`).
+- Pause > Sky (now SKY & WEATHER) has **Rain** and **Fog** sliders (`assets/ui/sky.lua`, `options.fp.weather.*`,
+  `FpSetWeather`); the weather works with Custom sky on or off. docs/SKY.md; the detail in docs/BEAMNG-MAP.md
+  "v95: rain and fog" (`native/weather.h`, `native/rain_gl.h`).
+- From the WIP (`FIRSTPERSON_BETA95_WIP`), checked in the engine and changed where the pictures said so:
+  the drop program did not link (a uniform's precision differed between its shaders: on Mesa, and by the
+  spec on any GPU); the puddles were white blobs (reflectivity 0.3 at first, now dark water at 0.08 that
+  mirrors at a glance) and the wet ground a white haze (shininess 0.57 against the bright overcast: now 0.3,
+  its albedo 45 %); the drops were hard-edged bubbles (now soft blurred blobs as in the reference); a parked
+  car left a jagged dry patch (the ground now counts only cover 1.8-2.4 m or more over it; moving cars are
+  not in the cover map); `test_daylight` / `test_daylight_gl` did not compile (the WIP's `dl::lum`).
+- New since the WIP: the drops' picture comes from the barrel pass's input before it draws when Barrel
+  distortion is on (no mid-frame copy of the screen, a flush on a tiled GPU), else a copy every other frame;
+  the inside view clears the lens and keeps streaks out of the cab; the overcast sky has cloud lumps (CPU
+  and GPU alike); the cover map is redrawn every 6 m or second instead of 2 m or 0.2 s; a car under a roof
+  gets dry grip; the rain is its own GPU part (the FPS overlay's "GPU rest ... rain"; `gpu programs` adds the
+  rain's row and the frame); the `sbgl::gSsrSeen` fix (it could stay on with Ray tracing off).
+- The steering wheel (WIP): drawn at most 720 deg/s (the touch steering's full lock in 0.25 s spun the Covet's
+  wheel 540 deg in 0.25 s); the front wheels steer as before. More reflection (WIP): paint 0.05 -> 0.1, outside
+  glass 0.3 -> 0.42 and more coverage; on BeamNG maps with Ray tracing the lower body keeps most of its road
+  reflection. Glass breakage, strength, sounds and collision unchanged.
+- `tools/harness/rh_rain.py` (new, in the suite after rh_inside): Grid Map (barrel on) and Pepper Valley (barrel
+  off) and the Test level. SUITE_RESULTS
+- Nothing is phone-tested. The 60-70 FPS goal on the Adreno 740 at 2400 x 1080 is not measured; ask for the
+  FPS overlay with Rain 100 % and Fog 100 %.
 
 ## v94: crashes, the dashboard, reflections on BeamNG maps, the GPU's rest (draft release FIRSTPERSON_BETA94, draft PR stacked on #21)
 - The user's v93 phone test: "The reflection only works in test map and the performance is terrible, sometimes i

@@ -17,7 +17,7 @@ using dl::V3;
 static const float kDeg = 3.14159265f / 180.0f;
 static float angle(V3 a, V3 b) { return acosf(dl::clampf(dl::dot(dl::unit(a), dl::unit(b)), -1, 1)) / kDeg; }
 static bool finite3(V3 v) { return isfinite(v.x) && isfinite(v.y) && isfinite(v.z); }
-static float lum(V3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+using dl::lum;  // v95: the model's own (daylight.h), the same weights
 static dl::Settings set(float hours, float heading, float height, float bright = 1) {
     dl::Settings s;
     s.on = true, s.hours = hours, s.heading = heading, s.height = height, s.bright = bright;
@@ -121,6 +121,31 @@ int main() {
         a = b;
     }
     CHECK(worst < 0.05f, "a minute at dusk changes the light by %.3f at most", worst);
+
+    // v95: the weather's overcast. 0 leaves the clear sky exactly as it was; 0.8 hides the sun's disc and dims its
+    // light to 36 %; 1 (full rain) is a grey cloud deck, its sky light and fog grey too
+    {
+        dl::Settings c0 = set(10, 0, 55), c8 = c0, c1 = c0;
+        c8.overcast = 0.8f;
+        c1.overcast = 1.0f;
+        dl::State s0, s8, s1, sc;
+        dl::compute(c0, &s0);
+        dl::compute(c8, &s8);
+        dl::compute(c1, &s1);
+        dl::Settings cc = c0;
+        cc.overcast = 0;
+        dl::compute(cc, &sc);
+        const V3 dirs[3] = {dl::v3(0, 1, 0), dirOf(40, 10), s0.light};
+        float same = 0;
+        for (const V3& d : dirs) same = fmaxf(same, dl::maxc(dl::sky(s0, d) - dl::sky(sc, d)) + dl::maxc(dl::sky(sc, d) - dl::sky(s0, d)));
+        CHECK(same == 0 && s0.overcast == 0 && lum(s0.lightColor) == lum(sc.lightColor), "overcast 0: the clear sky and light unchanged");
+        CHECK(fabsf(lum(s8.lightColor) - 0.36f * lum(s0.lightColor)) < 1e-4f * (1 + lum(s0.lightColor)), "overcast 0.8: the sun's light at 36 %%");
+        const V3 sunAt = dl::sky(s8, s0.light), sun0 = dl::sky(s0, s0.light);
+        CHECK(lum(sunAt) < 0.3f * lum(sun0), "overcast 0.8: the sun's disc hidden (%.2f of clear)", lum(sunAt) / fmaxf(1e-6f, lum(sun0)));
+        const V3 zen = dl::sky(s1, dl::v3(0, 1, 0)), hor = dl::sky(s1, dirOf(40, 5));
+        CHECK(zen.z < 1.1f * zen.x && hor.z < 1.1f * hor.x && s1.fog.z < 1.1f * s1.fog.x && s1.ambient.z < 1.1f * s1.ambient.x,
+              "overcast 1: a grey sky (zenith %.3f %.3f %.3f), grey sky light and fog", zen.x, zen.y, zen.z);
+    }
 
     // cubemap faces in GL order: their centres the axes, the edges they share the same directions
     const V3 axes[6] = {dl::v3(1, 0, 0), dl::v3(-1, 0, 0), dl::v3(0, 1, 0), dl::v3(0, -1, 0), dl::v3(0, 0, 1), dl::v3(0, 0, -1)};

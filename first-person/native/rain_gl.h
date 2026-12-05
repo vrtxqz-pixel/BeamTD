@@ -1,5 +1,5 @@
 // Rain (v95), over a BeamNG map or a Teardown level, as cheap as it can be: no particle is moved on the CPU.
-// - The cover map: once the eye moves 2 m or every 0.2 s, the highest thing over each point within 32 m of
+// - The cover map: once the eye moves 6 m or every second, the highest thing over each point within 32 m of
 //   the eye (the map's terrain and meshes, the cars), drawn from straight above into a 256 x 256 depth texture
 //   (the shadow maps' own casters, fp_shim.cpp). The map's G-buffer pass reads it (weather.h wxOpen: dry under
 //   a roof, a canopy, a car), the rain stops on it and splashes there.
@@ -43,13 +43,30 @@ unsigned gFrame = ~0u;
 double gLast = -1;
 float gEye[3], gCamV[3];
 bool gHaveEye;
+// the harness (fp_shim.cpp "rain pin / show"): the ground's wetness and puddles pinned (< 0: as the rain makes
+// them), and the streaks and the drops on the lens drawn or not
+float gPinWet = -1, gPinPuddles = -1;
+bool gShowStreaks = true, gShowDrops = true;
+int gCovered;  // the last frame's eye: 0 open to the rain, 1 under a roof, 2 inside the car (no lens to wet)
+// the drops' picture: where this frame's came from (1 the barrel pass's input before it drew, 2 a copy of the
+// finished frame, 0 none) and the frame it was made in
+int gPicSrc;
+unsigned gPicFrame = ~0u;
+GLuint gCopyProg, gSampler;
+GLint gCopyLoc = -1;
+GLuint gBarrelTexProg;
+GLint gBarrelTexLoc = -1;
 
 inline void forget() {
     gCoverTex = gCoverFbo = gProg = gDropProg = gVao = gPicTex = gPicFbo = 0;
+    gCopyProg = gSampler = 0;
+    gCopyLoc = -1;
+    gBarrelTexProg = 0;
+    gBarrelTexLoc = -1;
     gPicW = gPicH = 0;
     gTried = gOk = gCoverFailed = gPicFailed = false;
     gDepth = 0;
-    gFrame = ~0u;
+    gFrame = gPicFrame = ~0u;
     wx::g.coverOn = false;
     wx::g.coverTex = 0;
 }
@@ -63,6 +80,8 @@ inline void step(int loads) {
     const bool fresh = loads != gSeenLoads;  // a level just loaded: as wet as the rain makes it, at once
     gSeenLoads = loads;
     wx::step(wx::g, dt, fresh);
+    if (gPinWet >= 0) wx::g.wet = gPinWet;
+    if (gPinPuddles >= 0) wx::g.puddles = gPinPuddles;
     wx::g.time = fmod(now, 3600.0);
 }
 
@@ -123,8 +142,10 @@ inline void cover(const float* stable, void (*casters)(const float* vp, const fl
     const float texel = 2 * kCoverHalf / kCoverRes;
     const float cx = floorf(eye[0] / texel + 0.5f) * texel, cz = floorf(eye[2] / texel + 0.5f) * texel;
     const double now = nowSec();
-    const bool moved = fabsf(cx - gCoverCx) > 2 || fabsf(cz - gCoverCz) > 2 || fabsf(eye[1] - gCoverEyeY) > 3;
-    if (s.coverOn && !moved && now - gCoverAt < 0.2) return;
+    // Only the map and the cars standing still are in it (a moving car keeps no ground dry): redrawn once the eye
+    // is 6 m off its centre (the streaks, within kR = 15 m, stay inside its 32 m) or every second (a car stopping)
+    const bool moved = fabsf(cx - gCoverCx) > 6 || fabsf(cz - gCoverCz) > 6 || fabsf(eye[1] - gCoverEyeY) > 4;
+    if (s.coverOn && !moved && now - gCoverAt < 1.0) return;
     if (!coverEnsure()) {
         s.coverOn = false;
         return;
@@ -231,6 +252,7 @@ uniform vec2 uCoverZ;   // its depth's range (m), 1 when there is one
 uniform vec4 uDrop;     // the drops' fall (m/s), the wind's x, z (m/s), the time (s)
 uniform vec3 uCam;      // the camera's velocity (m/s)
 uniform float uBarrel;  // the engine's barrel distortion this frame (< 0: none)
+uniform float uClear;   // m: no rain this near the eye (the inside view: none in the cab, the car moving or not)
 out vec2 vQ;
 out float vA;
 flat out float vSplash;
@@ -274,6 +296,7 @@ void main() {
     float hd = length(rel);
     if (hd > kR) return;
     vec3 p = vec3(uEye.x + rel.x, mod(r.z * kH - sp * t - (uEye.y - kBelow), kH) + uEye.y - kBelow, uEye.z + rel.y);
+    if (distance(p, uEye) < uClear) return;
     float surf = coverY(p.xz);
     if (p.y < surf) {
         // under the surface it fell on: a splash there for its first 0.12 s, within 12 m
@@ -284,7 +307,7 @@ void main() {
         vec4 clip = uVp * vec4(s, 1.0);
         if (clip.w < 0.2 || hidden(clip)) return;
         float f = age / 0.12;
-        float rad = max((0.04 + 0.1 * f) * uView.z / clip.w * 0.5 * uView.y, 1.5);
+        float rad = max((0.02 + 0.05 * f) * uView.z / clip.w * 0.5 * uView.y, 1.5);  // a drop's crown: 2-7 cm
         vec2 q = clip.xy / clip.w;
         if (uBarrel >= 0.0) q = unbarrel(q, uBarrel);
         gl_Position = vec4(q + c * vec2(rad, rad * 0.55) * 2.0 / uView.xy, 0.0, 1.0);
@@ -308,7 +331,7 @@ void main() {
     vec2 ax = st - sh;
     float al = length(ax);
     vec2 dir = al > 1e-3 ? ax / al : vec2(0.0, 1.0);
-    float wpx = clamp(9.0 / ch.w, 0.7, 2.2);
+    float wpx = clamp(9.0 / ch.w, 0.7, 2.2) * max(1.0, uView.y / 540.0);  // as thick on a 1080-line phone as at 540
     vec2 q = (c.y < 0.0 ? sh : st) + vec2(-dir.y, dir.x) * (c.x * wpx);
     gl_Position = vec4(q * 2.0 / uView.xy, 0.0, 1.0);
     vA = uView.w * (1.0 - smoothstep(0.55 * kR, kR, hd)) * smoothstep(0.6, 1.8, ch.w);
@@ -355,21 +378,24 @@ precision mediump float;
 in vec2 vP;
 flat in vec4 vD;
 uniform sampler2D uPic;  // the frame so far, a quarter of its size
-uniform vec2 uAspect;
+uniform highp vec2 uAspect;  // highp as in the vertex shader: a uniform's precision must match across stages
 layout(location=0) out vec4 o;
 void main() {
     float r2 = dot(vP, vP);
     if (r2 >= 1.0) discard;
     float r = sqrt(r2);
-    // a drop on the lens is a little fisheye: what is round it, upside down and squeezed into it, out of focus
-    vec2 off = -vP * vD.z * vec2(1.0 / uAspect.x, 1.0) * 3.2;
-    vec2 uv = vD.xy + off;
-    vec2 b = vD.z * vec2(0.35 / uAspect.x, 0.35);
-    vec3 c = 0.25 * (texture(uPic, uv + b * vec2(1.0, 1.0)).rgb + texture(uPic, uv + b * vec2(-1.0, 1.0)).rgb +
-                     texture(uPic, uv + b * vec2(1.0, -1.0)).rgb + texture(uPic, uv + b * vec2(-1.0, -1.0)).rgb);
-    c *= 1.0 - 0.5 * smoothstep(0.5, 1.0, r);                                // its rim bends the light away
-    c += vec3(0.3) * (1.0 - smoothstep(0.0, 0.32, length(vP - vec2(-0.32, 0.38))));  // the sky's glint at its top
-    o = vec4(c, vD.w * (1.0 - smoothstep(0.82, 1.0, r)));
+    // A drop on the lens is a little fisheye (what is round it, upside down and squeezed into it) far out of focus:
+    // it sits on the lens. So a wide, soft blur of the quarter-size frame, a touch brighter (the water gathers the
+    // light), its edge fading out with no ring, a faint glint (the user's reference picture: soft pale blobs).
+    vec2 asp = vec2(1.0 / uAspect.x, 1.0);
+    vec2 uv = vD.xy - vP * vD.z * asp * 2.2;
+    vec2 b = vD.z * asp * 0.6;
+    vec3 c = 0.2 * (texture(uPic, uv).rgb + texture(uPic, uv + b * vec2(1.0, 0.6)).rgb + texture(uPic, uv + b * vec2(-1.0, 0.6)).rgb +
+                    texture(uPic, uv + b * vec2(0.6, -1.0)).rgb + texture(uPic, uv + b * vec2(-0.6, -1.0)).rgb);
+    c = c * 1.08 + 0.03;
+    c *= 1.0 - 0.18 * smoothstep(0.55, 1.0, r);
+    c += vec3(0.12) * (1.0 - smoothstep(0.0, 0.35, length(vP - vec2(-0.25, 0.4))));
+    o = vec4(c, vD.w * (1.0 - smoothstep(0.55, 1.0, r)));
 }
 )";
 
@@ -379,6 +405,118 @@ int gNDrops;
 float gDropCarry;
 uint32_t gDropSeed = 12345u;
 inline float drnd() { gDropSeed = gDropSeed * 1664525u + 1013904223u; return (float)(gDropSeed >> 8) * (1.0f / 16777216.0f); }
+
+// ---- the drops' picture: the frame a quarter of its size (4 x 4 pixels averaged by four bilinear taps) ----
+const char* kCopyVs = R"(#version 300 es
+out vec2 vUv;
+void main() {
+    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+    vUv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)";
+const char* kCopyFs = R"(#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uSrc;
+layout(location=0) out vec4 o;
+void main() {
+    vec2 h = 1.0 / vec2(textureSize(uSrc, 0));  // a texel: the four taps together cover 4 x 4 of them
+    o = vec4(0.25 * (texture(uSrc, vUv + vec2(-h.x, -h.y)).rgb + texture(uSrc, vUv + vec2(h.x, -h.y)).rgb +
+                     texture(uSrc, vUv + vec2(-h.x, h.y)).rgb + texture(uSrc, vUv + vec2(h.x, h.y)).rgb), 1.0);
+}
+)";
+// The quarter-size texture and its framebuffer for a w x h picture (false: none on this GPU)
+inline bool picEnsure(int w, int h) {
+    if (gPicFailed) return false;
+    if (w == gPicW && h == gPicH && gPicTex && glIsTexture(gPicTex) && gPicFbo && glIsFramebuffer(gPicFbo)) return true;
+    GLint tex = 0, fb = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    if (gPicTex) glDeleteTextures(1, &gPicTex);
+    if (gPicFbo) glDeleteFramebuffers(1, &gPicFbo);
+    glGenTextures(1, &gPicTex);
+    glBindTexture(GL_TEXTURE_2D, gPicTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenFramebuffers(1, &gPicFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gPicFbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPicTex, 0);
+    gPicFailed = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+    gPicW = w, gPicH = h;
+    if (gPicFailed) LOG("rain: no drops on the lens (the copy's framebuffer is incomplete)");
+    return !gPicFailed;
+}
+
+// Are drops on the lens to be drawn this frame (their picture wanted)?
+inline bool dropsWanted() { return gNDrops > 0 && gShowDrops && gCovered != 2; }
+// Is anything of the rain drawn or wetted this frame (the GPU timer's rain part, fp_shim.cpp)?
+inline bool active() { return wx::g.rain > 0 || wx::g.wet > 0.002f || wx::g.puddles > 0.002f || dropsWanted(); }
+
+// The engine's barrel pass (tonemap + barrel, native/barrel.h) is about to draw the finished picture (its
+// uTexture) to the screen: the drops' picture is made from that texture now, before anything of this frame
+// is on the screen, so the drops need no copy of the screen later (on a tiled phone GPU a mid-frame copy is a
+// flush). cur: the engine's program, the barrel pass's (flare_gl.h); vp: the viewport it draws with.
+inline void beforeBarrel(GLuint cur, const GLint* vp, unsigned frame) {
+    if (!dropsWanted() || !gOk || !gCopyProg || !cur || vp[2] < 8 || vp[3] < 8) return;
+    if (cur != gBarrelTexProg) gBarrelTexProg = cur, gBarrelTexLoc = glGetUniformLocation(cur, "uTexture");
+    if (gBarrelTexLoc < 0) return;
+    GLint unit = 0, active = 0, src = 0;
+    glGetUniformiv(cur, gBarrelTexLoc, &unit);
+    if (unit < 0 || unit > 31) return;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &src);
+    glActiveTexture((GLenum)active);
+    if (!src || !picEnsure(vp[2] / 4, vp[3] / 4)) return;
+    GLint view[4], fb = 0, rfb = 0, vao = 0, t0 = 0, s0 = 0;
+    glGetIntegerv(GL_VIEWPORT, view);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST), cull = glIsEnabled(GL_CULL_FACE),
+                    scissor = glIsEnabled(GL_SCISSOR_TEST), stencil = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean mask[4];
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &t0);
+    glGetIntegerv(GL_SAMPLER_BINDING, &s0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gPicFbo);
+    glViewport(0, 0, gPicW, gPicH);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(gCopyProg);
+    glUniform1i(gCopyLoc, 0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)src);
+    glBindSampler(0, gSampler);
+    glBindVertexArray(gVao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray((GLuint)vao);
+    glBindSampler(0, (GLuint)s0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)t0);
+    glActiveTexture((GLenum)active);
+    glUseProgram(cur);
+    glColorMask(mask[0], mask[1], mask[2], mask[3]);
+    if (stencil) glEnable(GL_STENCIL_TEST);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    if (cull) glEnable(GL_CULL_FACE);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (blend) glEnable(GL_BLEND);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb);
+    glViewport(view[0], view[1], view[2], view[3]);
+    gPicFrame = frame;
+    gPicSrc = 1;
+}
 
 // The drops' life over dt: new ones at the rain's rate times how much the lens faces the rain falling past it
 // (fwd: the camera's forward), none under cover; big ones slide down after half a second.
@@ -396,14 +534,14 @@ inline void dropsStep(float dt, const float* fwd, bool open) {
     float v[3] = {kWindX - gCamV[0], -kFall - gCamV[1], kWindZ - gCamV[2]};
     const float vl = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     const float facing = vl > 1e-3f ? -(fwd[0] * v[0] + fwd[1] * v[1] + fwd[2] * v[2]) / vl : 0.0f;
-    const float rate = wx::g.rain * 22.0f * (0.3f + 0.7f * fmaxf(0.0f, facing)) * fminf(2.0f, fmaxf(1.0f, vl / kFall));
+    const float rate = wx::g.rain * 26.0f * (0.45f + 0.55f * fmaxf(0.0f, facing)) * fminf(2.0f, fmaxf(1.0f, vl / kFall));
     gDropCarry += rate * dt;
     while (gDropCarry >= 1.0f) {
         gDropCarry -= 1.0f;
         if (gNDrops == kMaxDrops) continue;
         Drop d;
         const float s = drnd();
-        d.r = 0.006f + 0.018f * s * s;
+        d.r = 0.007f + 0.02f * s * s;
         d.x = drnd(), d.y = 0.05f + 0.95f * drnd();
         d.age = 0, d.life = 1.5f + 3.5f * drnd();
         d.slide = 0.02f + 0.06f * drnd();
@@ -437,13 +575,21 @@ inline bool ready() {
     };
     gProg = link(kVs, kFs);
     gDropProg = link(kDropVs, kDropFs);
+    gCopyProg = link(kCopyVs, kCopyFs);
     gOk = gProg && gDropProg;
     if (gOk) {
-        static const char* names[14] = {"uDepth", "uCover", "uVp", "uEye", "uView", "uDepthAB", "uCoverXf", "uCoverZ", "uDrop", "uCam", "uBarrel", "uCol", "", ""};
-        for (int i = 0; i < 12; ++i) gLoc[i] = glGetUniformLocation(gProg, names[i]);
+        static const char* names[14] = {"uDepth", "uCover", "uVp", "uEye", "uView", "uDepthAB", "uCoverXf", "uCoverZ", "uDrop", "uCam", "uBarrel", "uCol", "uClear", ""};
+        for (int i = 0; i < 13; ++i) gLoc[i] = glGetUniformLocation(gProg, names[i]);
         static const char* dn[4] = {"uD", "uAspect", "uPic", ""};
         for (int i = 0; i < 3; ++i) gDropLoc[i] = glGetUniformLocation(gDropProg, dn[i]);
+        if (gCopyProg) gCopyLoc = glGetUniformLocation(gCopyProg, "uSrc");
         glGenVertexArrays(1, &gVao);
+        // the barrel pass's input read through our own filter, whatever the engine set on it
+        glGenSamplers(1, &gSampler);
+        glSamplerParameteri(gSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glSamplerParameteri(gSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(gSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(gSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     } else {
         LOG("rain: none (a program did not build)");
     }
@@ -453,12 +599,14 @@ inline bool ready() {
 // The streaks' colour by the light: the sky's light by day, dim at night (the frame is tone-mapped already).
 inline void streakColour(const float* env, float* col) {
     const float day = 1.0f - (flgl::gainOf(env) - 0.25f) / 0.75f;
-    const float l = 0.14f + 0.5f * fmaxf(0.0f, fminf(1.0f, day));
+    const float l = 0.2f + 0.65f * fmaxf(0.0f, fminf(1.0f, day));
     col[0] = l * 0.95f, col[1] = l * 0.98f, col[2] = l;
 }
 
-// Is the eye under cover (no drops land on the lens)? fp_shim.cpp: the inside view, or the map over the eye.
-bool (*gEyeCovered)(const float* eye);
+// Is the eye under cover? fp_shim.cpp: 2 the inside view (no lens: the drops go at once, no rain in the cab),
+// 1 the map over the eye (no new drops), 0 open to the rain.
+int (*gEyeCovered)(const float* eye);
+const float kCabClear = 1.4f;  // m round the eye in the inside view: the cab's own air, rain-free
 
 // Over the finished frame (its framebuffer bound), before the flares: the streaks, the splashes, then the drops
 // on the lens. frame: gSwaps; picVp: the picture's viewport (flare_gl.h's), null: the current one.
@@ -481,10 +629,11 @@ inline void draw(unsigned frame, const float* env, const GLint* picVp) {
             }
         }
     }
-    const bool open = !(gEyeCovered && gHaveEye && gEyeCovered(gEye));
-    dropsStep(dt, fwd, open);
-    const int nStreaks = (int)(fminf(1.0f, fmaxf(0.0f, wx::g.rain)) * kMaxStreaks + 0.5f);
-    if (nStreaks <= 0 && gNDrops == 0) { gWhy = 3; return; }
+    gCovered = gEyeCovered && gHaveEye ? gEyeCovered(gEye) : 0;
+    if (gCovered == 2) gNDrops = 0;
+    dropsStep(dt, fwd, gCovered == 0);
+    const int nStreaks = gShowStreaks ? (int)(fminf(1.0f, fmaxf(0.0f, wx::g.rain)) * kMaxStreaks + 0.5f) : 0;
+    if (nStreaks <= 0 && !dropsWanted()) { gWhy = 3; return; }
     if (!ready()) { gWhy = 1; return; }
     const bool haveDepth = gFrame == frame && gDepth && glIsTexture(gDepth);
     if (nStreaks > 0 && !haveDepth) gWhy = 2;
@@ -535,7 +684,7 @@ inline void draw(unsigned frame, const float* env, const GLint* picVp) {
         glUniform1i(gLoc[1], 1);
         glUniformMatrix4fv(gLoc[2], 1, GL_FALSE, m);
         glUniform3fv(gLoc[3], 1, gEye);
-        glUniform4f(gLoc[4], (float)pv[2], (float)pv[3], p11, 0.16f + 0.16f * wx::g.rain);
+        glUniform4f(gLoc[4], (float)pv[2], (float)pv[3], p11, 0.2f + 0.25f * wx::g.rain);
         glUniform2f(gLoc[5], a, b);
         glUniform4f(gLoc[6], wx::g.cover[0], wx::g.cover[1], wx::g.cover[2], wx::g.cover[3]);
         glUniform2f(gLoc[7], wx::g.coverRange, wx::g.coverOn ? 1.0f : 0.0f);
@@ -543,37 +692,27 @@ inline void draw(unsigned frame, const float* env, const GLint* picVp) {
         glUniform3fv(gLoc[9], 1, gCamV);
         glUniform1f(gLoc[10], barrel ? flgl::gBarrel : -1.0f);
         glUniform3fv(gLoc[11], 1, col);
+        glUniform1f(gLoc[12], gCovered == 2 ? kCabClear : 0.0f);
         glDrawArrays(GL_TRIANGLES, 0, 6 * nStreaks);
         gStreaks = nStreaks;
         gWhy = 0;
     }
-    if (gNDrops > 0 && pv[2] > 8 && pv[3] > 8) {
-        // the frame so far, a quarter of its size, for the drops to bend
-        const int w = pv[2] / 4, h = pv[3] / 4;
-        if ((w != gPicW || h != gPicH || !gPicTex || !glIsTexture(gPicTex)) && !gPicFailed) {
-            if (gPicTex) glDeleteTextures(1, &gPicTex);
-            if (gPicFbo) glDeleteFramebuffers(1, &gPicFbo);
-            glGenTextures(1, &gPicTex);
-            glBindTexture(GL_TEXTURE_2D, gPicTex);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glGenFramebuffers(1, &gPicFbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gPicFbo);
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPicTex, 0);
-            gPicFailed = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE;
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb);
-            gPicW = w, gPicH = h;
-            if (gPicFailed) LOG("rain: no drops on the lens (the copy's framebuffer is incomplete)");
-        }
-        if (!gPicFailed) {
+    if (dropsWanted() && pv[2] > 8 && pv[3] > 8) {
+        // the drops' picture: made from the barrel pass's input this frame (beforeBarrel), else a copy of the
+        // frame so far, a quarter of its size, every other frame (the drops blur it: a frame old does not show)
+        bool pic = gPicFrame == frame && gPicW == pv[2] / 4 && gPicH == pv[3] / 4;
+        if (!pic && gPicFrame != ~0u && frame - gPicFrame == 1u && gPicSrc == 2) pic = true;
+        if (!pic && picEnsure(pv[2] / 4, pv[3] / 4)) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fb);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gPicFbo);
-            glBlitFramebuffer(pv[0], pv[1], pv[0] + pv[2], pv[1] + pv[3], 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBlitFramebuffer(pv[0], pv[1], pv[0] + pv[2], pv[1] + pv[3], 0, 0, gPicW, gPicH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb);
+            gPicFrame = frame;
+            gPicSrc = 2;
+            pic = true;
+        }
+        if (pic) {
             float d[4 * kMaxDrops];
             for (int i = 0; i < gNDrops; ++i) {
                 const Drop& q = gDrops[i];

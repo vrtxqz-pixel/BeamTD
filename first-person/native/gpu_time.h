@@ -9,8 +9,8 @@
 namespace gpuT {
 // v94: the time after the G-buffer split by the engine's program in use (classify, at link): its sun, ambient,
 // reflection, lamp and volumetric fog passes; AFTER holds the rest (the composite, bloom, exposure, TAA, the
-// tonemap, the HUD).
-enum { BEFORE, SHADOWMAPS, GBUFFER, AFTER, SUN, AMBIENT, REFLECT, LAMPS, FOG, NPART, TOTAL = NPART };
+// tonemap, the HUD). v95: RAIN is ours (rain_gl.h: the cover map, the streaks, the drops and their picture).
+enum { BEFORE, SHADOWMAPS, GBUFFER, AFTER, SUN, AMBIENT, REFLECT, LAMPS, FOG, RAIN, NPART, TOTAL = NPART };
 const GLenum kTimeElapsed = 0x88BF, kDisjoint = 0x8FBB;  // GL_TIME_ELAPSED_EXT, GL_GPU_DISJOINT_EXT
 const int kRing = 4, kPerFrame = 32;
 struct Frame { GLuint q[kPerFrame]; int part[kPerFrame]; int n; bool pending; };
@@ -72,6 +72,8 @@ inline void mark(int part) {
     f.part[f.n] = part;
     gOpen = f.n++;
 }
+// v95: the part being measured (-1: none), to go back to after a part of ours in the middle of another
+inline int current() { return gOpen >= 0 ? gRing[gCur].part[gOpen] : -1; }
 // v94: the engine switched programs (glUseProgram): past the G-buffer a pass of another part gets its own query
 // (two kept back for the frame's end)
 inline void program(GLuint p) {

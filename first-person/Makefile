@@ -219,6 +219,11 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# the needles driving, the gauges lit with the engine running). No BMAP_MOD or SB_CAR: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_reflect.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/reflect "$(BMAP_MOD)" "$(SB_CAR)"
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_inside.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/inside "$(BMAP_MOD)" "$(SB_CAR)"
+	# v95 on BMAP_MOD with SB_CAR (and BMAP_BIG_MOD: Pepper Valley): the rain and the fog (native/weather.h, rain_gl.h):
+	# wet ground and puddles, the streaks, the drops on the lens (from the barrel pass's input or a copy of the frame),
+	# nothing over the inside view's cab, dry under a canopy, Fog 100 % drawing no farther than it shows, the GPU's
+	# cost. No BMAP_MOD or SB_CAR: skipped.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_rain.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/rain "$(BMAP_MOD)" "$(SB_CAR)" "$(BMAP_BIG_MOD)"
 	# BMAP_BIG_MOD in the engine: a large level (Pepper Valley, Johnson Valley's desert) from its own spawn,
 	# drawn at 250 m to 2 km through the cell grid, stood on, a forest rock solid to rays through its
 	# shape (SCL1), SB_CAR driving on it, VeryLow. No BMAP_BIG_MOD: skipped.

@@ -642,8 +642,10 @@ print("hud keyboard and clipboard checks passed")
 -- pause menu's Sky opens the panel (no blur: the level shows the change); a slider moved with the
 -- sky off switches it on; presets and Level's sun set it; Back returns to the pause menu.
 local skySet
+local weatherSet
 env.SetInt = function(k, v) reg[k] = v end
 env.FpSetSky = function(on, m, hd, ht, b) skySet = {on, m, hd, ht, b} end
+env.FpSetWeather = function(r, f) weatherSet = {r, f} end
 env.FpSkyLevel = function(ht) assert(ht == 55, "Level's sun asks at the set height") return 690.4, 344.4, 56 end
 local optPress, prevOptButton = nil, env.optButton
 env.optButton = function(id) if id == optPress then optPress = nil return true end return false end
@@ -656,6 +658,7 @@ env.pauseMenuAlpha = 0
 env.draw()
 assert(skySet and skySet[1] == false and skySet[2] == 600 and skySet[3] == 0 and skySet[4] == 55 and skySet[5] == 100,
 	"first run: the sky off, 10:00, heading 0, height 55, 100%")
+assert(weatherSet and weatherSet[1] == 0 and weatherSet[2] == 0, "first run: no rain, no fog (v95)")
 reg["game.paused"] = true
 env.pauseMenuAlpha = 1
 calls.buttons = {}
@@ -666,9 +669,11 @@ env.draw()
 assert(env.gSky.open, "Sky opens the panel")
 calls.texts, calls.buttons, blurs = {}, {}, 0
 env.draw()
-assert(calls.texts["SKY"] and calls.texts["Custom sky"] and calls.texts["Time of day"] and calls.texts["Sun direction"]
-	and calls.texts["Sun height"] and calls.texts["Brightness"], "the panel's rows")
-assert(calls.texts["10:00"] and calls.texts["55°"] and calls.texts["100%"] and calls.texts["Off"], "the values")
+assert(calls.texts["SKY & WEATHER"] and calls.texts["Custom sky"] and calls.texts["Time of day"] and calls.texts["Sun direction"]
+	and calls.texts["Sun height"] and calls.texts["Brightness"] and calls.texts["Rain"] and calls.texts["Fog"], "the panel's rows")
+assert(calls.texts["Rain"] - calls.texts["Brightness"] == 56 and calls.texts["Fog"] - calls.texts["Rain"] == 56,
+	"Rain and Fog: two more rows under Brightness")
+assert(calls.texts["10:00"] and calls.texts["55°"] and calls.texts["100%"] and calls.texts["0%"] and calls.texts["Off"], "the values")
 assert(blurs == 0 and not calls.buttons["Continue"], "no blur, no pause box behind it")
 -- drag the time slider half its track (280 units: half the day) with the sky off
 local rowX, rowY = skyTextX["Time of day"] - 18, calls.texts["Time of day"] - 25
@@ -697,6 +702,29 @@ assert(reg["options.fp.sky.time"] == 690 and reg["options.fp.sky.heading"] == 34
 optPress = "options.fp.sky.on"
 env.draw()
 assert(reg["options.fp.sky.on"] == 0 and skySet[1] == false and skySet[2] == 690, "Custom sky off")
+-- v95: the Rain slider dragged half its track (140 of 280 units: 50%) with the sky off: the shim has the
+-- weather at once, and Custom sky stays off (the weather greys the level's own sun)
+calls.texts = {}
+env.draw()
+rowX, rowY = skyTextX["Rain"] - 18, calls.texts["Rain"] - 25
+mouse.x, mouse.y, mouse.down, mouse.pressed = rowX + 316 + 20, rowY + 25, true, true
+env.draw()
+mouse.pressed = false
+mouse.x = mouse.x + 140
+env.draw()
+mouse.down = false
+env.draw()
+assert(reg["options.fp.weather.rain"] == 50 and weatherSet[1] == 50 and weatherSet[2] == 0,
+	"half the Rain track is 50%, and the shim has it: " .. tostring(reg["options.fp.weather.rain"]))
+assert(reg["options.fp.sky.on"] == 0 and skySet[1] == false, "moving the rain leaves Custom sky off")
+reg["options.fp.weather.fog"] = 140
+env.draw()
+assert(weatherSet[2] == 100, "a saved value out of range reaches the shim clamped")
+reg["options.fp.weather.fog"] = 30
+mouse.x, mouse.y = 0, 0
+calls.texts = {}
+env.draw()
+assert(calls.texts["50%"] and calls.texts["30%"] and weatherSet[1] == 50 and weatherSet[2] == 30, "the panel shows Rain 50%, Fog 30%")
 -- Back: the pause menu again; unpausing closes the panel too
 optPress = "sky.back"
 env.draw()
@@ -711,8 +739,22 @@ assert(not env.gSky.open, "unpausing closes it")
 env.pauseMenuAlpha = 0
 -- the saved setting holds: a new level's HUD (init) hands it over at once
 skySet = nil
+weatherSet = nil
 env.init()
 assert(skySet and skySet[1] == false and skySet[2] == 690 and skySet[3] == 344, "init applies the saved setting")
+assert(weatherSet and weatherSet[1] == 50 and weatherSet[2] == 30, "and the saved weather")
+-- a shim without the weather (an older library): the panel has no Rain or Fog rows, nothing called
+env.FpSetWeather, weatherSet = nil, nil
+reg["game.paused"] = true
+env.pauseMenuAlpha = 1
+env.gSky.open = true
+calls.texts = {}
+env.draw()
+assert(calls.texts["Brightness"] and not calls.texts["Rain"] and not calls.texts["Fog"] and weatherSet == nil, "no FpSetWeather: no weather rows")
+env.gSky.open = false
+reg["game.paused"] = false
+env.pauseMenuAlpha = 0
+env.draw()
 -- without the shim: no Sky button, nothing called
 env.FpSetSky, env.FpSkyLevel = nil, nil
 reg["game.paused"] = true

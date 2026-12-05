@@ -98,7 +98,7 @@ def mod(frame, start):
     return ''
 
 
-KEYS = ('total', 'shadowmaps', 'world', 'sun', 'ambient', 'reflect', 'lamps', 'fog', 'other')
+KEYS = ('total', 'shadowmaps', 'world', 'sun', 'ambient', 'reflect', 'lamps', 'fog', 'other', 'rain')  # rain: v95
 check(rc == 0 and mod(2, 'bmap load').startswith('loaded'), 'Grid Map loads (rc %d)' % rc)
 rows = []
 for name, ssr, frames, progs in RUNS:

@@ -32,9 +32,9 @@ inline float smooth(float a, float b, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-// The overcast and the fog for the settings (daylight_glue.h): rain greys the sky (even light rain mostly)
-// and thickens the air a little.
-inline float overcastFor(float rain, float fog) { return clampf(fmaxf(sqrtf(clampf(rain, 0, 1)), 0.7f * fog), 0.0f, 1.0f); }
+// The overcast and the fog for the settings (daylight_glue.h): rain greys the sky (even light rain mostly), fog
+// nearly as much (fog is grey, not the clear sky's blue), and rain thickens the air a little.
+inline float overcastFor(float rain, float fog) { return clampf(fmaxf(sqrtf(clampf(rain, 0, 1)), 0.9f * fog), 0.0f, 1.0f); }
 inline float fogFor(float rain, float fog) { return clampf(fmaxf(fog, 0.3f * rain), 0.0f, 1.0f); }
 
 // The settings to the state over dt seconds: the ground wets in about 5 s of rain and dries in about 30 s,
@@ -132,14 +132,15 @@ float wxPuddle(vec2 xz, float amount) {
     float thr = 0.18 + 0.22 * amount;
     return 1.0 - smoothstep(thr - 0.05, thr, n);
 }
-// Open to the sky: nothing in the cover map more than 25-50 cm over the point (a roof, a canopy, a car)
+// Open to the sky: nothing in the cover map 1.8-2.4 m or more over the point (a roof, a canopy, a bridge, a tree);
+// a car's roof is lower, so the ground under a car stays as wet as round it (it drove there in the rain)
 float wxOpen(vec3 wp) {
     if (uCoverZ.y < 0.5) return 1.0;
     vec2 uv = vec2(uCoverXf.x - wp.x, wp.z - uCoverXf.y) / uCoverXf.z * 0.5 + 0.5;
     if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 1.0;
     float d = texture(uCover, uv).r;
     if (d >= 0.9999) return 1.0;
-    return 1.0 - smoothstep(0.25, 0.5, uCoverXf.w - d * uCoverZ.x - wp.y);
+    return 1.0 - smoothstep(1.8, 2.4, uCoverXf.w - d * uCoverZ.x - wp.y);
 }
 // Rain on standing water: rings from drops in two grids, each cell's drop at its own place and time; the
 // surface's slope (x, z) where they run. Fewer drops in light rain.
@@ -159,21 +160,24 @@ vec2 wxRings(vec2 xz, float t, float rain) {
     }
     return g * 0.6;
 }
-// Wet ground darker with a sheen of the sky (under the screen-space rays' 0.6: no march on it); puddles
-// mirror-smooth and flat, rippled by the rain; nothing under cover
+// Wet ground darker with a soft sheen of the sky far off (the engine's reflection pass adds its own Fresnel,
+// scaled by 0.1 + 0.9 x the shininess: at 0.3 a glance a few metres off is about a fifth sky, the ground near
+// the player hardly any; under the screen-space rays' 0.6: no march on it); puddles dark water, mirror-smooth
+// (marched with Ray tracing on) and flat, faint looking down and bright at a glance, rippled by the rain;
+// nothing under cover
 void wxWet(vec3 wp, inout vec3 albedo, inout vec4 mat, inout vec3 n) {
     if (uWet.x <= 0.002) return;
     float open = wxOpen(wp);
     if (open <= 0.0) return;
-    float wet = uWet.x * open * (0.3 + 0.7 * smoothstep(0.3, 0.8, n.y));
-    albedo *= 1.0 - 0.42 * wet;
-    mat.r = max(mat.r, 0.02 * wet);
-    mat.g = max(mat.g, mix(mat.g, 0.57, wet));
+    // rain wets what faces up fully, walls a little (wind), and nothing facing down (a canopy's underside)
+    float wet = uWet.x * open * smoothstep(-0.3, 0.1, n.y) * (0.3 + 0.7 * smoothstep(0.3, 0.8, n.y));
+    albedo *= 1.0 - 0.55 * wet;
+    mat.g = max(mat.g, mix(mat.g, 0.3, wet));
     if (uWet.y > 0.002 && n.y > 0.97) {
         float pud = wxPuddle(wp.xz, uWet.y) * open * smoothstep(0.97, 0.99, n.y);
         if (pud > 0.001) {
-            albedo *= 1.0 - 0.2 * pud;
-            mat.r = mix(mat.r, 0.03, pud);
+            albedo *= 1.0 - 0.65 * pud;
+            mat.r = mix(mat.r, 0.08, pud);
             mat.g = mix(mat.g, 0.96, pud);
             vec2 s = vec2(0.0);
             if (uWet.w > 0.01) s = wxRings(wp.xz, uWet.z, uWet.w) * (1.0 - smoothstep(10.0, 30.0, distance(wp, uEye)));

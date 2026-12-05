@@ -219,6 +219,34 @@ inline float star(V3 d) {
     return k * k;
 }
 
+// v95: the overcast deck's lumps (keep cloudGlsl below alike): value noise on a plane over the eye, two scales,
+// 0..1; they fade out towards the horizon (flat there, as far cloud looks, and smooth for the cubemap's texels)
+inline uint32_t cloudHash(int32_t x, int32_t y) {
+    uint32_t h = (uint32_t)(x + 4096) * 0x8da6b343u ^ (uint32_t)(y + 4096) * 0xd8163841u;
+    h ^= h >> 13;
+    h *= 0x9e3779b1u;
+    h ^= h >> 16;
+    return h;
+}
+inline float cloudNoise(float px, float py) {
+    const float fx = floorf(px), fy = floorf(py);
+    const int32_t ix = (int32_t)fx, iy = (int32_t)fy;
+    float ux = px - fx, uy = py - fy;
+    ux = ux * ux * (3 - 2 * ux);
+    uy = uy * uy * (3 - 2 * uy);
+    auto r = [](int32_t x, int32_t y) { return (float)(cloudHash(x, y) & 0xffffu) * (1.0f / 65535.0f); };
+    const float a = r(ix, iy), b = r(ix + 1, iy), c = r(ix, iy + 1), e = r(ix + 1, iy + 1);
+    const float ab = a + (b - a) * ux, ce = c + (e - c) * ux;
+    return ab + (ce - ab) * uy;
+}
+inline float cloudLumps(V3 d) {
+    if (d.y <= 0) return 0.5f;
+    const float k = 1.0f / (d.y + 0.2f);
+    const float x = d.x * k, z = d.z * k;
+    const float n = 0.6f * cloudNoise(x, z) + 0.4f * cloudNoise(x * 2.2f + 3.1f, z * 2.2f + 7.7f);
+    return 0.5f + (n - 0.5f) * smooth(0.03f, 0.3f, d.y);
+}
+
 // The sky along d as the cubemap holds it (below the horizon: the ground, lit by the light and
 // the sky, faded into the air towards the horizon).
 inline V3 sky(const State& st, V3 d) {
@@ -230,7 +258,9 @@ inline V3 sky(const State& st, V3 d) {
         c = c + st.moonDisc * (smooth(1 - kMoonDisc, 1 - kMoonDisc * 0.7f, cm) * vis);
         if (st.stars > 0) c = c + v3(0.8f, 0.85f, 1.0f) * (st.stars * star(d) * smooth(0.0f, 0.15f, d.y));
     }
-    if (st.overcast > 0) c = c * (1 - st.overcast) + st.cloud * ((1 + 2 * fmaxf(d.y, 0.0f)) / 3 * st.overcast);  // v95
+    // v95: the overcast's cloud deck, brightest overhead, in lumps (darker and lighter by a third)
+    if (st.overcast > 0)
+        c = c * (1 - st.overcast) + st.cloud * ((1 + 2 * fmaxf(d.y, 0.0f)) / 3 * (0.67f + 0.66f * cloudLumps(d)) * st.overcast);
     if (d.y < 0) {
         V3 ground = (st.lightColor * fmaxf(st.light.y, 0.0f) + st.ambient) * 0.18f;
         float f = smooth(0.0f, -0.08f, d.y);
@@ -407,6 +437,29 @@ float star(vec3 d) {
     float k = float(h - kStarCut) / float(16777216u - kStarCut);
     return k * k;
 }
+// v95: the overcast deck's lumps (cloudLumps above)
+float cloudRand(ivec2 c) {
+    uint h = uint(c.x + 4096) * 0x8da6b343u ^ uint(c.y + 4096) * 0xd8163841u;
+    h ^= h >> 13u;
+    h *= 0x9e3779b1u;
+    h ^= h >> 16u;
+    return float(h & 0xffffu) * (1.0 / 65535.0);
+}
+float cloudNoise(vec2 p) {
+    vec2 fl = floor(p);
+    ivec2 i = ivec2(fl);
+    vec2 u = p - fl;
+    u = u * u * (3.0 - 2.0 * u);
+    float a = cloudRand(i), b = cloudRand(i + ivec2(1, 0)), c = cloudRand(i + ivec2(0, 1)), e = cloudRand(i + ivec2(1, 1));
+    float ab = a + (b - a) * u.x, ce = c + (e - c) * u.x;
+    return ab + (ce - ab) * u.y;
+}
+float cloudLumps(vec3 d) {
+    if (d.y <= 0.0) return 0.5;
+    vec2 p = d.xz / (d.y + 0.2);
+    float n = 0.6 * cloudNoise(p) + 0.4 * cloudNoise(p * 2.2 + vec2(3.1, 7.7));
+    return 0.5 + (n - 0.5) * smoothstep(0.03, 0.3, d.y);
+}
 void main() {
     vec2 uv = gl_FragCoord.xy / uSize * 2.0 - 1.0;
     vec3 d;
@@ -424,7 +477,7 @@ void main() {
         c += uMoonDisc * (smoothstep(1.0 - kMoonDisc, 1.0 - kMoonDisc * 0.7, dot(d, uMoon)) * vis);
         if (uStars > 0.0) c += vec3(0.8, 0.85, 1.0) * (uStars * star(d) * smoothstep(0.0, 0.15, d.y));
     }
-    if (uCloud.a > 0.0) c = mix(c, uCloud.rgb * ((1.0 + 2.0 * max(d.y, 0.0)) / 3.0), uCloud.a);  // v95
+    if (uCloud.a > 0.0) c = mix(c, uCloud.rgb * ((1.0 + 2.0 * max(d.y, 0.0)) / 3.0 * (0.67 + 0.66 * cloudLumps(d))), uCloud.a);  // v95
     if (d.y < 0.0) {
         vec3 ground = (uLightColor * max(uLight.y, 0.0) + uAmbient) * 0.18;
         c = mix(c, ground, smoothstep(0.0, -0.08, d.y));
