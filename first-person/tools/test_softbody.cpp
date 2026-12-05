@@ -481,6 +481,39 @@ static void testLamps(const sb::Def& d) {
     CHECK(!dark && headOn >= 2 && headEither == kinds[sb::LAMP_HEAD] && tailOn >= 2 && braking >= 2 && reversing == kinds[sb::LAMP_REVERSE] && hazard >= 2,
           "%s: lamps lit: none with nothing on, headlights %d on low beam, %d/%d on low or high, tail lamps %d (lights) %d (brake), reverse %d/%d, hazard %d", d.name,
           headOn, headEither, kinds[sb::LAMP_HEAD], tailOn, braking, reversing, kinds[sb::LAMP_REVERSE], hazard);
+    // v93: red stop / turn sections on a car with no rear indicator of its own (the D-Series) blink as amber
+    // indicators, apart from the brake lamps (sb::lampRoles); other cars keep BeamNG's lamps
+    {
+        int amber = 0, tailBrake = 0;
+        for (int l = 0; l < d.nLamp && d.lampRole; ++l) {
+            amber += d.lampRole[l] == sb::ROLE_AMBER_TURN;
+            tailBrake += d.lampRole[l] == sb::ROLE_TAIL_BRAKE;
+        }
+        if (amber) {
+            auto litRole = [&](int role, int kind) {
+                int k = 0;
+                for (int l = 0; l < d.nLamp; ++l) k += d.lampRole[l] == role && d.lamps[l].kind == kind && sb::lampLevel(d.lamps[l], el) > 0;
+                return k;
+            };
+            bool amberColour = true;
+            for (int l = 0; l < d.nLamp; ++l)
+                if (d.lampRole[l] == sb::ROLE_AMBER_TURN) amberColour = amberColour && d.lamps[l].colour[1] > 0.4f && d.lamps[l].colour[2] < 0.1f;
+            c.gear = 2;
+            c.brake = 0;
+            sb::electrics(c, 0, 1, true, el);  // the left indicator lit
+            const int blinkAmber = litRole(sb::ROLE_AMBER_TURN, sb::LAMP_SIGNAL), blinkTail = litRole(sb::ROLE_TAIL_BRAKE, sb::LAMP_TAIL);
+            c.brake = 1;
+            sb::electrics(c, 0, 0, false, el);
+            const int brakeAmber = litRole(sb::ROLE_AMBER_TURN, sb::LAMP_SIGNAL), brakeTail = litRole(sb::ROLE_TAIL_BRAKE, sb::LAMP_TAIL);
+            c.brake = 0;
+            CHECK(amberColour && blinkAmber >= 1 && blinkTail == 0 && brakeAmber == 0 && brakeTail >= 2,
+                  "%s: rear indicators amber (%d sections) apart from the brake lamps (%d): left indicator lights %d amber and %d brake "
+                  "lamps, the brake %d amber and %d brake lamps", d.name, amber, tailBrake, blinkAmber, blinkTail, brakeAmber, brakeTail);
+            printf("%s: red stop / turn sections split: %d amber indicators, %d red tail and brake lamps\n", d.name, amber, tailBrake);
+        } else {
+            printf("%s: rear indicators as BeamNG has them\n", d.name);
+        }
+    }
     if (d.nLampGroup && d.nLampTrig) {
         uint8_t gone[sb::kMaxLampGroups] = {};
         sb::lampGroups(c, gone);

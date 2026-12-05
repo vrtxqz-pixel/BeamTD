@@ -615,12 +615,15 @@ for _, c in ipairs({{4, 4, 0, "Car lights: 4 of 4"}, {2, -1, 0, "Car lights: off
 	end
 end
 env.FpGetPerf = perf17
--- v92: the flares, and the viewport they went through when the 3D picture's is not the UI's
+-- v92: the flares, and the viewport they went through when the 3D picture's is not the UI's; v93: and the
+-- engine's barrel distortion they followed (-1 or nothing: its pass did not run)
 env.FpGetPerf = function() return 90, 370, 6.2, 31, 0, 2, 41, 70, 12, 20, 8, 15, 4200, 180, 40, 9, 3, 1.4, 6, 0.5, 2,
 	3.1, 7, 0.0, 0.1, 12.5, 20, 1.0, 6.0, 5.5, 1, 4, 4, 0 end
 for _, c in ipairs({{{2, 0, 0, 2400, 1080, 0, 0, 2400, 1080}, "Flares: 2", "3D picture"},
 		{{2, -126, -57, 2652, 1194, 0, 0, 2400, 1080}, "Flares: 2 in the 3D picture's 2652x1194 at -126,-57 (the UI's 2400x1080 at 0,0)", nil},
-		{{0, 0, 0, 2400, 1080, 0, 0, 2400, 1080}, nil, "Flares"}}) do
+		{{8, 0, 0, 2400, 1080, 0, 0, 2400, 1080, 1}, "Flares: 8, through the barrel distortion (1.00)", "3D picture"},
+		{{8, 0, 0, 2400, 1080, 0, 0, 2400, 1080, -1}, "Flares: 8", "barrel"},
+		{{0, 0, 0, 2400, 1080, 0, 0, 2400, 1080, 1}, nil, "Flares"}}) do
 	env.FpFlareInfo = function() return (table.unpack or unpack)(c[1]) end
 	calls.texts = {}
 	env.draw()

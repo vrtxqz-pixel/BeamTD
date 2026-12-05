@@ -106,7 +106,7 @@ in vec3 vWorld;
 uniform sampler2D uTex;
 uniform int uHasTex, uFlags, uFrame;
 uniform vec4 uColour, uBase, uPaint;
-uniform vec4 uLit;  // a lit lamp (a = 1): no darker than its light's colour (v91)
+uniform vec4 uLit;  // a lit lamp (a = 1): no darker than its light's colour (v91); a = 2: in its colour (v93)
 uniform vec3 uEye;
 const vec4 kGlassMat = vec4(0.6, 1.0, 0.0, 0.0);
 const float kPaintReflect = 0.05;
@@ -115,7 +115,9 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
                           : vec4(pow(uColour.rgb, vec3(2.2)), uColour.a);
     if ((uFlags & 2) != 0 && c.a < 0.5) discard;
     albedo = c.rgb;
-    if (uLit.a > 0.0) albedo = max(albedo, uLit.rgb);
+    // v93: a red stop / turn lens blinking as an amber indicator (sb::lampRoles): amber, with the lens's pattern
+    if (uLit.a > 1.5) albedo = uLit.rgb * (0.8 + 0.4 * clamp(max(albedo.r, max(albedo.g, albedo.b)), 0.0, 1.0));
+    else if (uLit.a > 0.0) albedo = max(albedo, uLit.rgb);
     mat = uBase;
     alpha = 1.0;
     if ((uFlags & 1) != 0) { alpha = clamp(c.a, 0.0, 1.0); mat = kGlassMat; }
@@ -500,6 +502,7 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
                 emissive = lamps[li];
                 const float* lc = d.lamps[li].colour;  // 0 for dashboard and other lamps: their own look
                 lit[0] = lc[0] * 0.85f, lit[1] = lc[1] * 0.85f, lit[2] = lc[2] * 0.85f, lit[3] = 1;
+                if (d.lampRole && d.lampRole[li] == sb::ROLE_AMBER_TURN) lit[3] = 2;  // v93: amber, not the red lens
             }
         }
         const sb::MeshMat& m = d.mats[mi];

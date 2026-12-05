@@ -696,7 +696,8 @@ inline void lampsFrame() {
                 }
                 if (L.kind == sb::LAMP_HEAD || L.kind == sb::LAMP_REVERSE) cast = 1;
                 // v92: a tail lamp that is also its side's indicator (BeamNG's D-Series: the red stop / turn lamp
-                // of American trucks, signal_L x 0.49 + brake x 0.49) casts as an indicator while it blinks
+                // of American trucks, signal_L x 0.49 + brake x 0.49) casts as an indicator while it blinks (v93:
+                // only on cars sb::lampRoles left as BeamNG has them; the D-Series' blink amber now)
                 else if (L.kind == sb::LAMP_TAIL) cast = braking ? 1.0f : signalling ? kTailBlink : 0.3f;
                 else if (L.kind == sb::LAMP_SIGNAL) cast = signalling ? 1.0f : 0.0f;
             }

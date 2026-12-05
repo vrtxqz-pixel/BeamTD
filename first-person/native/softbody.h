@@ -215,6 +215,8 @@ struct Def {
     const LampTrig* lampTrig = nullptr;
     int16_t* lampOf = nullptr;  // owned: each material's lamp, or -1 (null without lamps)
     struct LensPatch* lens = nullptr;  // owned (v92): each lamp's front glass, kLensPatches each (lampLenses)
+    LampDef* lampsOwned = nullptr;     // owned (v93): the lamps rewired by lampRoles (lamps points here then)
+    uint8_t* lampRole = nullptr;       // owned (v93): each lamp's LampRole (null: none rewired)
 };
 
 inline void defFree(Def& d) {
@@ -222,6 +224,8 @@ inline void defFree(Def& d) {
     free(d.tex);
     free(d.lampOf);
     free(d.lens);
+    free(d.lampsOwned);
+    free(d.lampRole);
     d = Def();
 }
 
@@ -355,6 +359,79 @@ inline bool lampLenses(Def& d) {
     }
     free(rest);
     free(bound);
+    return true;
+}
+
+// ---- amber rear indicators (v93) ----
+// BeamNG's US trucks (the Gavril D-Series) have red stop / turn tail lamps: each section runs on signal_L or
+// signal_R and the brake, so the rear indicators blink red with the brake lamps. The user wants them amber,
+// apart from the brake lamps. On a car with no rear indicator of its own, a side whose stop / turn lamps come
+// in sections with and without the tail light (lowhighbeam) is split: the sections without it become amber
+// indicators (the signal alone, LAMP_SIGNAL), those with it stay red tail and brake lamps (no signal). A side
+// with one kind of section keeps BeamNG's red stop / turn lamps. Done on a copy of the lamp table, so every
+// lamp user sees the rewired lamps.
+enum LampRole : uint8_t { ROLE_AS_IS, ROLE_AMBER_TURN, ROLE_TAIL_BRAKE };
+const float kAmber[3] = {1.0f, 0.5f, 0.06f};  // tools/beam_render.py LAMP_LIGHT[LAMP_SIGNAL]
+inline bool lampHas(const LampDef& L, int e) {
+    for (int k = 0; k < L.nE; ++k) if (L.e[k] == e) return true;
+    return false;
+}
+inline bool lampRoles(Def& d) {
+    if (!d.nLamp) return true;
+    V3 head = v3(0, 0, 0), tail = v3(0, 0, 0);
+    int nh = 0, nt = 0;
+    for (int l = 0; l < d.nLamp; ++l) {
+        V3 p;
+        if (!restAt(d, d.lamps[l].n, d.lamps[l].c, &p)) continue;
+        if (d.lamps[l].kind == LAMP_HEAD) head = head + p, ++nh;
+        if (d.lamps[l].kind == LAMP_TAIL) tail = tail + p, ++nt;
+    }
+    if (!nh || !nt) return true;
+    head = head * (1.0f / (float)nh);
+    tail = tail * (1.0f / (float)nt);
+    // a side's rear indicators: indicator lamps nearer the tail lamps than the headlights
+    bool rear[2] = {false, false};
+    int withTail[2] = {0, 0}, without[2] = {0, 0};
+    for (int l = 0; l < d.nLamp; ++l) {
+        const LampDef& L = d.lamps[l];
+        V3 p;
+        if (!restAt(d, L.n, L.c, &p)) continue;
+        if (L.kind == LAMP_SIGNAL && len(p - tail) < len(p - head)) {
+            rear[0] = rear[0] || lampHas(L, E_SIGNAL_L) || lampHas(L, E_HAZARD);
+            rear[1] = rear[1] || lampHas(L, E_SIGNAL_R) || lampHas(L, E_HAZARD);
+        }
+        if (L.kind != LAMP_TAIL || !lampHas(L, E_BRAKE)) continue;
+        const int side = lampHas(L, E_SIGNAL_L) ? 0 : lampHas(L, E_SIGNAL_R) ? 1 : -1;
+        if (side >= 0) ++(lampHas(L, E_LOWHIGHBEAM) ? withTail : without)[side];
+    }
+    const bool split[2] = {!rear[0] && withTail[0] && without[0], !rear[1] && withTail[1] && without[1]};
+    if (!split[0] && !split[1]) return true;
+    d.lampsOwned = (LampDef*)malloc(sizeof(LampDef) * (size_t)d.nLamp);
+    d.lampRole = (uint8_t*)calloc((size_t)d.nLamp, 1);
+    if (!d.lampsOwned || !d.lampRole) return false;
+    memcpy(d.lampsOwned, d.lamps, sizeof(LampDef) * (size_t)d.nLamp);
+    for (int l = 0; l < d.nLamp; ++l) {
+        LampDef& L = d.lampsOwned[l];
+        if (L.kind != LAMP_TAIL || !lampHas(L, E_BRAKE)) continue;
+        const int side = lampHas(L, E_SIGNAL_L) ? 0 : lampHas(L, E_SIGNAL_R) ? 1 : -1;
+        if (side < 0 || !split[side]) continue;
+        const bool amber = !lampHas(L, E_LOWHIGHBEAM);
+        int n = 0;
+        for (int k = 0; k < L.nE; ++k) {
+            const bool signal = L.e[k] == E_SIGNAL_L || L.e[k] == E_SIGNAL_R || L.e[k] == E_HAZARD;
+            if (signal != amber) continue;  // an indicator keeps only its signal, a tail lamp all but it
+            L.e[n] = L.e[k];
+            L.w[n++] = L.w[k];
+        }
+        for (int k = n; k < 4; ++k) L.e[k] = 0, L.w[k] = 0;
+        L.nE = (uint8_t)n;
+        if (amber) {
+            L.kind = LAMP_SIGNAL;
+            memcpy(L.colour, kAmber, sizeof L.colour);
+        }
+        d.lampRole[l] = amber ? ROLE_AMBER_TURN : ROLE_TAIL_BRAKE;
+    }
+    d.lamps = d.lampsOwned;
     return true;
 }
 
@@ -601,7 +678,7 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
         for (int i = 0; i < d.nMat; ++i) d.lampOf[i] = -1;
         for (uint32_t i = 0; i < nl; ++i) d.lampOf[d.lamps[i].mat] = (int16_t)i;
         d.nLamp = (int)nl; d.nLampGroup = (int)ng; d.nLampTrig = (int)nt;
-        if (!lampLenses(d)) return fail("out of memory");
+        if (!lampLenses(d) || !lampRoles(d)) return fail("out of memory");
     }
     return true;
 }
