@@ -466,7 +466,7 @@ inline void buildGrid(Grid& g, const sb::Car& c, float dt) {
     g.nShape = g.seen = g.read = g.solid = 0;
     if (!sc) return;
     sb::V3 lo, hi;
-    sb::bounds(c, &lo, &hi);
+    sb::bodyBounds(c, &lo, &hi);  // v94: not a piece left behind (the grid is at most 16 m across: it missed the car)
     float m = 0.7f + fabsf(c.speed) * fminf(dt, 0.1f) * 1.5f;
     const float cell = 0.1f;
     float org[3] = {floorf((lo.x - m) / cell) * cell, floorf((lo.y - m) / cell) * cell, floorf((lo.z - m) / cell) * cell};

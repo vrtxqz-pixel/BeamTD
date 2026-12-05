@@ -27,6 +27,13 @@ struct DefGl {
     GLuint tex[256];
     GLuint detail[sb::kMaxDetail];  // v93: the detail maps (LOK1 v2), texture unit 2
     sbs::Graph graph;  // the nodes' beam neighbours, for the softer crash creases (native/sb_smooth.h)
+    struct Torn {      // v94: the node pairs that hold the skin together (tornBuild)
+        uint16_t *a, *b;
+        float* lim2;          // a pair is torn past this squared length
+        int32_t *vp, *tp;     // each vertex's frame pairs (2), each triangle's corner pairs (3); -1 none
+        int n;
+        bool tried;
+    } torn;
     bool graphTried;
 };
 struct CarGl {
@@ -37,10 +44,17 @@ struct CarGl {
     unsigned frame;
     bool primed;
     sbs::Scratch smooth;
+    uint8_t* torn;       // v94: each of its model's skin pairs torn (null until a beam broke)
+    GLuint ibo;          // its own index buffer: the torn triangles collapsed (tornIbo: in use)
+    bool tornIbo, tornDirty;
+    unsigned tornAt;     // the frame it was last looked at, + 1
 };
 DefGl gDef[kMaxDefs];
 CarGl gCar[kMaxCarsGl];
 GLuint gDead[kMaxCarsGl];  // node textures of cars removed since the last draw (deleted on the GL thread)
+GLuint gDeadBuf[kMaxCarsGl];  // v94: and their own index buffers
+int gNDeadBuf;
+int gTornHidden;  // v94: triangles the last remade index buffer left out (the harness, tests)
 int gNDead;
 bool gProgFailed;
 int gDrawn, gTris;  // the last frame's (harness)
@@ -439,6 +453,8 @@ inline bool carNodes(int ci, const sb::Car& c, unsigned frame, const sbs::Graph*
 inline void release(int ci) {
     CarGl& g = gCar[ci];
     if (g.nodes && gNDead < kMaxCarsGl) gDead[gNDead++] = g.nodes;
+    if (g.ibo && gNDeadBuf < kMaxCarsGl) gDeadBuf[gNDeadBuf++] = g.ibo;
+    free(g.torn);
     free(g.cur);
     free(g.prev);
     sbs::scratchFree(g.smooth);
@@ -545,6 +561,10 @@ struct Saved {
 // The GL state every draw starts from; the deferred pass keeps the engine's depth function.
 inline void prepare(Saved& s) {
     s.save();
+    if (gNDeadBuf) {
+        glDeleteBuffers(gNDeadBuf, gDeadBuf);
+        gNDeadBuf = 0;
+    }
     if (gNDead) {
         glDeleteTextures(gNDead, gDead);
         gNDead = 0;
@@ -572,6 +592,126 @@ inline void prepare(Saved& s) {
 // draws its lit material, opaque, with the engine's emissive (the material target's .w) at its level, and
 // (v91) no darker than its light's colour: a lit look the converter baked dark (the pickup's front headlight
 // layer, a dark green-grey 1.6 cm ahead of its bright one) glows like the lamp.
+// ---- v94: torn skin ---------------------------------------------------------------------------------
+// A vertex hangs on three nodes of its own part (BeamNG's flexbody groups), but a part can tear in two (an
+// exhaust caught on a pole), and its triangles then stretched from the car to the piece left behind, tens of
+// metres. The pairs that hold the skin together are each vertex's frame (n0-n1, n0-n2) and each triangle's
+// corners' first nodes; a pair over 2.5 times its rest length and 0.4 m more is torn, and a triangle on a torn
+// pair is not drawn (the car's own index buffer, those triangles collapsed): a gap where it tore.
+inline void tornBuild(DefGl::Torn& t, const sb::Def& d) {
+    t.tried = true;
+    const int nn = d.nNodes, nt = d.nIdx / 3;
+    if (!d.verts || !d.idx || !d.nodes || nt <= 0 || nn <= 1 || nn > 65535) return;
+    size_t cap = 1;
+    while (cap < ((size_t)d.nVert * 2 + (size_t)d.nIdx) * 2) cap <<= 1;
+    uint32_t* key = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    int32_t* at = (int32_t*)malloc(cap * sizeof(int32_t));
+    t.vp = (int32_t*)malloc(sizeof(int32_t) * 2 * (size_t)d.nVert);
+    t.tp = (int32_t*)malloc(sizeof(int32_t) * 3 * (size_t)nt);
+    if (!key || !at || !t.vp || !t.tp) {
+        free(key); free(at); free(t.vp); free(t.tp);
+        t.vp = t.tp = nullptr;
+        return;
+    }
+    memset(key, 0xFF, cap * sizeof(uint32_t));
+    int n = 0;
+    auto pair = [&](int a, int b) -> int32_t {  // the pair's index, -1 for none (a wheel's frame, one node)
+        if (a == b || a >= nn || b >= nn) return -1;
+        if (a > b) { const int s = a; a = b; b = s; }
+        const uint32_t k = (uint32_t)a << 16 | (uint32_t)b;
+        size_t i = (k * 2654435761u) & (cap - 1);
+        while (key[i] != 0xFFFFFFFFu) {
+            if (key[i] == k) return at[i];
+            i = (i + 1) & (cap - 1);
+        }
+        key[i] = k;
+        at[i] = n;
+        return n++;
+    };
+    for (int v = 0; v < d.nVert; ++v) {
+        t.vp[2 * v] = pair(d.verts[v].n[0], d.verts[v].n[1]);
+        t.vp[2 * v + 1] = pair(d.verts[v].n[0], d.verts[v].n[2]);
+    }
+    for (int k = 0; k < nt; ++k)
+        for (int e = 0; e < 3; ++e)
+            t.tp[3 * k + e] = pair(d.verts[d.idx[3 * k + e]].n[0], d.verts[d.idx[3 * k + (e + 1) % 3]].n[0]);
+    t.a = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)(n + 1));
+    t.b = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)(n + 1));
+    t.lim2 = (float*)malloc(sizeof(float) * (size_t)(n + 1));
+    if (t.a && t.b && t.lim2) {
+        for (size_t i = 0; i < cap; ++i) {
+            if (key[i] == 0xFFFFFFFFu) continue;
+            const int j = at[i], a = (int)(key[i] >> 16), b = (int)(key[i] & 0xFFFF);
+            t.a[j] = (uint16_t)a;
+            t.b[j] = (uint16_t)b;
+            const float* pa = d.nodes[a].pos;
+            const float* pb = d.nodes[b].pos;
+            const float r = sqrtf((pa[0] - pb[0]) * (pa[0] - pb[0]) + (pa[1] - pb[1]) * (pa[1] - pb[1]) + (pa[2] - pb[2]) * (pa[2] - pb[2]));
+            const float lim = fmaxf(2.5f * r, r + 0.4f);
+            t.lim2[j] = lim * lim;
+        }
+        t.n = n;
+    }
+    free(key);
+    free(at);
+}
+
+// Once a frame for car slot ci: its torn pairs (every 4th frame, once a beam of it broke), and its index buffer
+// remade when they changed (at most every 8th frame). Between prepare() and the state's restore.
+inline void tornUpdate(int ci, DefGl& dg, const sb::Def& d, const sb::Car& c, unsigned frame) {
+    CarGl& cg = gCar[ci];
+    if (cg.tornAt == frame + 1) return;
+    const bool look = (frame & 3) == 0, remake = cg.tornDirty && (frame & 7) == 0;
+    if (!look && !remake) return;
+    cg.tornAt = frame + 1;
+    if (!dg.torn.tried) tornBuild(dg.torn, d);
+    const DefGl::Torn& t = dg.torn;
+    if (!t.n || !c.x || !c.broken || c.n != d.nNodes) return;
+    if (!cg.torn) {
+        bool any = false;
+        for (int i = 0; i < d.nBeams && !any; ++i) any = c.broken[i] != 0;
+        if (!any) return;
+        cg.torn = (uint8_t*)calloc((size_t)t.n, 1);
+        if (!cg.torn) return;
+    }
+    if (look) {
+        for (int i = 0; i < t.n; ++i) {
+            const int a = t.a[i], b = t.b[i];
+            const float dx = c.x[a] - c.x[b], dy = c.y[a] - c.y[b], dz = c.z[a] - c.z[b];
+            const uint8_t on = dx * dx + dy * dy + dz * dz > t.lim2[i] ? 1 : 0;
+            if (on != cg.torn[i]) { cg.torn[i] = on; cg.tornDirty = true; }
+        }
+    }
+    if (!cg.tornDirty || (frame & 7) != 0) return;
+    cg.tornDirty = false;
+    const int nt = d.nIdx / 3;
+    uint32_t* idx = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)d.nIdx);
+    if (!idx) return;
+    memcpy(idx, d.idx, sizeof(uint32_t) * (size_t)d.nIdx);
+    auto on = [&](int32_t p) { return p >= 0 && cg.torn[p]; };
+    int hidden = 0;
+    for (int k = 0; k < nt; ++k) {
+        const uint32_t* v = d.idx + 3 * k;
+        if (on(t.tp[3 * k]) || on(t.tp[3 * k + 1]) || on(t.tp[3 * k + 2]) || on(t.vp[2 * v[0]]) || on(t.vp[2 * v[0] + 1]) ||
+            on(t.vp[2 * v[1]]) || on(t.vp[2 * v[1] + 1]) || on(t.vp[2 * v[2]]) || on(t.vp[2 * v[2] + 1])) {
+            idx[3 * k + 1] = idx[3 * k + 2] = idx[3 * k];
+            ++hidden;
+        }
+    }
+    if (hidden) {
+        if (!cg.ibo) glGenBuffers(1, &cg.ibo);
+        glBindVertexArray(0);  // the element buffer binding is the bound VAO's
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, cg.ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)sizeof(uint32_t) * d.nIdx, idx, GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
+    cg.tornIbo = hidden > 0;
+    gTornHidden = hidden;
+    free(idx);
+}
+// The index buffer car slot ci draws from (its VAO is bound): its own while part of its skin is torn.
+inline void bindIndices(const DefGl& g, const CarGl& cg) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, cg.tornIbo && cg.ibo ? cg.ibo : g.ibo); }
+
 inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass, float glassSeen,
                     const float* lamps = nullptr) {
     glActiveTexture(GL_TEXTURE1);
@@ -583,6 +723,7 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
     glUniform1i(pr.tex, 0);
     if (pr.detail >= 0) glUniform1i(pr.detail, 2);
     glBindVertexArray(g.vao);
+    bindIndices(g, cg);
     if (!g.hasAo) glVertexAttrib4f(4, 1, 1, 1, 1);
     if (pr.glassSeen >= 0) glUniform1f(pr.glassSeen, glassSeen);
     for (int s = 0; s < d.nSub; ++s) {
@@ -745,6 +886,7 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
         if (!sbs::graphBuild(dg.graph, d)) LOG("soft-body car %s: no softer crash creases (no reference nodes or out of memory)", d.name);
     }
     if (!carNodes(ci, c, f.frame, dg.graph.ok ? &dg.graph : nullptr)) return;
+    tornUpdate(ci, dg, d, c, f.frame);
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
     const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};
@@ -807,6 +949,7 @@ inline void drawDepth(const float* lightVp, int ci, int di, const sb::Def& d, co
         if (!sbs::graphBuild(dg.graph, d)) LOG("soft-body car %s: no softer crash creases (no reference nodes or out of memory)", d.name);
     }
     if (!carNodes(ci, c, frame, dg.graph.ok ? &dg.graph : nullptr)) return;
+    tornUpdate(ci, dg, d, c, frame);
     sb::V3 lo, hi;
     sb::bounds(c, &lo, &hi);
     const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};
@@ -821,6 +964,7 @@ inline void drawDepth(const float* lightVp, int ci, int di, const sb::Def& d, co
     glUniform1i(gDepth.nodeW, kNodeW);
     glUniform1i(gDepth.nodeRows, cg.rows);
     glBindVertexArray(dg.vao);
+    bindIndices(dg, cg);
     glDisable(GL_CULL_FACE);
     ++gDepthDrawn;
     for (int s = 0; s < d.nSub; ++s) {
@@ -846,8 +990,12 @@ inline void forget() {
     for (CarGl& g : gCar) {
         g.nodes = 0;
         g.primed = false;
+        g.ibo = 0;
+        g.tornIbo = false;
+        g.tornDirty = g.torn != nullptr;  // remade on the new context
     }
     gNDead = 0;
+    gNDeadBuf = 0;
     gProgFailed = gDepthFailed = false;
     gDeferred = gForward = gDepth = Prog();
     gGbDepth = gGbNormal = 0;
