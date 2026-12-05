@@ -622,6 +622,18 @@ def main():
     out += snd
     # LMP1 (optional, after SND1): the lamps (v89; older games stop reading at SND1)
     out += lamp_bytes
+    # CAM1 (v93, optional, after LMP1; tag + byte size): BeamNG's inside cameras, each bound to its own
+    # nodes like a lamp point, so the driver's eye ("dash") moves with the cab and its crash damage
+    cams = [cm for cm in getattr(v, 'cameras', [])][:8]
+    if cams:
+        body = bytearray(struct.pack('<I', len(cams)))
+        for cm in cams:
+            p = to_engine(np.array([cm['pos']]))
+            cn, cc = bind_points(p, npos, {'cam': (sorted(set(cm['nodes'])), [0])})
+            body += struct.pack('<16s3f4H4f', cm['type'].encode()[:15], *[float(x) for x in p[0]], *[int(x) for x in cn[0]], 0,
+                                *[float(x) for x in cc[0]], float(cm['fov']))
+        out += b'CAM1' + struct.pack('<I', len(body)) + body
+    step('inside cameras: %s' % (', '.join('%s %.2f %.2f %.2f' % (cm['type'], *cm['pos']) for cm in cams) or 'none'))
     Path(a.out).write_bytes(bytes(out))
 
     rep = {

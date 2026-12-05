@@ -56,6 +56,11 @@ struct Slot {
     int testLights, testSignal;
     float testBrake;
     bool testReverse;
+    // v93: its last clear spots (noteClear), oldest first: where the repair and recover fall back to
+    struct Spot { sb::V3 origin, fwd; };
+    Spot clear[8];
+    int nClear;
+    double clearAt, hitAt;
 };
 Slot gCars[kMaxCars];
 bool gSbEngineOff;  // the driving HUD's START / STOP: the driven car's engine switched off
@@ -92,6 +97,17 @@ const float kFallOut = -120.0f;  // a car whose middle falls below this left the
 double gStepMs, gGridMs, gPoseMs;  // the last frame, all cars
 float gFitGround;  // the last fit check: the ground it found, the level cells inside the car (-1: none checked)
 int gFitInside;
+sb::V3 gFitTowards;  // v93: and the summed direction from the car to what was in it (the repair's ring search)
+// v93: a BeamNG map's part of the fit check (bmsb::blocked): the car's nodes P relative to sh, its
+// beams (skip: left out) and centre; the blocked count (0: clear, or no map). Game thread only.
+inline int mapBlocked(sb::V3 sh, const sb::V3* P, int n, const sb::BeamDef* beams, int nb, const uint8_t* skip, sb::V3 centre) {
+    if (!bmapg::g.active) return 0;
+    static sb::MapStore st;
+    static bmap::Tri* scratch;
+    if (!scratch) scratch = (bmap::Tri*)malloc(sizeof(bmap::Tri) * bmapg::kScratch);
+    if (!scratch) return 0;
+    return bmsb::blocked(bmapg::g.map, st, scratch, bmapg::kScratch, sh, P, n, beams, nb, skip, centre, &gFitTowards);
+}
 
 inline void say(const char* m) { snprintf(gMsg, sizeof gMsg, "%s", m); gMsgAt = nowSec(); }
 // 0-100 for the HUD from how far the beams have bent in total (a 50 km/h wall crash bends about 9 m);
@@ -623,6 +639,7 @@ inline bool start() {
 }  // namespace job
 
 inline void post(void* phys, void* sc, float fdt, double now);  // below
+inline void noteClear(Slot& s, bool hit, double now);           // below (v93)
 
 inline void finish() {
     if (!job::gOut) return;
@@ -992,6 +1009,7 @@ inline void post(void* phys, void* sc, float fdt, double now) {
                 freeSlot(s, true);
                 continue;
             }
+            if (i == gSbDrive) noteClear(s, c.nImpacts > 0 || c.carHits > 0, now);
             gCarHits[i] += c.carHits;
             c.carHits = 0;
             sb::visuals(c);
@@ -1099,6 +1117,7 @@ inline float restY(const sb::Def& d, float groundY) {
 // Whether car ci fits at (x, z) facing yaw: it stands on the highest ground under its middle and
 // wheels (searched down from searchTop), and nothing of the level is inside it above 12 cm over its
 // tyres' bottom (a car spawned round a rock or a kerb has nodes inside them and tears itself apart).
+// On a BeamNG map (v93) also none of its map's walls or props across it (mapBlocked).
 // *at: where to spawn it.
 inline bool fits(int ci, float x, float z, float yaw, float searchTop, sb::V3* at) {
     void* sc = gPhysScene;
@@ -1151,15 +1170,43 @@ inline bool fits(int ci, float x, float z, float yaw, float searchTop, sb::V3* a
     sampleLevel(sc, org, dims, cell, g, tags);
     sb::Q qi = sb::qconj(q);
     int inside = 0;
+    sb::V3 tw = sb::v3(0, 0, 0);
     for (int zc = 0; zc < dims[2] && !inside; ++zc)
         for (int yc = 0; yc < dims[1]; ++yc)
             for (int xc = 0; xc < dims[0]; ++xc) {
                 if (!g[(size_t)xc + (size_t)dims[0] * ((size_t)yc + (size_t)dims[1] * zc)]) continue;
                 sb::V3 l = sb::qrot(qi, sb::v3(org[0] + (xc + 0.5f) * cell, org[1] + (yc + 0.5f) * cell, org[2] + (zc + 0.5f) * cell) - *at);
-                if (l.x > lo.x + 0.05f && l.x < hi.x - 0.05f && l.z > lo.z + 0.05f && l.z < hi.z - 0.05f && l.y > lowest + 0.12f && l.y < hi.y) ++inside;
+                if (l.x > lo.x + 0.05f && l.x < hi.x - 0.05f && l.z > lo.z + 0.05f && l.z < hi.z - 0.05f && l.y > lowest + 0.12f && l.y < hi.y) {
+                    ++inside;
+                    tw = tw + sb::qrot(q, l);
+                }
             }
     free(g);
     gFitInside = inside;
+    gFitTowards = tw;
+    if (inside) return false;
+    // v93: a BeamNG map's walls, buildings and props (not in the level's voxels)
+    if (bmapg::g.active) {
+        static sb::V3* P;
+        static int capP;
+        if (capP < d.nNodes) {
+            free(P);
+            P = (sb::V3*)malloc(sizeof(sb::V3) * (size_t)d.nNodes);
+            capP = P ? d.nNodes : 0;
+        }
+        if (!P) return false;
+        sb::V3 rc = sb::v3(0, 0, 0);
+        float m = 0;
+        for (int k = 0; k < d.nNodes; ++k) {
+            const sb::V3 p = sb::v3(d.nodes[k].pos[0], d.nodes[k].pos[1], d.nodes[k].pos[2]);
+            P[k] = sb::qrot(q, p);
+            rc = rc + p * d.nodes[k].mass;
+            m += d.nodes[k].mass;
+        }
+        rc = m > 0 ? rc * (1.0f / m) : (lo + hi) * 0.5f;
+        inside = mapBlocked(*at, P, d.nNodes, d.beams, d.nBeams, nullptr, sb::qrot(q, rc));
+        gFitInside = inside;
+    }
     return inside == 0;
 }
 
@@ -1273,6 +1320,32 @@ inline int luaSetDamage(lua_State* L) {
     return 0;
 }
 
+// ---- the driving camera (the HUD's camera button; files/sb_camera.txt, v93) ------------------------
+// gChaseMode: chase, far, near, and inside a soft-body car with a driver's eye (CAM1), kept between games.
+bool gCamModeRead;
+inline bool camModePath(char* out, size_t n) {
+    char files[400];
+    if (!modFilesDir(files, sizeof files)) return false;
+    snprintf(out, n, "%s/sb_camera.txt", files);
+    return true;
+}
+inline void camModeRead() {
+    if (gCamModeRead) return;
+    gCamModeRead = true;
+    char p[500], t[16] = "";
+    int m = 0;
+    if (camModePath(p, sizeof p) && tdmod::readFile(p, t, sizeof t) && sscanf(t, "%d", &m) == 1 && m >= 0 && m <= 3) gChaseMode = m;
+}
+inline void setCamMode(int m) {
+    gChaseMode = m < 0 || m > 3 ? 0 : m;
+    char p[500], t[16];
+    int n = snprintf(t, sizeof t, "%d\n", gChaseMode);
+    if (camModePath(p, sizeof p)) tdmod::writeFile(p, t, (size_t)n);
+}
+// The driven soft-body car has a driver's eye (cars converted before v93 have none).
+inline bool hasEye() { return gSbDrive >= 0 && gCars[gSbDrive].used && gCars[gSbDrive].car.d && gCars[gSbDrive].car.d->eyeCam >= 0; }
+float gInsideDrawOff = -1;  // drawDeferred: the drawn view's distance from the drawn car's eye (m), -1 not inside
+
 // ---- driving ---------------------------------------------------------------------------------------
 // The car within reach of the player's feet (its node box, sideways), or -1.
 inline int nearest(Vec3 feet, float reach) {
@@ -1312,45 +1385,143 @@ inline void exitCar(void* cam) {
     gBodyValid = true;
 }
 
-// The driving HUD's repair: the driven car replaced by a new one of its kind where it stands, facing its
-// way, on the ground found there (fits); the old one stays when there is no room.
-inline bool repairDriven() {
-    if (gSbDrive < 0 || !gCars[gSbDrive].used) return false;
-    Slot& s = gCars[gSbDrive];
-    const sb::Car& c = s.car;
-    int ci = s.cat;
-    sb::V3 f = sb::v3(c.fwd.x, 0, c.fwd.z);
-    if (sb::len(f) < 0.2f) f = sb::v3(-c.up.x, 0, -c.up.z);
-    if (sb::len(f) < 0.2f) f = sb::v3(0, 0, -1);
-    f = sb::unit(f);
-    float yaw = atan2f(-f.x, -f.z);
-    // its node frame's origin: the old centre less the new car's rest centre, turned by yaw (carInit's)
-    const sb::Def& d = gDefs[ci];
+// A car's rest centre (mass-weighted, its own frame): where carInit puts the node frame's origin.
+inline sb::V3 restCentre(const sb::Def& d) {
     sb::V3 rc = sb::v3(0, 0, 0);
     float m = 0;
     for (int k = 0; k < d.nNodes; ++k) {
         rc = rc + sb::v3(d.nodes[k].pos[0], d.nodes[k].pos[1], d.nodes[k].pos[2]) * d.nodes[k].mass;
         m += d.nodes[k].mass;
     }
-    if (m > 0) rc = rc * (1.0f / m);
-    sb::Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
-    sb::V3 off = sb::qrot(q, rc);
-    sb::V3 at;
-    // where it stood, else up to a metre along or beside it (a kerb under its overhang must not refuse it)
-    const float along[7] = {0, 0.5f, -0.5f, 0, 0, 1.0f, -1.0f}, side[7] = {0, 0, 0, 0.6f, -0.6f, 0, 0};
-    bool ok = false;
+    return m > 0 ? rc * (1.0f / m) : rc;
+}
+inline sb::V3 flatFwd(const sb::V3& fwd, const sb::V3& up) {
+    sb::V3 f = sb::v3(fwd.x, 0, fwd.z);
+    if (sb::len(f) < 0.2f) f = sb::v3(-up.x, 0, -up.z);  // nose up or down: its roof says where it faced
+    if (sb::len(f) < 0.2f) f = sb::v3(0, 0, -1);
+    return sb::unit(f);
+}
+
+// v93: where a new car of slot s's kind fits near where s's car stands (repairDriven, recoverDriven):
+// there or up to a metre along or beside it, then 2-4 m round it, the side away from what blocked it
+// there first (sb::placeTries; within 1 m above and 2 m below its lowest node: not onto a roof or down a
+// drop), else its last clear spots, newest first. *at (fits' spawn point) and *yaw. False: nowhere.
+inline bool findPlace(Slot& s, sb::V3* at, float* yaw) {
+    const sb::Car& c = s.car;
+    const int ci = s.cat;
+    if (!loadDef(ci)) return false;
+    const sb::V3 rc = restCentre(gDefs[ci]);
+    // fits' spawn point for the node frame's origin at o facing yw (carInit's: o less the turned rest centre)
+    auto base = [&](sb::V3 o, float yw, float* x, float* z) {
+        sb::V3 off = sb::qrot(sb::Q{0, sinf(yw * 0.5f), 0, cosf(yw * 0.5f)}, rc);
+        *x = o.x - off.x;
+        *z = o.z - off.z;
+    };
+    const sb::V3 f = flatFwd(c.fwd, c.up);
+    *yaw = atan2f(-f.x, -f.z);
+    sb::V3 lo, hi;
+    sb::bounds(c, &lo, &hi);
+    float bx, bz;
+    base(c.origin, *yaw, &bx, &bz);
+    const bool was = s.used;
     s.used = false;  // fits keeps clear of the other cars, not of this one
-    for (int k = 0; k < 7 && !ok; ++k)
-        ok = fits(ci, c.origin.x - off.x + f.x * along[k] - f.z * side[k], c.origin.z - off.z + f.z * along[k] + f.x * side[k], yaw,
-                  c.origin.y + 3.0f, &at);
-    s.used = true;
-    if (!ok) { say("No room to repair it here"); return false; }
+    sb::V3 tries[7 + 36], towards = sb::v3(0, 0, 0);
+    int n = sb::placeTries(f, towards, tries, 7);
+    bool ok = false;
+    for (int k = 0; k < n && !ok; ++k) {
+        ok = fits(ci, bx + tries[k].x, bz + tries[k].z, *yaw, c.origin.y + 3.0f, at) && gFitGround < lo.y + 1.0f && gFitGround > lo.y - 2.0f;
+        if (!ok && k == 0) towards = gFitTowards;
+    }
+    if (!ok) {
+        n = sb::placeTries(f, towards, tries, 7 + 36);
+        for (int k = 7; k < n && !ok; ++k)
+            ok = fits(ci, bx + tries[k].x, bz + tries[k].z, *yaw, c.origin.y + 3.0f, at) && gFitGround < lo.y + 1.0f && gFitGround > lo.y - 2.0f;
+    }
+    for (int k = s.nClear - 1; k >= 0 && !ok; --k) {
+        const Slot::Spot& p = s.clear[k];
+        float yw = atan2f(-p.fwd.x, -p.fwd.z), x, z;
+        base(p.origin, yw, &x, &z);
+        if ((ok = fits(ci, x, z, yw, p.origin.y + 3.0f, at))) *yaw = yw;
+    }
+    s.used = was;
+    return ok;
+}
+
+// v93: the driven car's clear spots (findPlace's last resort), from post after each step: every half
+// second while it stands upright on three wheels or more, not hit for a second (a crash or another car),
+// 1.5 m or more from the last one; the last 8 kept.
+inline void noteClear(Slot& s, bool hit, double now) {
+    const sb::Car& c = s.car;
+    if (hit) s.hitAt = now;
+    if (now - s.clearAt < 0.5 || now - s.hitAt < 1.0 || c.up.y < 0.9f || fabsf(c.speed) > 30.0f) return;
+    int wheels = 0;
+    for (int k = 0; k < c.d->nWheels; ++k) wheels += c.wContact[k] ? 1 : 0;
+    if (wheels < (c.d->nWheels < 3 ? c.d->nWheels : 3)) return;
+    s.clearAt = now;
+    if (s.nClear && sb::len(c.origin - s.clear[s.nClear - 1].origin) < 1.5f) return;
+    if (s.nClear == 8) { memmove(s.clear, s.clear + 1, sizeof(Slot::Spot) * 7); --s.nClear; }
+    s.clear[s.nClear++] = Slot::Spot{c.origin, flatFwd(c.fwd, c.up)};
+}
+
+// The driving HUD's repair: the driven car replaced by a new one of its kind where it stands, facing its
+// way, on the ground found there (fits); v93: else near it or where it last stood clear (findPlace). The
+// old one stays when there is no room.
+inline bool repairDriven() {
+    if (gSbDrive < 0 || !gCars[gSbDrive].used) return false;
+    Slot& s = gCars[gSbDrive];
+    const int ci = s.cat;
+    sb::V3 at;
+    float yaw;
+    if (!findPlace(s, &at, &yaw)) { say("No room to repair it here"); return false; }
+    Slot::Spot keep[8];
+    const int nKeep = s.nClear;
+    memcpy(keep, s.clear, sizeof keep);
     freeSlot(s, false);
     int slot = spawn(gApp, ci, at, yaw);
     if (slot < 0) return false;
     gSbDrive = slot;
     gSbEngineOff = false;
+    memcpy(gCars[slot].clear, keep, sizeof keep);  // the new car keeps the old one's clear spots
+    gCars[slot].nClear = nKeep;
     return true;
+}
+
+// The driving HUD's recover: back on its wheels where it is, its damage kept (sb::upright). v93: on a
+// BeamNG map, when that leaves it across a wall or prop (mapBlocked), moved where a repair would put a
+// new one (findPlace), its lowest node 15 cm over the ground there. Returns the blocked count it was
+// left with (0: clear).
+inline int recoverDriven() {
+    if (gSbDrive < 0 || !gCars[gSbDrive].used) return 0;
+    finish();
+    Slot& s = gCars[gSbDrive];
+    sb::Car& c = s.car;
+    sb::upright(c, 0.15f);
+    auto check = [&]() {
+        static sb::V3* P;
+        static int capP;
+        if (capP < c.n) {
+            free(P);
+            P = (sb::V3*)malloc(sizeof(sb::V3) * (size_t)c.n);
+            capP = P ? c.n : 0;
+        }
+        if (!P) return 0;
+        for (int k = 0; k < c.n; ++k) P[k] = sb::nodeL(c, k);
+        return mapBlocked(c.anchor, P, c.n, c.d->beams, c.d->nBeams, c.broken, c.origin - c.anchor);
+    };
+    int bad = check();
+    if (!bad) return 0;
+    sb::V3 at;
+    float yaw;
+    if (!findPlace(s, &at, &yaw)) { say("No room to recover it here"); return bad; }
+    sb::V3 f = sb::v3(-sinf(yaw), 0, -cosf(yaw));  // findPlace's yaw: a last clear spot may face elsewhere
+    sb::upright(c, 0.15f, &f);
+    const sb::V3 to = at + sb::qrot(sb::Q{0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)}, restCentre(gDefs[s.cat]));
+    sb::V3 lo, hi;
+    sb::bounds(c, &lo, &hi);
+    sb::shift(c, sb::v3(to.x - c.origin.x, gFitGround + 0.15f - lo.y, to.z - c.origin.z));
+    bad = check();
+    LOG("soft-body car %d recovered off the map's walls to %.2f %.2f %.2f: %d still blocked", gSbDrive, c.origin.x, c.origin.y, c.origin.z, bad);
+    return bad;
 }
 
 // Every frame from driveFrame: DRIVE / EXIT for soft-body cars and their controls. True when it
@@ -1397,7 +1568,7 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
     if (!blocked) {
         if (hudTap(HUD_UP)) { finish(); sb::shiftGear(gCars[gSbDrive].car, 1); }
         if (hudTap(HUD_DOWN)) { finish(); sb::shiftGear(gCars[gSbDrive].car, -1); }
-        if (hudTap(HUD_RECOVER)) { finish(); sb::upright(gCars[gSbDrive].car, 0.15f); }
+        if (hudTap(HUD_RECOVER)) recoverDriven();
         if (hudTap(HUD_REPAIR) && repairDriven()) return true;
     }
     if (blocked) up = down = fast = false;
@@ -1443,6 +1614,39 @@ inline bool chaseCam(float dt) {
             *camYawP(cam) += off * drv::gCamYawSign * fminf(1.0f, fdt * 2.0f);
         }
     }
+    // v93: inside, at the driver's eye (BeamNG's dash camera on the cab's nodes: it moves with the cab and
+    // its crash damage). The view turns and tilts with the car; the finger looks round, at most 125 degrees
+    // to either side and 50 down / 35 up from the car's nose, and it swings back ahead as in the chase view.
+    sb::V3 eyeW;
+    static float lastPitch;
+    float pitchCar = asinf(fmaxf(-1.0f, fminf(1.0f, sb::unit(c.fwd).y)));
+    if (gChaseMode == 3 && sb::eyeAt(c, &eyeW)) {
+        if (e_basis && drv::gCamYawSign != 0) {
+            Vec3 f = camFwd(cam);
+            float rel = drv::wrapPi(atan2f(f.x, f.z) - heading), lim = 2.18f;
+            if (fabsf(rel) > lim) *camYawP(cam) += (copysignf(lim, rel) - rel) * drv::gCamYawSign;
+        }
+        if (e_basis && drv::gCamPitchSign != 0) {
+            if (gCamDist == 0) *camPitchP(cam) += (pitchCar - lastPitch) * drv::gCamPitchSign;  // tilts with the car
+            float elev = camElevation(cam);
+            if (elev < pitchCar - 0.87f) *camPitchP(cam) += (pitchCar - 0.87f - elev) * drv::gCamPitchSign;
+            if (elev > pitchCar + 0.6f) *camPitchP(cam) += (pitchCar + 0.6f - elev) * drv::gCamPitchSign;
+        }
+        lastPitch = pitchCar;
+        Vec3 eye = {eyeW.x, eyeW.y, eyeW.z};
+        camPos(cam) = eye;
+        gLastWritten = eye;
+        gCamDist = 0;
+        gEye = kStand;
+        sb::V3 lo, hi;
+        sb::bounds(c, &lo, &hi);
+        gBody = Vec3{c.origin.x, lo.y + kStand, c.origin.z};
+        gVelY = 0;
+        gSpeed = fabsf(c.speed);
+        gGrounded = true;
+        return true;
+    }
+    lastPitch = pitchCar;
     if (e_basis && drv::gCamPitchSign != 0) {
         float elev = camElevation(cam);
         if (elev < -1.0f) *camPitchP(cam) += (-1.0f - elev) * drv::gCamPitchSign;
@@ -1753,6 +1957,35 @@ inline const char* debugCommand(const char* cmd) {
             drv::gLastHeading = atan2f(gCars[ci].car.fwd.x, gCars[ci].car.fwd.z);
         }
         snprintf(out, sizeof out, "enter: %d", ci);
+    } else if (!strncmp(cmd, "cam", 3) && (cmd[3] == 0 || cmd[3] == ' ')) {  // "cam [mode]" (v93): the driving camera, 3 inside
+        int m = -1;
+        if (sscanf(cmd + 3, "%d", &m) == 1) setCamMode(m);
+        sb::V3 e = sb::v3(0, 0, 0);
+        bool eye = gSbDrive >= 0 && gCars[gSbDrive].used && sb::eyeAt(gCars[gSbDrive].car, &e);
+        Vec3 p = gCam ? camPos(gCam) : Vec3{0, 0, 0};
+        snprintf(out, sizeof out, "cam %d eye %d at %.3f %.3f %.3f camera %.3f %.3f %.3f drawn off %.3f", gChaseMode, eye ? 1 : 0, e.x, e.y, e.z, p.x, p.y, p.z,
+                 gInsideDrawOff);
+    } else if (!strcmp(cmd, "repair")) {  // v93: the driving HUD's repair, on the driven car
+        int was = gSbDrive;
+        bool ok = repairDriven();
+        snprintf(out, sizeof out, "repair car %d: %s, now car %d (ground %.2f, %d blocked) %s", was, ok ? "done" : "refused", gSbDrive, gFitGround, gFitInside,
+                 ok ? "" : gMsg);
+    } else if (!strcmp(cmd, "recover")) {  // v93: the driving HUD's recover, on the driven car
+        int bad = gSbDrive >= 0 ? recoverDriven() : -1;
+        const sb::Car* c = gSbDrive >= 0 && gCars[gSbDrive].used ? &gCars[gSbDrive].car : nullptr;
+        snprintf(out, sizeof out, "recover car %d: at %.2f %.2f %.2f up %.2f, %d blocked", gSbDrive, c ? c->origin.x : 0, c ? c->origin.y : 0, c ? c->origin.z : 0,
+                 c ? c->up.y : 0, bad);
+    } else if (!strncmp(cmd, "blocked", 7)) {  // "blocked [i]" (v93): car i's nodes and beams caught across a BeamNG map's walls (mapBlocked)
+        int i = atoi(cmd + 7);
+        if (i < 0 || i >= kMaxCars || !gCars[i].used) { snprintf(out, sizeof out, "no car %d", i); return out; }
+        finish();
+        const sb::Car& c = gCars[i].car;
+        sb::V3* P = (sb::V3*)malloc(sizeof(sb::V3) * (size_t)c.n);
+        if (!P) return "out of memory";
+        for (int k = 0; k < c.n; ++k) P[k] = sb::nodeL(c, k);
+        int bad = mapBlocked(c.anchor, P, c.n, c.d->beams, c.d->nBeams, c.broken, c.origin - c.anchor);
+        free(P);
+        snprintf(out, sizeof out, "blocked car %d: %d (map %d) clear spots %d", i, bad, bmapg::g.active ? 1 : 0, gCars[i].nClear);
     } else if (!strncmp(cmd, "boom ", 5)) {
         float x, y, z, s;
         if (sscanf(cmd + 5, "%f %f %f %f", &x, &y, &z, &s) == 4 && gApp) {
@@ -1898,6 +2131,14 @@ inline void drawDeferred(const void* cam, int w, int h, float fov, const void* s
     if (!fb || db == GL_NONE) return;  // not the G-buffer
     const Mat4Ret vp = h_viewProj(cam, w, h, fov);
     drawCars(false, vp.m, (const float*)stable, (const float*)old, nullptr);
+    // v93: inside, how far the camera the cars were drawn with is from the driver's eye of the car as drawn
+    // (the harness's "sb cam": the cab must not lag or lead the view)
+    sb::V3 e;
+    float ev[3];
+    if (gChaseMode == 3 && gSbDrive >= 0 && gCars[gSbDrive].used && sb::eyeAt(gCars[gSbDrive].car, &e) && sbgl::eyeFromVp(vp.m, ev))
+        gInsideDrawOff = sb::len(sb::v3(ev[0], ev[1], ev[2]) - e);
+    else
+        gInsideDrawOff = -1;
     const Mat4Ret sv = h_viewProjStable(cam, w, h, fov);
     memcpy(sbgl::gGbView, sv.m, sizeof sbgl::gGbView);
 }
