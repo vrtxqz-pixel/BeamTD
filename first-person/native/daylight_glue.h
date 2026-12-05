@@ -24,7 +24,7 @@ namespace sky {
 const size_t kSdEnv = car::k64 ? 0x138 : 0x9c;  // SkyRenderer::load: Cubemap::loadDds(path, scene + this, ...)
 const size_t kSkyTex = car::k64 ? 0x28 : 0x18;  // SkyRenderer: the cubemap name; then fog colour (+4), fog params (+0x14), rotation (+0x3c)
 const int kEnvFloats = 33;
-const int kOwned[] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 19, 20, 21, 22, 23, 24};
+const int kOwned[] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29};  // 26-29: v95, the weather's fog
 const int kSkyRot = 14;  // in skyF()
 const int kFaceSize = 256;
 const float kPi = 3.14159265f;
@@ -43,6 +43,8 @@ dl::State gState;
 bool gHaveState;
 double gMadeAt = -1;
 int gApplies;
+bool gOn;  // v95: our sky this frame (Custom sky on, or the weather on)
+inline dl::Settings levelSun(float height);
 
 inline float* env() {
     void* s = gScene ? gScene : gPhysScene;
@@ -64,8 +66,8 @@ inline GLuint& skyTex() { return *(GLuint*)((char*)gSkyR + kSkyTex); }
 inline float* skyF() { return (float*)((char*)gSkyR + kSkyTex) + 1; }  // [0..3] fog colour, [4..7] fog params, [14] rotation
 
 inline bool same(const dl::Settings& a, const dl::Settings& b) {
-    return fabsf(a.hours - b.hours) < 0.5f / 60 && fabsf(a.heading - b.heading) < 0.25f && fabsf(a.height - b.height) < 0.25f &&
-           fabsf(a.bright - b.bright) < 0.005f;
+    return a.on == b.on && fabsf(a.hours - b.hours) < 0.5f / 60 && fabsf(a.heading - b.heading) < 0.25f && fabsf(a.height - b.height) < 0.25f &&
+           fabsf(a.bright - b.bright) < 0.005f && fabsf(a.overcast - b.overcast) < 0.01f;
 }
 
 // The level's own sky back (switched off).
@@ -76,8 +78,27 @@ inline void restore() {
     skyTex() = gOrigTex;
     float* k = skyF();
     for (int i = 0; i < 3; ++i) k[i] = gOrigSky[i];
+    for (int i = 4; i < 8; ++i) k[i] = gOrigSky[i];  // v95: its copy of the fog's start, distance, amount, height exponent
     k[kSkyRot] = gOrigSky[kSkyRot];
     gApplied = false;
+    wx::g.drawCap = 0;
+}
+
+// v95: the weather's fog over the level's (env 26-29: start, distance, amount, height exponent): at full fog
+// it starts at once, hides everything by 140 m, in every direction but overhead; then nothing past that is
+// drawn (wx::g.drawCap, bmap_gl.h). Into the environment and the sky's own copy of it.
+inline void weatherFog(float* e, float* k) {
+    const float f = wx::g.fogAmt;
+    float p[4] = {gOrig[26], gOrig[27], gOrig[28], gOrig[29]};
+    if (f > 0.001f) {
+        const float d0 = fmaxf(p[1], 1.0f), t = powf(f, 0.6f);
+        p[0] = p[0] * (1.0f - f);
+        p[1] = expf(logf(d0) * (1.0f - t) + logf(140.0f) * t);
+        p[2] = p[2] + (1.0f - p[2]) * wx::smooth(0.0f, 0.6f, f);
+        p[3] = p[3] + (1.0f - p[3]) * f;
+    }
+    for (int i = 0; i < 4; ++i) e[26 + i] = p[i], k[4 + i] = p[i];
+    wx::g.drawCap = f > 0.001f ? wx::hiddenPast(p) : 0.0f;
 }
 
 // BeamNG maps (v85): their sky light at kBeamAmbient of the level's (or Pause > Sky's), so the sun
@@ -93,9 +114,9 @@ inline void beamLight() {
     if (!e) return;
     const bool on = bmapg::g.active;
     if (!on && !gBeamLit) return;
-    const float* base = gSet.on && gHaveState ? &gState.ambient.x : gOrig + 11;
+    const float* base = gOn && gHaveState ? &gState.ambient.x : gOrig + 11;
     for (int i = 0; i < 3; ++i) e[11 + i] = base[i] * (on ? kBeamAmbient : 1.0f);
-    const float fog = gSet.on && gHaveState ? gState.fogScale : gOrig[17];
+    const float fog = gOn && gHaveState ? gState.fogScale : gOrig[17];
     e[17] = fog * (on ? kBeamFog : 1.0f);
     gBeamLit = on;
 }
@@ -154,18 +175,27 @@ inline void frame() {
         gOrigTex = skyTex();
         memcpy(gOrigSky, skyF(), sizeof gOrigSky);
     }
-    if (!gSet.on) {
+    // v95: the weather (weather.h) needs our sky: with Custom sky off, ours from the level's own sun
+    dl::Settings want = gSet;
+    if (!want.on && (wx::g.overcast > 0.001f || wx::g.fogAmt > 0.001f)) {
+        want = levelSun(55.0f);
+        want.on = true;
+        want.bright = gSet.bright;
+    }
+    want.overcast = wx::g.overcast;
+    gOn = want.on;
+    if (!want.on) {
         restore();
         beamLight();
         setDark(0);
         return;
     }
     double now = nowSec();
-    if (!gHaveState || (!same(gSet, gMade) && now - gMadeAt > (dlgl::gGl.cpu ? 0.5 : 0.2))) {
-        dl::compute(gSet, &gState);
+    if (!gHaveState || (!same(want, gMade) && now - gMadeAt > (dlgl::gGl.cpu ? 0.5 : 0.2))) {
+        dl::compute(want, &gState);
         dlgl::render(gState, kFaceSize);
         gHaveState = true;
-        gMade = gSet;
+        gMade = want;
         gMadeAt = now;
     }
     const dl::State& s = gState;
@@ -178,6 +208,7 @@ inline void frame() {
     e[22] = s.fog.x, e[23] = s.fog.y, e[24] = s.fog.z;
     float* k = skyF();
     k[0] = s.fog.x, k[1] = s.fog.y, k[2] = s.fog.z;
+    weatherFog(e, k);
     skyTex() = dlgl::gGl.tex;
     k[kSkyRot] = -kPi;
     gApplied = true;
@@ -316,6 +347,17 @@ inline int luaLevel(lua_State* L) {
     l_pushnumber(L, s.height);
     return 3;
 }
+// v95: FpSetWeather(rain percent, fog percent), every frame from the HUD (sky.lua): taken when it differs from
+// the last call, so the harness's "rain set" holds (weather.h; rain_gl.h does the rest)
+inline int luaWeather(lua_State* L) {
+    static double last[2] = {-1, -1};
+    double a[2] = {l_tonumber(L, 1), l_tonumber(L, 2)};
+    if (!memcmp(a, last, sizeof a)) return 0;
+    memcpy(last, a, sizeof a);
+    wx::g.rain = dl::clampf((float)a[0] / 100.0f, 0.0f, 1.0f);
+    wx::g.fog = dl::clampf((float)a[1] / 100.0f, 0.0f, 1.0f);
+    return 0;
+}
 
 }  // namespace sky
 
@@ -343,3 +385,4 @@ int h_sceneHeader(void* reader, void* stats, void* scene) {
 int lua_FpSetSky(lua_State* L) { return sky::luaSet(L); }
 int lua_FpSky(lua_State* L) { return sky::luaGet(L); }
 int lua_FpSkyLevel(lua_State* L) { return sky::luaLevel(L); }
+int lua_FpSetWeather(lua_State* L) { return sky::luaWeather(L); }

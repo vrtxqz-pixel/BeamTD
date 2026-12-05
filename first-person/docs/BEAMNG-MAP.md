@@ -300,6 +300,46 @@ now holds the frame as much as the GPU.
   chunk, and the forest's far trees draw their smallest mesh to the draw distance (BeamNG's billboards are
   not converted). Pause > Map 500 m and detail Low cut that work about 4 times.
 
+## v95: rain and fog
+
+Pause > Sky's Rain and Fog sliders (`assets/ui/sky.lua`, `FpSetWeather`; docs/SKY.md). The state is
+`native/weather.h` (no GL; test_softbody includes it), the drawing `native/rain_gl.h`, the glue in
+`fp_shim.cpp` and `daylight_glue.h`.
+- **Wet ground and puddles** (the map's G-buffer pass, `WX_GLSL` `wxWet` after `surface()`): the ground wets
+  in about 5 s of rain and dries in about 30 s; wet, its albedo is 45 % and its shininess 0.3 (the engine's
+  reflection pass adds its own Fresnel: a sheen of the sky far off, hardly any at the player's feet; under
+  the screen-space rays' 0.6, so no march). Puddles (value noise, about a quarter of the flat ground at
+  full rain, the same noise the tyres read) are dark water at shininess 0.96 and reflectivity 0.08: faint
+  looking down, mirrors at a glance, marched by the screen-space rays with Ray tracing on, rippled by the
+  rain's rings within 30 m.
+- **Dry under cover**: a 256 x 256 depth map from straight above, +-32 m round the eye (`rngl::cover`,
+  the shadow maps' own casters: the map and the cars standing still), redrawn once the eye is 6 m off its
+  centre or every second. The ground is dry where something 1.8-2.4 m or more is over it (a roof, a canopy,
+  a bridge, a tree); a car's roof is lower, so a car leaves no dry patch (it drove there in the rain). The
+  streaks stop on everything in it (a parked car's roof too) and splash there.
+- **Grip**: wet ground 78 % of dry; in a puddle 70 % of wet at a crawl, 25 % from 90 km/h; dry under a roof
+  (a ray up from each car four times a second). Covet braking from 60 km/h: 17.8 m dry, 22.9 m wet, 28.7 m
+  through puddles (`test_softbody`).
+- **Streaks**: one draw of up to 4,000 thin quads within 15 m (each drop's place from its number and the
+  time in the vertex shader; nothing moves on the CPU), hidden by the frame's depth, splashing for 0.12 s
+  where they land; none within 1.4 m of the eye in the inside view.
+- **Drops on the lens**: up to 80, more facing into the rain or driving into it; each a soft, blurred,
+  upside-down view of what is round it (the user's reference picture). Their picture is a quarter-size
+  copy of the frame: with Options > Barrel distortion on, made from the barrel pass's input just before it
+  draws (no copy of the screen: on a tiled phone GPU a mid-frame copy is a flush); without it, a copy of
+  the finished frame every other frame. None inside the car (the inside view clears them at once), no new
+  ones under a roof (a ray up four times a second).
+- **Sky and fog**: overcast (sqrt of the rain, 0.9 x the fog) dims the sun to 20 %, greys the sky light
+  and fog, and lays a cloud deck with soft lumps (the same noise in the CPU model and the shader: the
+  cubemap is redrawn only when the weather changes). With Custom sky off the level's own sun is used.
+  Fog 100 % hides everything by about 143 m and the map draws nothing past it (`wx::g.drawCap`).
+- **Teardown levels**: the engine's own wet voxels and puddles while it rains (64-bit builds); no cover map
+  there (only the cars), so rain falls through their roofs.
+- **Cost**: the FPS overlay's "GPU rest" line gains "rain" (the cover map, the streaks, the drops and
+  their picture) while it rains. On the desktop's software GPU (`tools/harness/rh_rain.py`, Grid Map's
+  chase view): the rain 3.2 ms of a 152 ms frame (2.1 %), the streaks alone 2.4 ms; Fog 100 % on Pepper
+  Valley 98 ms against 113 ms clear (102,242 triangles against 147,088 to 1000 m). Not measured on a phone.
+
 ## Limits
 
 Run only in the desktop harness so far, not on a phone: the GPU memory and frame time of a whole

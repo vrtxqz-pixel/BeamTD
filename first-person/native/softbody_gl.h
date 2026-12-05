@@ -57,13 +57,14 @@ GLuint gDead[kMaxCarsGl];  // node textures of cars removed since the last draw 
 GLuint gDeadBuf[kMaxCarsGl];  // v94: and their own index buffers
 int gNDeadBuf;
 int gTornHidden;  // v94: triangles the last remade index buffer left out (the harness, tests)
+bool gSsrSeen;    // v95: the reflection pass marches the screen this frame (a BeamNG map, Ray tracing on: fp_shim.cpp)
 int gNDead;
 bool gProgFailed;
 int gDrawn, gTris;  // the last frame's (harness)
 
 struct Prog {
     GLuint p;
-    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye, lit, glassSeen, detail, hasDetail;
+    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye, lit, glassSeen, detail, hasDetail, ssr;
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
     GLint propCount, propM, propN, propO;  // v94: the props' poses (PRP1)
 };
@@ -144,8 +145,9 @@ uniform vec3 uEye;
 uniform float uGlassSeen;  // v93: how much of intact glass shows: 1, less from inside the car (the inside view)
 uniform sampler2D uDetail;  // v93: the material's detail map (LOK1 v2): RG its normal (OpenGL Y+), B its spec map
 uniform int uHasDetail;
+uniform float uSsr;  // v95: 1 when the reflection pass marches the screen (a BeamNG map): rays below the horizon meet the ground
 const vec4 kGlassMat = vec4(0.6, 1.0, 0.0, 0.0);
-const float kPaintReflect = 0.05;
+const float kPaintReflect = 0.1;  // v95: 0.05 before (the user: "make the car body and glass reflect more")
 void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
     // the surface's slopes for the detail map, before anything is discarded (derivatives)
     vec3 dp1 = dFdx(vWorld), dp2 = dFdy(vWorld);
@@ -186,10 +188,10 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
             } else {
                 // from outside, tinted as car glass looks by day. The G-buffer holds one surface a pixel, so
                 // glass is a dither over the cabin: more glass pixels, each reflecting less, keep it from
-                // showing as bright dots
-                alpha = clamp(0.3 + 0.4 * c.a + 0.6 * F, 0.0, 1.0);
+                // showing as bright dots. v95: more of them and each a little more (0.3 + 0.4 a + 0.6 F, 0.3)
+                alpha = clamp(0.4 + 0.4 * c.a + 0.6 * F, 0.0, 1.0);
                 albedo *= 0.3;
-                mat = vec4(0.3, 1.0, 0.0, 0.0);
+                mat = vec4(0.42, 1.0, 0.0, 0.0);
             }
         }
     } else if ((uFlags & 4) != 0) mat = mix(uBase, vec4(min(uPaint.r, kPaintReflect), uPaint.gba), c.a);
@@ -216,8 +218,10 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
         mat.r *= ao * ao;
     }
     if ((uFlags & 1) == 0) {
+        // a ray below the horizon: the voxel volume has no ground on a BeamNG map, so it would show the sky; v95:
+        // with the screen-space rays it meets the road, so only a little less (and smooth enough to march)
         vec3 r = reflect(normalize(vWorld - uEye), n);
-        mat.rg *= mix(vec2(0.25, 0.35), vec2(1.0), smoothstep(-0.35, 0.0, r.y));
+        mat.rg *= mix(uSsr > 0.5 ? vec2(0.6, 0.85) : vec2(0.25, 0.35), vec2(1.0), smoothstep(-0.35, 0.0, r.y));
     }
 }
 // interleaved gradient noise, its pattern moved every frame
@@ -329,6 +333,7 @@ inline bool makeProg(Prog& pr, const char* fs) {
     pr.lit = glGetUniformLocation(p, "uLit");
     pr.eye = glGetUniformLocation(p, "uEye");
     pr.glassSeen = glGetUniformLocation(p, "uGlassSeen");
+    pr.ssr = glGetUniformLocation(p, "uSsr");
     pr.detail = glGetUniformLocation(p, "uDetail");
     pr.hasDetail = glGetUniformLocation(p, "uHasDetail");
     pr.ambient = glGetUniformLocation(p, "uAmbient");
@@ -765,6 +770,7 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
     bindIndices(g, cg);
     if (!g.hasAo) glVertexAttrib4f(4, 1, 1, 1, 1);
     if (pr.glassSeen >= 0) glUniform1f(pr.glassSeen, glassSeen);
+    if (pr.ssr >= 0) glUniform1f(pr.ssr, gSsrSeen ? 1.0f : 0.0f);
     for (int s = 0; s < d.nSub; ++s) {
         const sb::SubMesh& sm = d.subs[s];
         int mi = sb::matNow(d, car, (int)sm.mat);

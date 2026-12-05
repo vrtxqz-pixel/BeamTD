@@ -247,16 +247,16 @@ if check(cp is not None and np.isfinite(cp).all(), 'its cubemap reads back'):
 # ---- run C: Pause > Sky with a finger (render_run RH_TOUCH), 480x270 = UI 1920x1080 at 0.25 --------
 # Pause menu (Continue, Options, Spawn, Sky, Main menu): Sky centred at (960, 587). The panel
 # (sky.lua): rows of 50 + 6 from y 224, the time slider's track x 400..680 (its drag target from
-# 386); presets from y 514, 48 high, 177.5 apart from x 70 (Sunset the third); Back centred at
-# (597.5, 596).
+# 386); v95's Rain and Fog rows under Brightness, so the presets from y 626, 48 high, 177.5 apart from
+# x 70 (Sunset the third); Back centred at (597.5, 708).
 def ui(x, y):
     return '%.2f %.2f' % (x * 0.25, y * 0.25)
 
 
 touch = [(40, 'pause'), (60, 'down ' + ui(960, 587)), (63, 'up'),
          (75, 'down ' + ui(500, 305)), (78, 'move ' + ui(570, 305)), (81, 'move ' + ui(640, 305)), (84, 'up'),
-         (95, 'down ' + ui(70 + 2 * 177.5 + 83, 538)), (98, 'up'),
-         (115, 'down ' + ui(597.5, 596)), (118, 'up'), (135, 'cmd game.unpause')]
+         (95, 'down ' + ui(70 + 2 * 177.5 + 83, 650)), (98, 'up'),
+         (115, 'down ' + ui(597.5, 708)), (118, 'up'), (135, 'cmd game.unpause')]
 dC = os.path.join(out_root, 'panel')
 os.makedirs(dC)
 shutil.copy(os.path.join(assets, 'options.xml'), dC)

@@ -15,11 +15,18 @@ each change as it is made:
 | Sun direction | 0 - 359 degrees | The compass direction of the noon sun (0 = the level's +Z). It rises a quarter turn to its left, sets a quarter turn to its right. |
 | Sun height | 5 - 90 degrees | How high the noon sun climbs: low for long shadows all day, 90 overhead. At night the sun still goes at least 20 degrees under (v91), so a low setting no longer keeps the whole night in twilight. |
 | Brightness | 25 - 200 % | The auto exposure's target; above 100 % it also lets the night brighten further. |
+| Rain (v95) | 0 - 100 % | Rain: streaks round the player, splashes where they land, drops on the screen, the ground wet and darker with puddles that mirror the sky, a grey cloud deck. Wet ground grips less (78 % of dry), puddles less again at speed. Works with Custom sky on or off (off: the level's own sun under the clouds); moving it does not switch Custom sky on. |
+| Fog (v95) | 0 - 100 % | Grey mist: at 100 % everything is hidden by about 143 m, and the map draws nothing farther (cheaper). Rain alone brings some mist (30 % of the rain's). |
+
+The panel's title is SKY & WEATHER since v95 (the pause menu's button is still Sky). The weather is
+`native/weather.h` (the state, the wet ground and puddles, the tyres' grip) and `native/rain_gl.h`
+(the drawing); docs/BEAMNG-MAP.md "v95: rain and fog" has the detail.
 
 Buttons: Sunrise (06:20), Noon, Sunset (17:40), Night (23:00), **Level's sun** (the hour and
 heading, and the least height, that put the sun where the level's own is), Back. The setting is
-saved in the registry (`options.fp.sky.*`) and holds in every level until Custom sky is off. It is
-local: in multiplayer each player sees their own sky.
+saved in the registry (`options.fp.sky.*`, v95's `options.fp.weather.rain` / `.fog`) and holds in
+every level until Custom sky is off (the weather until its sliders go back to 0). It is local: in
+multiplayer each player sees their own sky.
 
 ## How it works
 

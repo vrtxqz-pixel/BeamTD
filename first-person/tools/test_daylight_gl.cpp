@@ -27,7 +27,7 @@ static int failures;
 
 using dl::V3;
 static const int kN = 64;  // directions sampled
-static float lum(V3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+using dl::lum;  // v95: the model's own (daylight.h), the same weights
 
 static GLuint gProg, gFbo, gOut;
 static GLint gDirLoc, gLodLoc, gCubeLoc;
@@ -209,6 +209,18 @@ int main() {
     sample(dlgl::gGl.tex, nightDirs, 0, nightSky);
     CHECK(dl::dot(st.light, st.moon) > 0.999f && st.light.y > 0.3f && dl::maxc(nightSky[0]) < 0.01f,
           "no moon in the night sky (%.1e at its brightest near the light), the light from above", dl::maxc(nightSky[0]));
+    // v95: the weather's grey sky (overcast 0.8) on the GPU: the model's cloud deck, the sun's disc hidden in it
+    s.hours = 9.5f, s.overcast = 0.8f;
+    dl::compute(s, &st);
+    dlgl::render(st, 128);
+    CHECK(compare(st, dlgl::gGl.tex, "GPU, overcast") < 0.04f, "the overcast sky is the model's (GPU)");
+    s.overcast = 1;  // full rain: the whole sky grey
+    dl::compute(s, &st);
+    dlgl::render(st, 128);
+    CHECK(compare(st, dlgl::gGl.tex, "GPU, full overcast") < 0.04f, "the full overcast sky is the model's (GPU)");
+    sample(dlgl::gGl.tex, dirs, (float)(dlgl::gGl.levels - 1), got);
+    CHECK(fabsf(got[0].z - got[0].x) < 0.1f * got[0].z && got[0].x > 0, "full overcast: the 1 px mip grey, not blue: %.3f %.3f %.3f", got[0].x, got[0].y, got[0].z);
+    s.overcast = 0;
 
     // the CPU path: smaller faces, the same sky, its own mips
     dlgl::gForceCpu = true;
@@ -227,6 +239,13 @@ int main() {
     CHECK(off < 4, "CPU: the sun's disc %.2f degrees from the light", off);
     sample(dlgl::gGl.tex, dirs, 5, got);
     CHECK(got[0].z > got[0].x && got[0].x > 0, "CPU: the 1 px mip, blue");
+    // v95: the CPU's overcast sky is the model's too (the GPU's above): both draw the same weather
+    s.overcast = 0.8f;
+    dl::compute(s, &st);
+    CHECK(dlgl::render(st, 128) && dlgl::gGl.cpu, "the overcast sky rendered on the CPU");
+    CHECK(compare(st, dlgl::gGl.tex, "CPU, overcast") < 0.08f, "the overcast sky is the model's (CPU)");
+    s.overcast = 0;
+    dl::compute(s, &st);
     CHECK(dl::faceDir(0, 0, 0).x == 1, "faceDir");
     // and back to the GPU
     dlgl::gForceCpu = false;

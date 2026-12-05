@@ -30,6 +30,8 @@ struct Slot {
     sb::Car car;
     sb::Car run;  // v89: the copy a frame's step runs on, on the worker (frame, finish; sb::carCopy)
     bool driven;
+    bool underRoof;  // v95: a map roof over it (a ray up, roofAt): its tyres on dry ground in the rain
+    double roofAt;
     // sounds (native/sb_audio.h): the engine runs while the car is driven, BeamNG's starter first
     bool engineOn;
     double startAt, crashAt, shrapAt;
@@ -981,6 +983,21 @@ inline void frame(void* phys, void* sc, float dt) {
             for (int k = 0; k < n; ++k) {
                 buildGrid(gGrids[idx[k]], gCars[idx[k]].car, dt);
                 bmapg::carWorld(idx[k], gCars[idx[k]].car, dt, gGrids[idx[k]].w);  // a BeamNG map's surfaces round it, or none
+                // v95: the rain on the ground (weather.h): the puddles only where the map draws them; dry under a
+                // roof, as the map's shader keeps the ground there (a ray up four times a second)
+                Slot& sl = gCars[idx[k]];
+                if (bmapg::g.active && wx::g.wet > 0.002f) {
+                    const double now = nowSec();
+                    if (now - sl.roofAt > 0.25 || now < sl.roofAt) {
+                        const sb::V3 o = sl.car.origin - sl.car.anchor;
+                        sl.underRoof = bmapg::ray(Vec3{o.x, o.y + 0.5f, o.z}, Vec3{0, 1, 0}, 40.0f) < 40.0f;
+                        sl.roofAt = now;
+                    }
+                } else {
+                    sl.underRoof = false;
+                }
+                gGrids[idx[k]].w.wet = sl.underRoof ? 0.0f : wx::g.wet;
+                gGrids[idx[k]].w.puddles = bmapg::g.active && !sl.underRoof ? wx::g.puddles : 0.0f;
             }
         gGridMs += (nowSec() - t0) * 1000;
         job::Group& jg = job::gGroups[job::gNGroups++];
@@ -2157,6 +2174,13 @@ inline void drawCars(bool forward, const float* vp, const float* stable, const f
 inline void drawShadowCasters(const float* lightVp) {
     for (int i = 0; i < kMaxCars; ++i)
         if (gCars[i].used && gDefOk[gCars[i].cat]) sbgl::drawDepth(lightVp, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car, gSwaps);
+}
+// v95: the rain's cover map (rain_gl.h): only the cars standing still (under 1.5 m/s) keep the ground under them
+// dry and the rain off; one on the move does neither
+inline void drawCoverCasters(const float* vp) {
+    for (int i = 0; i < kMaxCars; ++i)
+        if (gCars[i].used && gDefOk[gCars[i].cat] && fabsf(gCars[i].car.speed) < 1.5f)
+            sbgl::drawDepth(vp, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car, gSwaps);
 }
 
 // After VoxelRenderer::render: the G-buffer is bound with the world in it.

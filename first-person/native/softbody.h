@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "weather.h"
+
 namespace sb {
 
 struct V3 { float x, y, z; };
@@ -1088,6 +1090,7 @@ struct World {
     const uint16_t* cells = nullptr;
     const MapSurf* map = nullptr;  // a BeamNG mesh map's surfaces near the car, or none
     float friction = 1.0f;     // the ground's friction factor (BeamNG node friction is multiplied by it)
+    float wet = 0, puddles = 0;  // v95: the rain on the ground (weather.h wx::grip on the tyres)
     float gravity = 9.81f;
     inline uint16_t at(int x, int y, int z) const {
         if ((unsigned)x >= (unsigned)dims[0] || (unsigned)y >= (unsigned)dims[1] || (unsigned)z >= (unsigned)dims[2]) return 0;
@@ -1224,6 +1227,7 @@ struct Car {
     bool handbrake = true;
     float steerState = 0;    // hydro command after its rate limit
     float steerRate = 8;     // that limit, input units a second (stepBegin), applied every substep
+    float wheelShown = 0;    // v95: the steering wheel as drawn (PRP1), turned at a driver's pace (stepBegin)
     // time
     float acc = 0;           // substep accumulator
     float timeScale = 1;     // < 1 when the frame budget made it run slow
@@ -2181,6 +2185,7 @@ inline void substep(Car& c, const World& world, float dt) {
             float sa = -vlat;
             float s = sqrtf(sl * sl + sa * sa);
             float mu = wd.fric * w.friction * (1.15f - 0.25f * clampf(Fn / 6000.0f, 0, 1));
+            if (w.wet > 0) mu *= wx::grip(w.wet, w.puddles, ctr.x + c.anchor.x, ctr.z + c.anchor.z, nrm.y, fabsf(c.speed) * 3.6f);
             float Fmax = mu * Fn;
             const float s0 = 0.35f;
             float mag = s < s0 ? Fmax * s / s0 : Fmax * fmaxf(0.75f, 1.0f - 0.08f * (s - s0));
@@ -2355,8 +2360,16 @@ inline void skinFlush(Car& c, const World& w) {
 
 // The frame's controls before its substeps (steering rate, gearbox). False when the car sleeps
 // through the frame; *input: someone is driving it.
+// v95: the steering wheel as drawn turns at most kWheelTurn degrees a second, a quick driver's hands: the touch
+// steering reaches full lock in 0.25 s (softbody_glue.h steerFilter), which spun a Covet's wheel its 540 degrees
+// in a quarter of a second. The front wheels still follow the steering as before.
+const float kWheelTurn = 720.0f;
 inline bool stepBegin(Car& c, float dt, bool* input) {
     const Def& d = *c.d;
+    {
+        const float mx = kWheelTurn / fmaxf(d.steerLock, 90.0f) * fmaxf(dt, 0.0f);
+        c.wheelShown += clampf(c.steerState - c.wheelShown, -mx, mx);
+    }
     // the steering hydro's rate (substep moves the command by it). BeamNG's inRate / outRate move the
     // hydro's length ratio (hydros.lua), not the input: a Covet's 1.25/s over its 0.135 extent is full
     // lock in 0.11 s. Applied to the input (v73) it took 0.8 s; how fast the driver turns is the
@@ -2976,7 +2989,7 @@ inline bool backlight(const LampDef& L) {
 // signal: 0 off, 1 left, 2 right, 3 hazard (electrics()).
 inline float propElectric(const Def& d, const Car& c, int func, bool engineOn, int signal) {
     switch (func) {
-        case PF_STEERING: return -c.steerState * d.steerLock;
+        case PF_STEERING: return -c.wheelShown * d.steerLock;
         case PF_WHEELSPEED: return fabsf(c.speed);
         case PF_RPM: return engineOn ? c.rpm : 0.0f;
         case PF_FUEL: return 0.8f;
