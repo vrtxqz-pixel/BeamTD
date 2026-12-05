@@ -32,6 +32,11 @@ MAGIC, VERSION = b'SBC1', 2
 GLASS, WOOD, METAL, PLASTIC, HARDMETAL = 1, 2, 5, 10, 11
 F32_MAX = 3.0e38
 HIDDEN_MATS = ('invis', 'glass_invisible')  # BeamNG's materials that draw nothing
+# v94 (PRP1): the electrics a prop may follow that the game drives (native/softbody.h PropFunc; any other: 0)
+PROP_FUNCS = {'steering': 1, 'wheelspeed': 2, 'rpm': 3, 'rpmTacho': 3, 'fuel': 4, 'watertemp': 5, 'oiltemp': 6,
+              'throttle': 7, 'brake': 8, 'clutch': 9, 'turnsignal': 10, 'parkingbrake': 11}
+PROP = struct.Struct('<Bx3H3f3f3f5f')  # 64 B: function, nodes, pivot (frame coefficients), axis, translation, deg, min, max, offset, multiplier
+MAX_PROPS = 16  # native/softbody.h kMaxProps
 
 
 def to_engine(p):
@@ -434,17 +439,66 @@ def main():
         step('  %s: %d triangles' % (fb['mesh'], len(mesh.tris)))
     del meshes
 
+    # ---- props (v94, PRP1): BeamNG's moving meshes (the steering wheel, the gauges' needles, the pedals), each
+    # where its Collada node puts it, bound to its three nodes (idRef, idX, idY) and turned about the node's
+    # origin along its own axes (BeamNG's baseRotation lines the reference frame up with those axes)
+    prop_rows, prop_rep = [], []
+    pmeshes = lib.find_many(sorted({p['mesh'] for p in v.props})) if v.props else {}
+    # the ones the game drives first (the D-Series' six engine pulleys and driveshaft would fill the slots)
+    for p in sorted(v.props, key=lambda p: p['func'] not in PROP_FUNCS):
+        mesh = pmeshes.get(p['mesh'])
+        if mesh is None or not len(mesh.tris) or len(prop_rows) >= MAX_PROPS:
+            continue
+        tris = to_engine(mesh.tris.reshape(-1, 3)).reshape(-1, 3, 3)
+        if np.ptp(tris.reshape(-1, 3), axis=0).max() > 2.0:
+            continue  # bigger than a dashboard part: wrong units or placement
+        a0, b0, c0 = (npos[i] for i in p['nodes'])
+        e1, e2 = b0 - a0, c0 - a0
+        cr = np.cross(e1, e2)
+        ln = np.linalg.norm(cr)
+        if ln < 1e-9:
+            continue
+        F0 = np.stack([e1, e2, cr / math.sqrt(ln)], axis=1)
+        W = mesh.world
+        axes = W[:3, :3] / np.maximum(np.linalg.norm(W[:3, :3], axis=0, keepdims=True), 1e-12)  # the node's axes (columns)
+        pivot = to_engine(W[:3, 3] * mesh.unit)
+        rot = np.array(p['rotation'], dtype=float)
+        deg = float(np.linalg.norm(rot))
+        axis = to_engine(axes @ (rot / deg)) if deg > 1e-9 else np.array([0.0, 1.0, 0.0])
+        trans = to_engine(axes @ np.array(p['translation'], dtype=float))
+        k = len(prop_rows)
+        nrms = to_engine(mesh.nrms.reshape(-1, 3)).reshape(-1, 3, 3)
+        builder.add((br.PROP, k), None, tris, nrms, mesh.uvs, list(mesh.mat))
+        prop_rows.append((PROP_FUNCS.get(p['func'], 0), p['nodes'], np.linalg.solve(F0, pivot - a0), axis / (np.linalg.norm(axis) or 1.0), trans,
+                          deg, p['min'], p['max'], p['offset'], p['multiplier']))
+        prop_rep.append({'func': p['func'], 'mesh': p['mesh'], 'triangles': int(len(tris)), 'driven': p['func'] in PROP_FUNCS})
+        used.append(p['mesh'])
+    step('props: %s' % (', '.join('%s (%s)' % (r['mesh'], r['func']) for r in prop_rep) or 'none'))
+
     node_groups = {}
     for i, n in enumerate(v.nodes):
         for g in n['groups']:
             node_groups.setdefault(g, []).append(i)
 
     def bind(points, sets):
-        node_sets = {}
+        node_sets, fixed = {}, {}
         for key, idxs in sets.items():
+            if isinstance(key, tuple) and len(key) == 2 and key[0] == br.PROP:
+                fixed[key] = idxs
+                continue
             mem = sorted({m for g in key for m in node_groups.get(g, [])})
             node_sets[key] = (mem if len(mem) >= 3 else list(range(len(v.nodes))), list(idxs))
-        return bind_points(points, npos, node_sets)
+        bn, bc = bind_points(points, npos, node_sets)
+        for key, idxs in fixed.items():  # v94: a prop's vertices in its own three nodes' frame
+            nd = prop_rows[key[1]][1]
+            a0, b0, c0 = (npos[i] for i in nd)
+            e1, e2 = b0 - a0, c0 - a0
+            cr = np.cross(e1, e2)
+            F0 = np.stack([e1, e2, cr / math.sqrt(np.linalg.norm(cr))], axis=1)
+            idxs = np.asarray(idxs)
+            bn[idxs] = nd
+            bc[idxs] = np.linalg.solve(F0, (points[idxs] - a0).T).T
+        return bn, bc
 
     rmesh = builder.build(bind, wframes, npos, step)
     pseudo = np.concatenate([np.stack([o, o + R[0], o + R[1]]) for o, R in wframes]) if wframes else np.zeros((0, 3))
@@ -683,6 +737,14 @@ def main():
             detail_bytes += len(lv)
     out += b'LOK1' + struct.pack('<I', len(body)) + body
     step('detail maps: %d (%d bytes) for %s' % (len(details), detail_bytes, ', '.join(sorted(detail_of)) or 'none'))
+    # PRP1 (v94, optional, after LOK1; tag + byte size): the props' count and the steering wheel's lock (degrees),
+    # then each prop (PROP); its vertices carry its slot (k + 1)
+    if prop_rows:
+        body = bytearray(struct.pack('<If', len(prop_rows), float(v.steer_lock)))
+        for fn, nd, pc, axis, trans, deg, lo, hi, offset, mult in prop_rows:
+            body += PROP.pack(fn, *[int(x) for x in nd], *[float(x) for x in pc], *[float(x) for x in axis], *[float(x) for x in trans],
+                              deg, float(lo), float(hi), float(offset), float(mult))
+        out += b'PRP1' + struct.pack('<I', len(body)) + body
     kind_of = {mid: material_look(mname.split('@')[0], baked.get(mname.split('@')[0], (0, 0, 0))[1], paint)[0] for mname, mid in builder.mat_ids.items()}
     ao_kind = {}
     for kind in sorted(set(kind_of.values())):
@@ -705,6 +767,7 @@ def main():
         'break_groups': len(groups), 'collision_triangles': len(tris), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
         'deform_groups': dg_names, 'switched_materials': len(switches), 'deform_triggers': len(trig),
         'lamps': len(lamp_rep), 'lamp_list': lamp_rep, 'lamp_groups': lamp_groups,
+        'props': prop_rep, 'steer_lock': v.steer_lock,
         'sounds': snd_rep if a.audio else None,
         'torque_peak': max(t for _, t in torque), 'bytes': len(out), 'seconds': round(time.time() - t0, 1), 'log': log[:20],
     }

@@ -616,7 +616,7 @@ def build_vehicle(db, main_name, config, log=None):
              'outLimit': num(row.get('outLimit'), 2.0), 'autoCenterRate': num(row.get('autoCenterRate'), num(row.get('inRate'), 2.0)),
              'beamSpring': num(row.get('beamSpring'), opt['beamSpring']), 'beamDamp': num(row.get('beamDamp'), opt['beamDamp']),
              'beamDeform': num(row.get('beamDeform'), opt['beamDeform']), 'beamStrength': num(row.get('beamStrength'), opt['beamStrength']),
-             'beamPrecompression': num(row.get('beamPrecompression'), 1.0)}
+             'beamPrecompression': num(row.get('beamPrecompression'), 1.0), 'steeringWheelLock': num(row.get('steeringWheelLock'), 0.0)}
         # hydros.lua: a beam hydro's length ratio is centred on 1; "factor" (or extentFactor) sets both
         # extents (1 -/+ |factor|) and the input's direction (stage2.lua does the same for torsion hydros)
         if isinstance(row.get('inExtent'), (int, float)):
@@ -709,6 +709,26 @@ def build_vehicle(db, main_name, config, log=None):
         ids = [i for i in ids if i is not None]
         if isinstance(kind, str) and len(set(ids)) >= 3:
             v.cameras.append({'type': kind, 'pos': pos, 'fov': num(row.get('fov'), 65.0), 'nodes': ids})
+
+    # props (v94): BeamNG's moving meshes (the steering wheel, the gauges' needles, the pedals, the stalks), each
+    # in the frame of three nodes and turned by an electrics value (lua/vehicle/props.lua: clamp(value x
+    # multiplier, min, max) + offset, times "rotation" degrees about the mesh's origin, and "translation" metres)
+    v.props = []
+    for row in process_table(main.get('props', [])):
+        row = resolve_value(row, variables)
+        ids = [ni(row.get(k)) for k in ('idRef:', 'idX:', 'idY:')]
+        mesh, func = row.get('mesh'), row.get('func')
+        if not isinstance(mesh, str) or not mesh or not isinstance(func, str) or any(i is None for i in ids) or len(set(ids)) < 3:
+            continue
+
+        def vec(key):
+            d = row.get(key)
+            return [float(d.get(a, 0) or 0) for a in 'xyz'] if isinstance(d, dict) else [0.0, 0.0, 0.0]
+        v.props.append({'func': func, 'mesh': mesh, 'nodes': ids, 'rotation': vec('rotation'), 'translation': vec('translation'),
+                        'min': num(row.get('min'), 0.0), 'max': num(row.get('max'), 0.0), 'offset': num(row.get('offset'), 0.0),
+                        'multiplier': num(row.get('multiplier'), 1.0)})
+    # the steering wheel's turn at full lock, degrees (hydros.lua: electrics.steering = -input x steeringWheelLock)
+    v.steer_lock = next((h['steeringWheelLock'] for h in v.hydros if h['input'] in ('steering', 'steering_input') and h['steeringWheelLock'] > 0), 450.0)
 
     # rails (dict of named node polylines) and slide nodes held on them: the steering rack slides
     # between the Covet's subframe nodes this way, and nothing else keeps it from swinging

@@ -22,7 +22,9 @@
 static void testMap(const sb::Def& d, float settleTol);
 static void testPlace(const sb::Def& d);
 static void testPole(const sb::Def& d);
+static void testSnag(const sb::Def& d);
 static void testLook(const sb::Def& d);
+static void testProps(const sb::Def& d);
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -1044,7 +1046,9 @@ static void testReal(const char* path, const char* ppm) {
     testMap(d, 0.03f);
     testPlace(d);
     testPole(d);
+    testSnag(d);
     testLook(d);
+    testProps(d);
     sb::defFree(d);
 }
 
@@ -1409,6 +1413,84 @@ static float maxZ(const sb::Car& c) { float m = -1e30f; for (int i = 0; i < c.n;
 
 // v93: the look sections. CAM1: the driver's eye inside the car's box, above its middle; LOK1: an ambient
 // occlusion byte for each render vertex, the roof's top lighter than the cabin's middle.
+// ---- v94: the props (PRP1): the steering wheel turns with the steering, the needles with the speed and rpm ----------
+// Where prop k's vertex is at rest for a value, as the vertex shader puts it (c' = M c + o in its nodes' frame).
+static sb::V3 propVertex(const sb::Def& d, const sb::MeshVert& v, const float* M, const float* o) {
+    const float c[3] = {v.c[0], v.c[1], v.c[2]};
+    float q[3];
+    for (int r = 0; r < 3; ++r) q[r] = M[r] * c[0] + M[3 + r] * c[1] + M[6 + r] * c[2] + o[r];
+    auto P = [&](int i) { return sb::v3(d.nodes[v.n[i]].pos[0], d.nodes[v.n[i]].pos[1], d.nodes[v.n[i]].pos[2]); };
+    const sb::V3 a = P(0), e1 = P(1) - a, e2 = P(2) - a, cr = sb::cross(e1, e2);
+    const sb::V3 e3 = cr * (1.0f / sqrtf(sb::len(cr)));
+    return a + e1 * q[0] + e2 * q[1] + e3 * q[2];
+}
+static void testProps(const sb::Def& d) {
+    if (!d.nProps) {
+        printf("%s: no props (a car converted before v94: no steering wheel or needles)\n", d.name);
+        return;
+    }
+    int steer = -1, speedo = -1;
+    for (int k = 0; k < d.nProps; ++k) {
+        if (d.props[k].func == sb::PF_STEERING && steer < 0) steer = k;
+        if (d.props[k].func == sb::PF_WHEELSPEED && speedo < 0) speedo = k;
+    }
+    int verts[sb::kMaxProps] = {};
+    for (int v = 0; v < d.nVert; ++v)
+        if (d.verts[v].prop) ++verts[d.verts[v].prop - 1];
+    printf("%s: %d props (lock %.0f deg), steering wheel %d, speedometer %d\n", d.name, d.nProps, d.steerLock, steer, speedo);
+    for (int k = 0; k < d.nProps; ++k) {
+        float M[9], o[3], N[9];
+        const bool ok = sb::propPose(d, d.props[k], sb::propValue(d.props[k], 0.0f), M, o, N);
+        CHECK(ok && verts[k] > 0, "%s: prop %d (function %d) has %d vertices and a pose", d.name, k, d.props[k].func, verts[k]);
+    }
+    CHECK(steer >= 0 && speedo >= 0, "%s: a steering wheel and a speedometer needle among the props", d.name);
+    if (steer < 0 || speedo < 0) return;
+    // the rim's top as the driver sees it: steering left (BeamNG's electric positive) carries it to the car's left (-x)
+    // and turns it rigidly about the column
+    float M0[9], o0[3], M1[9], o1[3], N[9];
+    sb::propPose(d, d.props[steer], 0.0f, M0, o0, N);
+    sb::propPose(d, d.props[steer], sb::propValue(d.props[steer], 90.0f), M1, o1, N);
+    int top = -1;
+    float topY = -1e30f, rigid = 0;
+    for (int v = 0; v < d.nVert; ++v)
+        if (d.verts[v].prop == steer + 1) {
+            const sb::V3 p = propVertex(d, d.verts[v], M0, o0);
+            if (p.y > topY) topY = p.y, top = v;
+        }
+    const sb::V3 a = propVertex(d, d.verts[top], M0, o0), b = propVertex(d, d.verts[top], M1, o1);
+    for (int v = 0; v < d.nVert; ++v)
+        if (d.verts[v].prop == steer + 1) {
+            const sb::V3 p0 = propVertex(d, d.verts[v], M0, o0), p1 = propVertex(d, d.verts[v], M1, o1);
+            rigid = fmaxf(rigid, fabsf(sb::len(p0 - a) - sb::len(p1 - b)));
+        }
+    printf("%s: the steering wheel's top at %.3f %.3f %.3f, turned 90 deg left %.3f %.3f %.3f; distances kept to %.4f m\n", d.name, a.x, a.y, a.z, b.x,
+           b.y, b.z, rigid);
+    CHECK(b.x < a.x - 0.05f && b.y < a.y - 0.03f, "%s: steering left turns the wheel's top to the car's left (x %.3f -> %.3f) and down", d.name, a.x, b.x);
+    CHECK(rigid < 0.002f, "%s: the steering wheel turns as one piece (%.4f m)", d.name, rigid);
+    // the speedometer's needle: its tip (the vertex farthest from its hub) left of the hub and low at a standstill,
+    // up past the hub's middle at BeamNG's mid-scale speed (value 0: as modelled), right of where it started at 100 km/h
+    float Ms[9], os[3], Mm[9], om[3], Mf[9], of[3];
+    const sb::PropDef& S = d.props[speedo];
+    sb::propPose(d, S, sb::propValue(S, 0.0f), Ms, os, N);
+    sb::propPose(d, S, 0.0f, Mm, om, N);
+    sb::propPose(d, S, sb::propValue(S, 100.0f / 3.6f), Mf, of, N);
+    sb::V3 hub = sb::v3(0, 0, 0);
+    int nv = 0, tip = -1;
+    for (int v = 0; v < d.nVert; ++v)
+        if (d.verts[v].prop == speedo + 1) { hub = hub + propVertex(d, d.verts[v], Mm, om); ++nv; }
+    hub = hub * (1.0f / (float)(nv ? nv : 1));
+    float far = -1;
+    for (int v = 0; v < d.nVert; ++v)
+        if (d.verts[v].prop == speedo + 1) {
+            const float l = sb::len(propVertex(d, d.verts[v], Mm, om) - hub);
+            if (l > far) far = l, tip = v;
+        }
+    const sb::V3 t0 = propVertex(d, d.verts[tip], Ms, os), tm = propVertex(d, d.verts[tip], Mm, om), tf = propVertex(d, d.verts[tip], Mf, of);
+    printf("%s: the speedometer's needle tip at 0 km/h %.3f %.3f, at %.0f km/h %.3f %.3f, at 100 km/h %.3f %.3f (x left -, y up)\n", d.name, t0.x, t0.y,
+           -S.offset * 3.6f, tm.x, tm.y, tf.x, tf.y);
+    CHECK(t0.y < tm.y && tf.x > t0.x, "%s: the speedometer's needle rises from a standstill and sweeps right with the speed", d.name);
+}
+
 static void testLook(const sb::Def& d) {
     if (d.eyeCam < 0 && !d.ao) { printf("%s: no CAM1 / LOK1 (converted before v93)\n", d.name); return; }
     sb::V3 lo = sb::v3(1e30f, 1e30f, 1e30f), hi = sb::v3(-1e30f, -1e30f, -1e30f);
@@ -1808,7 +1890,194 @@ static void crashSweep(const char* path, const char* speeds, float damage) {
     sb::defFree(d);
 }
 
+// ---- v94: a wreck caught on thin props (the user's v93 phone test: "the crashes are very laggy and the parts
+// get stretched out": a D-Series torn round a power pole by a fence, a sheet of it 50 m back to a pole) ------
+struct PropBox { float x, z, w, y1; };
+static std::vector<uint8_t> propsMapBytes(const std::vector<PropBox>& boxes) {
+    BmapSpec sp;
+    sp.n = 257;
+    sp.sq = 1;
+    sp.org[0] = -128;
+    sp.org[1] = -128;
+    sp.h.assign((size_t)sp.n * sp.n, 0.0f);
+    for (const PropBox& b : boxes) {
+        const float h = b.w * 0.5f, y0 = -0.5f;
+        const float cx[4] = {b.x - h, b.x + h, b.x + h, b.x - h}, cz[4] = {b.z - h, b.z - h, b.z + h, b.z + h};
+        for (int k = 0; k < 4; ++k) {
+            const int j = (k + 1) % 4;
+            const float q[18] = {cx[k], y0, cz[k], cx[j], y0, cz[j], cx[j], b.y1, cz[j], cx[k], y0, cz[k], cx[j], b.y1, cz[j], cx[k], b.y1, cz[k]};
+            sp.tris.insert(sp.tris.end(), q, q + 18);
+        }
+        const float top[18] = {cx[0], b.y1, cz[0], cx[1], b.y1, cz[1], cx[2], b.y1, cz[2], cx[0], b.y1, cz[0], cx[2], b.y1, cz[2], cx[3], b.y1, cz[3]};
+        sp.tris.insert(sp.tris.end(), top, top + 18);
+    }
+    return writeBmap(sp);
+}
+struct SnagResult {
+    double meanMs = 0, worstMs = 0, lateMs = 0;  // the physics a frame (gather + step); late: the last 2 s
+    float far = 0, vmax = 0;                     // the farthest node from the car's middle (per-axis median); fastest node
+    int trapped = 0, broken = 0, stretched = 0;  // nodes inside a prop; beams broken; skin triangles over 2.5x their size
+    bool dead = false;
+    long skin = 0;
+};
+// The car on full throttle from kmh into a 30 cm power pole `off` beside its centre line, a fence of 12 cm posts
+// 2.5 m apart just behind it, for `secs` (the skin contacts on or off).
+static SnagResult snagRun(const sb::Def& d, float kmh, float off, bool skin, float secs = 6.0f) {
+    SnagResult out;
+    std::vector<PropBox> boxes = {{off, -14, 0.3f, 9.0f}};
+    if (off < 0.6f)  // a glancing hit (the pole at the front corner): no fence, the car goes on past it
+        for (int k = -4; k <= 4; ++k) boxes.push_back({off + 1.25f + 2.5f * k, -14.6f, 0.12f, 1.2f});
+    MapRun r;
+    if (!r.load(propsMapBytes(boxes))) return out;
+    const bool was = sb::skinOn();
+    sb::skinOn() = skin;
+    const long hits0 = sb::skinHits();
+    sb::Car c;
+    const float y0 = 0.05f - lowestRest(d);
+    float yaw = 0;
+    initCar(c, d, sb::v3(0, y0, 0), yaw);
+    if (c.fwd.z > 0) { sb::carFree(c); yaw = 3.14159265f; initCar(c, d, sb::v3(0, y0, 0), yaw); }
+    r.run(c, 1);
+    const sb::V3 f = sb::unit(c.fwd);
+    for (int i = 0; i < c.n; ++i) { c.vx[i] = f.x * kmh / 3.6f; c.vz[i] = f.z * kmh / 3.6f; }
+    for (int k = 0; k < c.d->nWheels; ++k) c.wOmega[k] = kmh / 3.6f / fmaxf(0.1f, c.d->wheels[k].radius);
+    c.handbrake = false;
+    c.gear = 2;
+    c.throttle = 1;
+    int frames = 0, late = 0;
+    double sum = 0, lateSum = 0;
+    for (float t = 0; t < secs; t += 1.0f / 30) {
+        const double s0 = r.stepS + r.gatherS;
+        r.frame(c, 1.0f / 30);
+        const double ms = (r.stepS + r.gatherS - s0) * 1000;
+        out.worstMs = fmax(out.worstMs, ms);
+        sum += ms;
+        ++frames;
+        if (t > secs - 2) { lateSum += ms; ++late; }
+        out.vmax = fmaxf(out.vmax, maxSpeed(c));
+    }
+    out.meanMs = sum / (frames ? frames : 1);
+    out.lateMs = lateSum / (late ? late : 1);
+    // then backed away for 3 s, as a player reverses off the pole: a node held by a prop stays behind
+    c.gear = 0;
+    for (float t = 0; t < 3.0f; t += 1.0f / 30) r.frame(c, 1.0f / 30);
+    std::vector<float> ax[3];
+    for (int i = 0; i < c.n; ++i) {
+        const sb::V3 p = sb::nodeP(c, i);
+        ax[0].push_back(p.x); ax[1].push_back(p.y); ax[2].push_back(p.z);
+        for (const PropBox& b : boxes)
+            if (fabsf(p.x - b.x) < b.w * 0.5f - 0.005f && fabsf(p.z - b.z) < b.w * 0.5f - 0.005f && p.y < b.y1 - 0.005f) {
+                ++out.trapped;
+                if (getenv("SB_SNAG_TRACE")) {
+                    int nb = 0, nbk = 0;
+                    for (int k = 0; k < d.nBeams; ++k)
+                        if (d.beams[k].a == i || d.beams[k].b == i) { ++nb; nbk += c.broken[k] ? 1 : 0; }
+                    printf("  trapped node %d (%.2f kg, flags %d) %.3f %.3f %.3f in the %.0f cm prop at %.2f %.2f, beams %d (%d broken)\n", i, d.nodes[i].mass,
+                           d.nodes[i].flags, p.x - b.x, p.y, p.z - b.z, b.w * 100, b.x, b.z, nb, nbk);
+                }
+                break;
+            }
+    }
+    float mid[3];
+    for (int a = 0; a < 3; ++a) {
+        std::nth_element(ax[a].begin(), ax[a].begin() + ax[a].size() / 2, ax[a].end());
+        mid[a] = ax[a][ax[a].size() / 2];
+    }
+    for (int i = 0; i < c.n; ++i) out.far = fmaxf(out.far, sb::len(sb::nodeP(c, i) - sb::v3(mid[0], mid[1], mid[2])));
+    if (getenv("SB_SNAG_TRACE"))
+        for (int i = 0; i < c.n; ++i) {
+            const sb::V3 p = sb::nodeP(c, i);
+            const float dm = sb::len(p - sb::v3(mid[0], mid[1], mid[2]));
+            if (dm < 6) continue;
+            int nb = 0, nbk = 0;
+            for (int b = 0; b < d.nBeams; ++b)
+                if (d.beams[b].a == i || d.beams[b].b == i) { ++nb; nbk += c.broken[b] ? 1 : 0; }
+            printf("  node %d (%.1f kg, flags %d) at %.2f %.2f %.2f, %.1f m from the car, speed %.2f, beams %d (%d broken), pole at %.2f %.2f\n", i, d.nodes[i].mass,
+                   d.nodes[i].flags, p.x, p.y, p.z, dm, sb::len(sb::v3(c.vx[i], c.vy[i], c.vz[i])), nb, nbk, off, -14.0f);
+        }
+    for (int i = 0; i < d.nBeams; ++i) out.broken += c.broken[i] ? 1 : 0;
+    for (int t = 0; t < d.nTris; ++t) {
+        const sb::TriDef& T = d.tris[t];
+        if (T.group != 0xFFFF && c.groupBroken && c.groupBroken[T.group]) continue;
+        for (int e = 0; e < 3; ++e) {
+            const int a = T.n[e], b = T.n[(e + 1) % 3];
+            const sb::V3 ra = sb::v3(d.nodes[a].pos[0], d.nodes[a].pos[1], d.nodes[a].pos[2]), rb = sb::v3(d.nodes[b].pos[0], d.nodes[b].pos[1], d.nodes[b].pos[2]);
+            if (sb::len(sb::nodeP(c, a) - sb::nodeP(c, b)) > 2.5f * sb::len(ra - rb) + 0.05f) { ++out.stretched; break; }
+        }
+    }
+    out.dead = c.dead;
+    out.skin = sb::skinHits() - hits0;
+    sb::skinOn() = was;
+    sb::carFree(c);
+    return out;
+}
+// The probe's two hardest runs as checks: straight into the pole at 90 km/h, and at 50 km/h beside it into the fence.
+// The skin contacts may cost the physics at most twice what it costs without them (over the runs, and while the
+// wreck rests on the pole: the last 2 s), and hold no more nodes inside a prop than the runs without them.
+static void testSnag(const sb::Def& d) {
+    const float runs[2][2] = {{90, 0.0f}, {50, 0.45f}};
+    double on = 0, off = 0, onLate = 0, offLate = 0;
+    int trapOn = 0, trapOff = 0, dead = 0;
+    for (const auto& r : runs) {
+        const SnagResult a = snagRun(d, r[0], r[1], false), b = snagRun(d, r[0], r[1], true);
+        off += a.meanMs; on += b.meanMs; offLate += a.lateMs; onLate += b.lateMs;
+        trapOff += a.trapped; trapOn += b.trapped;
+        dead += a.dead + b.dead;
+        printf("%s: snagged at %.0f km/h, pole %.2f m off: physics %.1f ms a frame with the skin contacts (last 2 s %.1f), %.1f without (%.1f); "
+               "%d / %d nodes left in a prop; %ld skin pushes\n", d.name, r[0], r[1], b.meanMs, b.lateMs, a.meanMs, a.lateMs, b.trapped, a.trapped, b.skin);
+    }
+    CHECK(on <= 2.0 * off && onLate <= 2.0 * offLate, "%s: snagged on a pole, the skin contacts cost at most twice the physics without them: %.1f ms a frame against %.1f (resting %.1f against %.1f)",
+          d.name, on / 2, off / 2, onLate / 2, offLate / 2);
+    CHECK(trapOn <= trapOff, "%s: snagged on a pole, the skin contacts leave no more nodes inside it (%d, %d without)", d.name, trapOn, trapOff);
+    CHECK(dead == 0, "%s: snagged on a pole, no run's car dead (%d)", d.name, dead);
+}
+
+static bool loadCar(const char* path, sb::Def& d, std::vector<uint8_t>& data) {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, fp)) > 0) data.insert(data.end(), buf, buf + n);
+    fclose(fp);
+    char err[128] = "";
+    if (!sb::defLoad(d, data.data(), data.size(), err, sizeof err)) { printf("load: %s\n", err); return false; }
+    return true;
+}
+
+static void snagProbe(const char* path, const char* spec) {
+    std::vector<uint8_t> data;
+    sb::Def d;
+    if (!loadCar(path, d, data)) return;
+    std::vector<float> kmhs = {50, 90}, offs = {0.0f, 0.45f, 0.85f};
+    float k1 = 0, o1 = 0;
+    if (spec && sscanf(spec, "%f,%f", &k1, &o1) == 2) { kmhs = {k1}; offs = {o1}; }
+    for (float kmh : kmhs)
+        for (float off : offs)
+            for (int skin = 0; skin < 2; ++skin) {
+                const SnagResult s = snagRun(d, kmh, off, skin != 0);
+                printf("%s %3.0f km/h off %.2f skin %d: physics %.1f ms a frame (worst %.1f, last 2 s %.1f), farthest node %.1f m, fastest %.0f m/s, %d trapped, %d beams broken, %d skin triangles stretched, %ld skin pushes%s\n",
+                       d.name, kmh, off, skin, s.meanMs, s.worstMs, s.lateMs, s.far, s.vmax, s.trapped, s.broken, s.stretched, s.skin, s.dead ? " DEAD" : "");
+                fflush(stdout);
+            }
+    sb::defFree(d);
+}
+
 int main(int argc, char** argv) {
+    if (getenv("SB_SNAG") && argc > 1) {
+        snagProbe(argv[1], getenv("SB_SNAG"));
+        return 0;
+    }
+    if (getenv("SB_POLE") && argc > 1) {  // v94: the pole and snag checks alone (tuning)
+        std::vector<uint8_t> data;
+        sb::Def d;
+        if (!loadCar(argv[1], d, data)) return 1;
+        testPole(d);
+        testSnag(d);
+        sb::defFree(d);
+        if (gFail) { printf("%d check(s) failed\n", gFail); return 1; }
+        printf("softbody poles: all checks passed\n");
+        return 0;
+    }
     if (getenv("SB_CRASH_SWEEP") && argc > 1) {
         crashSweep(argv[1], getenv("SB_CRASH_SWEEP"), getenv("SB_DAMAGE") ? (float)atof(getenv("SB_DAMAGE")) : sb::kDamageNormal);
         return 0;

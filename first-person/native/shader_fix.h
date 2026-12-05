@@ -100,7 +100,7 @@ const char* const kAoMark = "glFragColor = vec4(ambientLight(worldPos, normal, u
 const char* const kAoGlsl = R"(uniform mat4 uFpVp;
 uniform vec4 uFpAo;
 float fpAo(vec3 pos, vec3 normal) {
-    if (uFpAo.x == 0.0) return 1.0;
+    if (uFpAo.x == 0.0 || distance(pos, uCameraPos) >= 60.0) return 1.0;  // (v94: past 60 m it is faded out)
     vec3 t0 = abs(normal.z) > 0.5 ? vec3(0.0, -normal.z, normal.y) : vec3(-normal.y, normal.x, 0.0);
     t0 = normalize(t0);
     vec3 t1 = cross(normal, t0);
@@ -149,8 +149,80 @@ const Edit kDark2[2] = {
      "             + vec3(0.003 - 0.003 * uFpDark) * (incoming * mix(1.0, 4.0, ao));", nullptr},
 };
 
+// The traced ambient pass's rays when none can reach the voxel volume (v94): with Ray tracing on, each pixel traces
+// AMBIENT_SAMPLES rays through the volume, each with three blue-noise draws and a jittered start. A BeamNG map's
+// volume is 1.5 m across, so there every ray goes its whole length and the sum is the same each time: the sky's
+// average by the cosine-weighted rays' mean (0.8 + 0.2 x 2/3 of the normal's up) and the night's floor (after
+// DARK, uFpDark) at the whole length. A pixel farther from the volume's box than a ray reaches takes that sum at
+// once; nearer (any voxel map, a voxel prop on a BeamNG map) the rays are traced as before.
+const char* const kAmbFastMark = "        acc += vec3(0.003 - 0.003 * uFpDark) * (incoming * max(1.0, hitDist / 4.0));";
+const Edit kAmbFast[1] = {
+    {"    vec3 acc = vec3(0.0);\n    for (int i = 0; i < AMBIENT_SAMPLES; ++i) {",
+     "    vec3 acc = vec3(0.0);\n"
+     "    {\n"
+     "        vec3 fpVolLo = uVolOffset, fpVolHi = uVolOffset + uVolResolution * uVolTexelSize;\n"
+     "        if (distance(pos, clamp(pos, fpVolLo, fpVolHi)) > kAmbientDist + 2.0 * uVolTexelSize) {\n"
+     "            float incoming = 0.8 + 0.4 / 3.0 * normal.y;\n"
+     "            return ambientAvg * incoming + vec3(0.003 - 0.003 * uFpDark) * (incoming * max(1.0, kAmbientDist / 4.0));\n"
+     "        }\n"
+     "    }\n"
+     "    for (int i = 0; i < AMBIENT_SAMPLES; ++i) {", nullptr},
+};
+
+// Reflections on a BeamNG map (v94): with Ray tracing on, the reflection pass traces each shiny pixel's ray
+// through the voxel volume (and one screen-space step); a ray that meets nothing there takes the sky's cubemap.
+// A BeamNG map has no voxels, so there the cars' paint and glass reflected the sky only (the Test level reflects
+// its voxels). While a BeamNG map is loaded (uFpSsr.x, set by shadowmap_gl.h each frame as uFpAo is) a ray the
+// volume missed from a pixel smoother than uFpSsr.w is marched against the depth buffer instead (fpSsr: 14 growing
+// steps to 32 m, then 4 halvings; y and z map a depth value to its view depth), and the engine's own code takes
+// the picture's colour where it hits, its depth tolerance growing with the distance, and fading to the cubemap
+// towards the screen's edges (a voxel hit off screen fades to black, as before). Ray tracing off: no rays, no change.
+const char* const kReflMark = "    float d = reflRay(pos, normal, dir, maxDist, rnd3.x);";
+const char* const kReflGlsl = R"(uniform vec4 uFpSsr;
+float fpSsr(vec3 pos, vec3 normal, vec3 dir, float maxDist, float rnd) {
+    vec4 c0 = uVpMatrix * vec4(pos + normal * 0.03, 1.0);
+    vec4 cd = uVpMatrix * vec4(dir, 0.0);
+    float t = 0.1 + 0.1 * rnd, prev = 0.0;
+    for (int i = 0; i < 14; ++i) {
+        vec4 c = c0 + cd * t;
+        if (c.w < 0.05) break;
+        vec2 uv = c.xy / c.w * 0.5 + vec2(0.5);
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+        float sd = texture(uDepth, uv).r;
+        if (sd < 1.0) {
+            float behind = c.w - uFpSsr.z / (sd * 2.0 - 1.0 - uFpSsr.y);
+            if (behind > 0.0) {
+                if (behind > max(0.3, (t - prev) * 2.0)) break;
+                float lo = prev, hi = t;
+                for (int k = 0; k < 4; ++k) {
+                    float m = 0.5 * (lo + hi);
+                    vec4 cm = c0 + cd * m;
+                    float sm = texture(uDepth, cm.xy / cm.w * 0.5 + vec2(0.5)).r;
+                    if (cm.w > uFpSsr.z / (sm * 2.0 - 1.0 - uFpSsr.y)) hi = m; else lo = m;
+                }
+                return hi;
+            }
+        }
+        prev = t;
+        t = t * 1.45 + 0.05;
+        if (t > maxDist) break;
+    }
+    return maxDist;
+}
+)";
+const Edit kRefl[4] = {
+    {"#if RT_REFLECT\nfloat reflRay(vec3 pos, vec3 normal, vec3 dir, float dist, float rnd) {", nullptr, kReflGlsl},
+    {kReflMark,
+     "    float d = reflRay(pos, normal, dir, maxDist, rnd3.x);\n"
+     "    if (d >= maxDist && uFpSsr.x > 0.0 && material.g > uFpSsr.w) d = fpSsr(pos, normal, dir, maxDist, rnd3.x);", nullptr},
+    {"        float thickness = 2.0 * uVolTexelSize * uInvFar;",
+     "        float thickness = max(2.0 * uVolTexelSize, uFpSsr.x * 0.05 * d) * uInvFar;", nullptr},
+    {"        glFragColor.rgb = texture(uDiffuse, xy).rgb * a;",
+     "        glFragColor.rgb = uFpSsr.x > 0.0 ? mix(env.rgb, texture(uDiffuse, xy).rgb, a) : texture(uDiffuse, xy).rgb * a;", nullptr},
+};
+
 // The fixes (bits of Which), each applied when its mark is there and its done mark is not.
-enum Which { NONE = 0, SMOOTH = 1, SUN = 2, BOX = 4, BOX2 = 8, AO = 16, DARK = 32 };
+enum Which { NONE = 0, SMOOTH = 1, SUN = 2, BOX = 4, BOX2 = 8, AO = 16, DARK = 32, REFL = 64, AMBFAST = 128 };
 struct Fix { Which which; const char* mark; const char* done; const Edit* edits; int n; };
 const Fix kFixes[] = {
     {SMOOTH, kSmoothMark, "(texture(uNormal, tc).xyz * 2.0 - 1.0)", kSmooth, 3},
@@ -160,6 +232,8 @@ const Fix kFixes[] = {
     {AO, kAoMark, "fpAo(", kAo, 2},
     {DARK, kDarkMark, "uFpDark", kDark, 2},
     {DARK, kDark2Mark, "uFpDark", kDark2, 2},
+    {AMBFAST, kAmbFastMark, "fpVolLo", kAmbFast, 1},  // after DARK: its mark is DARK's line
+    {REFL, kReflMark, "fpSsr(", kRefl, 4},
 };
 
 inline int count(const char* s, const char* sub) {

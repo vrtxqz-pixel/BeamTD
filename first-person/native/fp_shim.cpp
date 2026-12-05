@@ -2579,13 +2579,18 @@ long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a
                    float d, const void* m0, const void* m1, const void* cull) {
     double t0 = nowSec();
     gpuT::mark(gpuT::SHADOWMAPS);
+    gpuT::finishSwitch(gpuT::kOursShadow);
     smapg::frame(cam, w, h, fov, m0);  // the sun's shadow maps first: before anything of this frame's G-buffer
     gPerf.addMs(Perf::SHADOWMAPS, t0);
     t0 = nowSec();
     gpuT::mark(gpuT::GBUFFER);
+    gpuT::finishSwitch(0);
     long ret = o_voxelRender(r, cam, w, h, fov, a, b, c, d, m0, m1, cull);
+    gpuT::finishSwitch(gpuT::kOursMap);
     bmapg::drawDeferred(cam, w, h, fov, m0, m1);  // a BeamNG map into the G-buffer, lit with the world
+    gpuT::finishSwitch(gpuT::kOursCars);
     sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
+    gpuT::finishSwitch(0);
     gpuT::mark(gpuT::AFTER);
     gPerf.addMs(Perf::WORLD_DRAW, t0);
     return ret;
@@ -3144,9 +3149,9 @@ void carLightsInfo(float* out);  // below, with native/carlight_gl.h
 // Frame ms and worst; then for physics, breaking, particle simulation, particle
 // drawing and world drawing: ms and worst; then contacts made and kept.
 int lua_FpGetPerf(lua_State* L) {
-    // 34 values: Lua 5.1 only promises a C function 20 free slots (v89's 10 more wrote past the stack
+    // 40 values: Lua 5.1 only promises a C function 20 free slots (v89's 10 more wrote past the stack
     // while the overlay was up, and the frame came out different)
-    const int kValues = 7 + 2 * Perf::SHADOWS + 4 + 10 + 3;
+    const int kValues = 7 + 2 * Perf::SHADOWS + 4 + 10 + 3 + 6;
     if (!l_checkstack || !l_checkstack(L, kValues)) return 0;
     gpuT::asked();  // the overlay is up: the GPU's time is measured while it is
     const Perf& p = gPerf;
@@ -3158,13 +3163,18 @@ int lua_FpGetPerf(lua_State* L) {
     l_pushnumber(L, p.last[Perf::SHADOWMAPS]); l_pushnumber(L, p.worst[Perf::SHADOWMAPS]);  // v85
     l_pushnumber(L, p.last[Perf::CARSTEP]); l_pushnumber(L, p.worst[Perf::CARSTEP]);        // v89
     l_pushnumber(L, p.last[Perf::CARWAIT]); l_pushnumber(L, p.worst[Perf::CARWAIT]);
-    l_pushnumber(L, gpuT::gLast[gpuT::TOTAL]); l_pushnumber(L, gpuT::gWorst[gpuT::TOTAL]);
-    l_pushnumber(L, gpuT::gLast[gpuT::SHADOWMAPS]); l_pushnumber(L, gpuT::gLast[gpuT::GBUFFER]);
-    l_pushnumber(L, gpuT::gLast[gpuT::BEFORE] + gpuT::gLast[gpuT::AFTER]);
+    const float* g = gpuT::gLast;
+    const float other = g[gpuT::BEFORE] + g[gpuT::AFTER];
+    l_pushnumber(L, g[gpuT::TOTAL]); l_pushnumber(L, gpuT::gWorst[gpuT::TOTAL]);
+    l_pushnumber(L, g[gpuT::SHADOWMAPS]); l_pushnumber(L, g[gpuT::GBUFFER]);
+    l_pushnumber(L, other + g[gpuT::SUN] + g[gpuT::AMBIENT] + g[gpuT::REFLECT] + g[gpuT::LAMPS] + g[gpuT::FOG]);
     l_pushnumber(L, gpuT::gState);
     float lights[3];
     carLightsInfo(lights);
     for (float v : lights) l_pushnumber(L, v);
+    // v94: the rest by pass
+    l_pushnumber(L, g[gpuT::SUN]); l_pushnumber(L, g[gpuT::AMBIENT]); l_pushnumber(L, g[gpuT::REFLECT]);
+    l_pushnumber(L, g[gpuT::LAMPS]); l_pushnumber(L, g[gpuT::FOG]); l_pushnumber(L, other);
     return kValues;
 }
 int lua_FpSetTool(lua_State* L) {
@@ -3547,9 +3557,10 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
     if (!fb) return;  // not the deferred renderer's G-buffer
     gLastSwap = gSwaps;
-    if (smgl::gAo.p) {
+    if (smgl::gAo.p || smgl::gNSsr) {
         const Mat4Ret vp = h_viewProj(cam, w, h, fov);
         smgl::setAo(bmapg::g.active, vp.m);
+        smgl::setSsr(bmapg::g.active && smgl::gSsrWanted, vp.m);  // v94: reflections on BeamNG maps
     }
     bmgl::gShadowStats = bmgl::ShadowStats{0, 0, 0};
     sbgl::gDepthDrawn = 0;
@@ -3583,6 +3594,11 @@ inline const char* debugCommand(const char* cmd) {
     if (!strncmp(cmd, "casters ", 8)) {
         gCasterMask = atoi(cmd + 8) & 7;
         snprintf(out, sizeof out, "shadow maps casters %d", gCasterMask);
+        return out;
+    }
+    if (!strncmp(cmd, "ssr", 3) && (!cmd[3] || cmd[3] == ' ')) {  // v94: "ssr 0|1" the reflections' screen-space rays; "ssr" tells
+        if (cmd[3]) smgl::gSsrWanted = atoi(cmd + 4) != 0;
+        snprintf(out, sizeof out, "ssr wanted %d on %d programs %d", smgl::gSsrWanted ? 1 : 0, smgl::gSsrOn ? 1 : 0, smgl::gNSsr);
         return out;
     }
     if (!strcmp(cmd, "glerror")) {
@@ -3755,6 +3771,47 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
         return out;
     }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
+    if (!strncmp(cmd, "gpu", 3) && (!cmd[3] || cmd[3] == ' ')) {  // v94: "gpu on|off" measures without the overlay; "gpu" tells
+        static char out[1600];
+        if (!strcmp(cmd, "gpu on")) gpuT::gForce = true;
+        if (!strcmp(cmd, "gpu off")) gpuT::gForce = false;
+        if (!strcmp(cmd, "gpu finish")) {  // the wall-clock table from now on (gpu_time.h)
+            gpuT::gFinish = true;
+            gpuT::gNProgTimes = gpuT::gFinishFrames = 0;
+            gpuT::gProg = 0;
+        }
+        if (!strcmp(cmd, "gpu programs")) {  // the costliest programs a frame since "gpu finish", by their uniforms
+            gpuT::ProgTime t[gpuT::kProgTimes];
+            const int n = gpuT::gNProgTimes;
+            memcpy(t, gpuT::gProgTimes, sizeof(gpuT::ProgTime) * (size_t)n);
+            for (int i = 1; i < n; ++i)  // costliest first
+                for (int k = i; k > 0 && t[k].ms > t[k - 1].ms; --k) {
+                    const gpuT::ProgTime s = t[k];
+                    t[k] = t[k - 1];
+                    t[k - 1] = s;
+                }
+            static const char* kNames[] = {"uVoxels", "uLightSpread", "uAmbientColorAvg", "uCubeMap", "uJitter", "uNew", "uLightType", "uLampPos",
+                                           "uFogScale", "uReflection", "uFogTex", "uThreshold", "uBrightness", "uExposure", "uHdr", "uGammaCorrection",
+                                           "uHistory", "uLast", "uMotion", "uFocusMin", "uMaxRadius", "uAmount", "uSkyEncoded", "uTexture",
+                                           "uPixelSize", "uScale", "uDir", "uAlbedo", "uNearFar", "uFoamTex", "uMvp", "uColor", "uFpSm", "uNodes", "uTex"};
+            const double fr = gpuT::gFinishFrames > 0 ? gpuT::gFinishFrames : 1;
+            int at = snprintf(out, sizeof out, "gpu programs over %d frames:", gpuT::gFinishFrames);
+            for (int i = 0; i < n && i < 14 && at < (int)sizeof out - 80; ++i) {
+                at += snprintf(out + at, sizeof out - at, " | %u %.2f ms", t[i].p, t[i].ms / fr);
+                if (t[i].p >= gpuT::kOursShadow)
+                    at += snprintf(out + at, sizeof out - at, " %s", t[i].p == gpuT::kOursShadow ? "ours:shadowmaps" : t[i].p == gpuT::kOursMap ? "ours:map" : "ours:cars");
+                for (const char* u : kNames)
+                    if (t[i].p < gpuT::kOursShadow && at < (int)sizeof out - 24 && glIsProgram(t[i].p) && glGetUniformLocation(t[i].p, u) >= 0)
+                        at += snprintf(out + at, sizeof out - at, " %s", u);
+            }
+            return out;
+        }
+        const float* g = gpuT::gLast;
+        snprintf(out, sizeof out, "gpu state %d total %.2f shadowmaps %.2f world %.2f sun %.2f ambient %.2f reflect %.2f lamps %.2f fog %.2f other %.2f",
+                 gpuT::gState, g[gpuT::TOTAL], g[gpuT::SHADOWMAPS], g[gpuT::GBUFFER], g[gpuT::SUN], g[gpuT::AMBIENT], g[gpuT::REFLECT],
+                 g[gpuT::LAMPS], g[gpuT::FOG], g[gpuT::BEFORE] + g[gpuT::AFTER]);
+        return out;
+    }
     if (!strncmp(cmd, "shadowmaps ", 11)) return smapg::debugCommand(cmd + 11);
     if (!strncmp(cmd, "modplay", 7) && (!cmd[7] || cmd[7] == ' ')) {
         static char out[700];
@@ -4601,6 +4658,8 @@ void (*o_glLinkProgram)(GLuint);
 void (*o_glDrawArrays)(GLenum, GLint, GLsizei);
 void h_glUseProgram(GLuint p) {
     us::onUseProgram(p);
+    gpuT::program(p);  // v94: the GPU's time by pass
+    gpuT::finishSwitch(p);
     o_glUseProgram(p);
     smgl::onUseProgram(p);
 }
@@ -4612,6 +4671,7 @@ void h_glLinkProgram(GLuint p) {
     smgl::noteLink(p);
     sky::noteLink(p);
     flgl::noteLink(p);  // v93: the engine's barrel distortion pass, for the flares
+    gpuT::classify(p);
 }
 void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (us::isTonemap()) {
@@ -4649,11 +4709,14 @@ void h_glShaderSource(GLuint s, GLsizei n, const GLchar* const* str, const GLint
             o_glShaderSource(s, 1, &one, nullptr);
             if (which & sfix::SUN) smgl::noteShader(s);
             if (which & sfix::AO) smgl::noteAoShader(s);
-            LOG("engine shader %u:%s%s%s%s%s", s, (which & sfix::SMOOTH) ? " normal smoothing shader fixed (the line across the ground 4 m ahead)" : "",
+            if (which & sfix::REFL) smgl::noteSsrShader(s);
+            LOG("engine shader %u:%s%s%s%s%s%s%s", s, (which & sfix::SMOOTH) ? " normal smoothing shader fixed (the line across the ground 4 m ahead)" : "",
                 (which & (sfix::BOX | sfix::BOX2)) ? " rays skip the voxel volume's box when they miss it" : "",
                 (which & sfix::SUN) ? " sun shadow maps (Options > Graphics > Shadow maps)" : "",
                 (which & sfix::AO) ? " screen-space AO for BeamNG maps with Ray tracing on" : "",
-                (which & sfix::DARK) ? " the ambient floor follows the night (black nights)" : "");
+                (which & sfix::DARK) ? " the ambient floor follows the night (black nights)" : "",
+                (which & sfix::AMBFAST) ? " ambient rays that cannot reach the voxels summed at once" : "",
+                (which & sfix::REFL) ? " screen-space reflections for BeamNG maps with Ray tracing on" : "");
             free(fixed);
             return;
         }

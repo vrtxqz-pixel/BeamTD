@@ -23,9 +23,10 @@ import etcpak
 GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC = 0x9279
 FLAG_GLASS, FLAG_CUTOUT, FLAG_PAINT, FLAG_TWO_SIDED = 1, 2, 4, 8
 SECTION = b'MSH1'
-VERT = struct.Struct('<3H2x3f3h2x2f')  # 36 B: nodes, coefficients, normal covector (snorm16), uv
+VERT = struct.Struct('<4H3f3h2x2f')  # 36 B: nodes, prop slot (v94; 0 none), coefficients, normal covector (snorm16), uv
 MAT = struct.Struct('<iI12f')           # 56 B: texture, flags, colour rgba, base and paint (refl shine metal emissive)
 SUB = struct.Struct('<4I')              # first index, count, material, wheel (0xFFFFFFFF: the body)
+PROP = '\x00prop'  # v94: a prop's builder domain is (PROP, its index); its vertices are bound to its own three nodes
 
 
 def _pow2_at_most(n, cap):
@@ -346,7 +347,12 @@ class Builder:
             nodes[sel] = n_nodes + 3 * w + np.arange(3)
             coef[sel] = (vp[sel] - o) @ R.T
             cov[sel] = vn[sel] @ R.T
-        return dict(pos=vp, nrm=vn, uv=vu, wheel=vw, nodes=nodes, coef=coef, cov=cov, tris=inv.reshape(-1, 3), mat=M[::3])
+        # v94: a prop's vertices (domain (PROP, k)) carry its slot, k + 1
+        prop = np.zeros(len(vp), dtype=np.int64)
+        for (dm, wh), k in doms.items():
+            if isinstance(dm, tuple) and len(dm) == 2 and dm[0] == PROP:
+                prop[vd == k] = dm[1] + 1
+        return dict(pos=vp, nrm=vn, uv=vu, wheel=vw, nodes=nodes, coef=coef, cov=cov, tris=inv.reshape(-1, 3), mat=M[::3], prop=prop)
 
 
 def pack(mesh, materials_out, textures):
@@ -369,9 +375,10 @@ def pack(mesh, materials_out, textures):
     for tex, flags, colour, base, paintp in materials_out:
         out += MAT.pack(tex, flags, *colour, *base, *paintp)
     cov = np.clip(np.round(mesh['cov'] * 32767), -32767, 32767).astype(np.int64)
+    prop = mesh.get('prop')
     for i in range(len(mesh['pos'])):
-        out += VERT.pack(*[int(x) for x in mesh['nodes'][i]], *[float(x) for x in mesh['coef'][i]], *[int(x) for x in cov[i]],
-                         float(mesh['uv'][i][0]), float(mesh['uv'][i][1]))
+        out += VERT.pack(*[int(x) for x in mesh['nodes'][i]], int(prop[i]) if prop is not None else 0, *[float(x) for x in mesh['coef'][i]],
+                         *[int(x) for x in cov[i]], float(mesh['uv'][i][0]), float(mesh['uv'][i][1]))
     out += tris.astype('<u4').tobytes()
     for s in subs:
         out += SUB.pack(*s)

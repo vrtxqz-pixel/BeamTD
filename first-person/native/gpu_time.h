@@ -7,9 +7,12 @@
 #pragma once
 
 namespace gpuT {
-enum { BEFORE, SHADOWMAPS, GBUFFER, AFTER, NPART, TOTAL = NPART };
+// v94: the time after the G-buffer split by the engine's program in use (classify, at link): its sun, ambient,
+// reflection, lamp and volumetric fog passes; AFTER holds the rest (the composite, bloom, exposure, TAA, the
+// tonemap, the HUD).
+enum { BEFORE, SHADOWMAPS, GBUFFER, AFTER, SUN, AMBIENT, REFLECT, LAMPS, FOG, NPART, TOTAL = NPART };
 const GLenum kTimeElapsed = 0x88BF, kDisjoint = 0x8FBB;  // GL_TIME_ELAPSED_EXT, GL_GPU_DISJOINT_EXT
-const int kRing = 4, kPerFrame = 16;
+const int kRing = 4, kPerFrame = 32;
 struct Frame { GLuint q[kPerFrame]; int part[kPerFrame]; int n; bool pending; };
 Frame gRing[kRing];
 int gCur = 0;       // the frame being measured
@@ -18,10 +21,29 @@ int gState = 0;     // 0 not measured yet, 1 measured, 2 no timer queries on thi
 float gLast[NPART + 1], gWorst[NPART + 1], gWorstNext[NPART + 1];
 double gAskedAt = -1, gWindowAt = 0;
 bool gTried = false, gOk = false;
+// v94: each engine program's part by the uniforms it holds (0: not one of the passes split out), by GL name
+const int kClassed = 4096;
+uint8_t gClass[kClassed];
+inline void classify(GLuint p) {
+    if (p >= (GLuint)kClassed) return;
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    auto has = [&](const char* u) { return glGetUniformLocation(p, u) >= 0; };
+    int c = 0;
+    if (linked) {
+        if (has("uLightSpread") && has("uLightLength")) c = SUN;
+        else if (has("uAmbientColorAvg")) c = AMBIENT;
+        else if ((has("uCubeMap") && has("uJitter") && has("uMaterial")) || (has("uNew") && has("uOld") && has("uMaterial"))) c = REFLECT;
+        else if ((has("uLightType") && has("uLightData")) || has("uLampRange") || has("uLampTexel")) c = LAMPS;
+        else if (has("uFogScale") || has("uMaxMarch")) c = FOG;
+    }
+    gClass[p] = (uint8_t)c;
+}
 
 inline void asked() { gAskedAt = nowSec(); }  // FpGetPerf: the overlay is showing
+bool gForce = false;  // v94: the harness's "gpu on": measured without the overlay
 inline bool on() {
-    if (gAskedAt < 0 || nowSec() - gAskedAt > 1.0) return false;
+    if (!gForce && (gAskedAt < 0 || nowSec() - gAskedAt > 1.0)) return false;
     if (!gTried) {
         gTried = true;
         const char* ext = (const char*)glGetString(GL_EXTENSIONS);
@@ -50,6 +72,42 @@ inline void mark(int part) {
     f.part[f.n] = part;
     gOpen = f.n++;
 }
+// v94: the engine switched programs (glUseProgram): past the G-buffer a pass of another part gets its own query
+// (two kept back for the frame's end)
+inline void program(GLuint p) {
+    if (gOpen < 0) return;
+    const Frame& f = gRing[gCur];
+    const int cur = f.part[gOpen];
+    if (cur < AFTER) return;
+    const int c = p < (GLuint)kClassed && gClass[p] ? gClass[p] : AFTER;
+    if (c == cur || f.n >= kPerFrame - 2) return;
+    mark(c);
+}
+
+// v94, the harness's "gpu finish": each engine program's time by the wall clock, the GPU finished at every switch
+// (the desktop's software GPU draws a pass only when its picture is flushed, so its timer queries put a pass's
+// time on a later one); "gpu programs" lists the costliest. Not for the phone: glFinish stalls the frame.
+bool gFinish = false;
+const GLuint kOursShadow = 0xFFFFFF01u, kOursMap = 0xFFFFFF02u, kOursCars = 0xFFFFFF03u;  // our own draws' rows
+GLuint gProg = 0;
+double gProgAt = 0;
+struct ProgTime { GLuint p; double ms; };
+const int kProgTimes = 96;
+ProgTime gProgTimes[kProgTimes];
+int gNProgTimes = 0, gFinishFrames = 0;
+inline void finishSwitch(GLuint next) {
+    if (!gFinish) return;
+    glFinish();
+    const double t = nowSec();
+    if (gProg) {
+        int i = 0;
+        while (i < gNProgTimes && gProgTimes[i].p != gProg) ++i;
+        if (i == gNProgTimes && gNProgTimes < kProgTimes) gProgTimes[gNProgTimes++] = ProgTime{gProg, 0};
+        if (i < gNProgTimes) gProgTimes[i].ms += (t - gProgAt) * 1000.0;
+    }
+    gProg = next;
+    gProgAt = t;
+}
 // A lost context (the app paused) took the query names with it: start again with new ones.
 inline void reset() {
     for (Frame& f : gRing) { f.n = 0; f.pending = false; }
@@ -57,6 +115,7 @@ inline void reset() {
     gOpen = -1;
     gTried = gOk = false;
     if (gState == 2) gState = 0;
+    memset(gClass, 0, sizeof gClass);  // the programs are the new context's
 }
 // The oldest frames' times, once the GPU has them all (queries finish in order: the last one says).
 // gRing[gCur] is the oldest once swapBefore has moved on, so the frames are read oldest first.
@@ -89,6 +148,10 @@ inline void collect() {
 }
 // At eglSwapBuffers, before it: this frame's queries out, the oldest read; and after it, the next frame's first.
 inline void swapBefore() {
+    if (gFinish) {
+        finishSwitch(gProg);  // the frame's last program up to the swap
+        ++gFinishFrames;
+    }
     end();
     if (!gOk) return;
     Frame& f = gRing[gCur];

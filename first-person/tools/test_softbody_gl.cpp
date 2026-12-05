@@ -425,6 +425,44 @@ int main() {
         }
         d.mats = mats; d.nMat = 6; d.lamps = nullptr; d.nLamp = 0; d.lampOf = nullptr;
     }
+    {   // v94: torn skin: a beam broken and node 1 torn 5 m away, the triangles that hang on it are left out (the
+        // car's own index buffer) instead of stretched 5 m; back in place, they are drawn again
+        sb::NodeDef nodes[4] = {};
+        for (int i = 0; i < 4; ++i) { nodes[i].pos[0] = X[i]; nodes[i].pos[1] = Y[i]; nodes[i].pos[2] = Z[i]; nodes[i].mass = 1; }
+        uint8_t broken[1] = {1};
+        d.nodes = nodes; d.nBeams = 1; c.broken = broken;
+        sbgl::gDef[0].torn.tried = false;
+        auto paintAt = [&](unsigned frame, int* paint) {
+            glBindFramebuffer(GL_FRAMEBUFFER, gb);
+            glDrawBuffers(5, bufs);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            CHECK(sbgl::begin(f, false, vp, vp, vp, nullptr, frame), "deferred (torn)");
+            sbgl::drawSlot(f, 0, 0, d, c);
+            sbgl::end(f);
+            *paint = 0;
+            unsigned char a[4];
+            int px0, py0, px1, py1;
+            win(vp, -0.95f, -0.95f, -5, &px0, &py0);
+            win(vp, -0.05f, 0.95f, -5, &px1, &py1);
+            for (int yy = py0; yy <= py1; yy += 2)
+                for (int xx = px0; xx <= px1; xx += 2) {
+                    px(gb, 0, xx, yy, a);
+                    if (near3(a, 255, 0, 0, 3)) ++*paint;
+                }
+        };
+        int whole = 0, torn = 0, back = 0;
+        paintAt(64, &whole);
+        X[1] += 5;
+        paintAt(72, &torn);
+        const int hidden = sbgl::gTornHidden;
+        X[1] -= 5;
+        paintAt(80, &back);
+        printf("torn skin: %d paint pixels whole, %d with node 1 torn 5 m away (%d triangles left out), %d back in place\n", whole, torn, hidden, back);
+        CHECK(whole > 200 && torn == 0 && hidden == d.nIdx / 3 && abs(back - whole) <= 12, "a torn part's triangles are left out, not stretched, and drawn again once whole (the glass's dither moves)");
+        CHECK(glGetError() == GL_NO_ERROR, "no GL error (torn)");
+        d.nodes = nullptr; d.nBeams = 0; c.broken = nullptr;
+    }
 
     if (failures) printf("%d soft-body GL checks failed\n", failures);
     else printf("soft-body GL: all checks passed\n");

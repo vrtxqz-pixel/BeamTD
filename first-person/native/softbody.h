@@ -114,7 +114,7 @@ const int kMaxWheels = 16, kMaxTorque = 64, kMaxGears = 16;
 // e3 = (e1 x e2) / sqrt|e1 x e2|), and the normal covector m (snorm16): the normal is
 // m0 (e2 x e3) + m1 (e3 x e1) + m2 (e1 x e2). Nodes past the car's are the wheels' pseudo-nodes:
 // wheel w's hub centre, centre + axle, centre + spoke at nNodes + 3w, +1, +2 (renderNodes).
-struct MeshVert { uint16_t n[3], pad; float c[3]; int16_t m[3], pad2; float uv[2]; };
+struct MeshVert { uint16_t n[3], prop; float c[3]; int16_t m[3], pad2; float uv[2]; };  // prop (v94): its PRP1 slot + 1, 0 none
 // tex: -1 none; flags 1 glass (alpha: opacity), 2 cutout (alpha < 0.5: hole), 4 paint (alpha: how
 // much is paint), 8 two-sided (BeamNG's doubleSided; every other material's back faces are culled,
 // as BeamNG draws them); colour multiplies the texture (sRGB-like, as BeamNG's); base and paint:
@@ -178,6 +178,16 @@ const int kMaxLamps = 128, kMaxLampGroups = 64;
 struct CamDef { char name[16]; float pos[3]; uint16_t n[3], pad; float c[3], fov; };
 static_assert(sizeof(CamDef) == 52, "sbc layout");
 const int kMaxCams = 8;
+// PRP1 (v94): BeamNG's props, the parts that move by an electric (the steering wheel, the gauges' needles, the
+// pedals, the stalks). A prop's vertices carry its slot + 1 (MeshVert::prop) and are bound to its three nodes;
+// it turns deg x value degrees about axis (the car's frame at rest) through pivot (the three nodes' frame
+// coefficients at rest) and moves trans x value, where value = clamp(electric x mult, lo, hi) + offset (BeamNG's
+// props.lua). The electric by PropFunc (tools/beam_convert.py PROP_FUNCS; PF_NONE: held at 0).
+enum PropFunc { PF_NONE, PF_STEERING, PF_WHEELSPEED, PF_RPM, PF_FUEL, PF_WATERTEMP, PF_OILTEMP, PF_THROTTLE, PF_BRAKE, PF_CLUTCH,
+                PF_TURNSIGNAL, PF_PARKINGBRAKE, PF_COUNT };
+struct PropDef { uint8_t func, pad; uint16_t n[3]; float pivot[3], axis[3], trans[3], deg, lo, hi, offset, mult; };
+static_assert(sizeof(PropDef) == 64, "sbc layout");
+const int kMaxProps = 16;
 const int kSkinCand = 8192;  // v93: a car's (collision triangle, map mesh triangle) pairs a frame at most (mapTrisNear)
 
 struct Def {
@@ -233,6 +243,9 @@ struct Def {
     MeshTex* detail = nullptr;         // LOK1 v2 (v93): detail textures (owned array; data in the blob)
     const int32_t* matDetail = nullptr; // each material's detail texture, -1 none (null: none at all)
     int nDetail = 0;
+    const PropDef* props = nullptr;    // PRP1 (v94): the props, or null
+    int nProps = 0;
+    float steerLock = 450;             // the steering wheel's turn at full lock, degrees
 };
 
 inline void defFree(Def& d) {
@@ -761,6 +774,25 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
                 d.nDetail = (int)nd;
             }
             if (r.bad || r.at > end) return fail("truncated look section");
+        } else if (!memcmp(h, "PRP1", 4)) {
+            // PRP1 (v94): count, the steering wheel's lock, the props; a vertex's slot past the count is a bad file
+            uint32_t np = 0;
+            float lock = 0;
+            r.get(&np);
+            r.get(&lock);
+            if (r.bad || np > (uint32_t)kMaxProps || 8 + sizeof(PropDef) * (size_t)np > size) return fail("bad props");
+            d.props = (const PropDef*)r.take(sizeof(PropDef) * (size_t)np);
+            if (r.bad) return fail("truncated props");
+            for (uint32_t i = 0; i < np; ++i) {
+                const PropDef& P = d.props[i];
+                bool ok = P.func < PF_COUNT && P.lo <= P.hi && fabsf(P.deg) < 1e4f;
+                for (int k = 0; k < 3 && ok; ++k) ok = P.n[k] < d.nNodes && fabsf(P.pivot[k]) < 1e6f && fabsf(P.axis[k]) <= 1.001f;
+                if (!ok) return fail("prop out of range");
+            }
+            for (int v = 0; v < d.nVert; ++v)
+                if (d.verts[v].prop > np) return fail("vertex of a missing prop");
+            d.nProps = (int)np;
+            d.steerLock = lock > 0 && lock < 3600 ? lock : 450.0f;
         }
         r.at = end;
     }
@@ -1226,8 +1258,12 @@ struct Car {
     float* xo = nullptr;  // v93: each node where the substep began (x, y, z; mapTriContacts), scratch
     int nTriMap = 0;
     int skinTick = 0;     // v93: kept for the copies (carCopy); unused
+    int skinPhase = 0;    // v94: substeps since mapTriContacts last ran (c.xo: where the nodes were then)
+    int skinEvery = 1;    // v94: the substeps until the next pass (skinEveryFor)
+    float bodyR = 0;      // v94: the farthest node from the rest centre of mass + 2 m (bodyBounds)
     int32_t *cand = nullptr, *candAt = nullptr;  // v93: each near triangle's mesh triangles (mapTrisNear)
     V3* candA = nullptr;
+    V3* candB = nullptr;                      // v94: each candidate's box (lo, hi), anchored: a substep skips the far ones
     uint8_t* skinHit = nullptr;               // v93: the near triangles pushed in mapTriContacts' last pass
     float deformation = 0;    // sum of |plastic change| over beams (m)
     // deform groups (DFG1): which windows have gone, and those that went since the caller last looked
@@ -1262,6 +1298,7 @@ inline void carFree(Car& c) {
     free(c.cand);
     free(c.candAt);
     free(c.candA);
+    free(c.candB);
     free(c.skinHit);
     c = Car();
 }
@@ -1346,7 +1383,7 @@ inline bool carCopy(Car& dst, const Car& src) {
     dst = src;  // every field that is not a buffer
     dst.triMap = keep.triMap;
     dst.xo = keep.xo;
-    dst.cand = keep.cand; dst.candA = keep.candA; dst.candAt = keep.candAt; dst.skinHit = keep.skinHit;
+    dst.cand = keep.cand; dst.candA = keep.candA; dst.candB = keep.candB; dst.candAt = keep.candAt; dst.skinHit = keep.skinHit;
     if (!dst.cand) dst.nTriMap = 0;
     if (!dst.triMap) dst.nTriMap = 0;
     dst.x = keep.x; dst.y = keep.y; dst.z = keep.z; dst.vx = keep.vx; dst.vy = keep.vy; dst.vz = keep.vz;
@@ -1391,9 +1428,10 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     c.xo = (float*)calloc(nn * 3 + 1, sizeof(float));
     c.cand = (int32_t*)calloc(kSkinCand + 1, sizeof(int32_t));
     c.candA = (V3*)calloc(kSkinCand + 1, sizeof(V3));
+    c.candB = (V3*)calloc(2 * (kSkinCand + 1), sizeof(V3));
     c.candAt = (int32_t*)calloc((size_t)d.nTris + 2, sizeof(int32_t));
     c.skinHit = (uint8_t*)calloc((size_t)d.nTris + 1, 1);
-    if (!c.x || !c.L0 || !c.broken || !c.bent || !c.hL0 || !c.hBroken || !c.tTheta0 || !c.tBroken || !c.sBroken || !c.groupBroken || !c.restPos || !c.piece || !c.pointCell || !c.triMap || !c.xo || !c.cand || !c.candA || !c.candAt || !c.skinHit ||
+    if (!c.x || !c.L0 || !c.broken || !c.bent || !c.hL0 || !c.hBroken || !c.tTheta0 || !c.tBroken || !c.sBroken || !c.groupBroken || !c.restPos || !c.piece || !c.pointCell || !c.triMap || !c.xo || !c.cand || !c.candA || !c.candB || !c.candAt || !c.skinHit ||
         !c.dgOn || !c.dgRest) {
         carFree(c);
         return false;
@@ -1482,6 +1520,15 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         c.piece[pi].q = q;
         framePiece(c, pi);
         voxelizePiece(c, pi, true);
+    }
+    {   // v94: how far the car's own nodes reach from its centre of mass at rest (bodyBounds)
+        V3 cm = v3(0, 0, 0);
+        float ms = 0;
+        for (int i = 0; i < d.nNodes; ++i) { cm = cm + c.restPos[i] * c.mass[i]; ms += c.mass[i]; }
+        cm = cm * (1.0f / (ms > 0 ? ms : 1.0f));
+        float r = 0;
+        for (int i = 0; i < d.nNodes; ++i) r = fmaxf(r, len(c.restPos[i] - cm));
+        c.bodyR = r + 2.0f;
     }
     updateFrame(c);
     return true;
@@ -1580,6 +1627,15 @@ inline void updateFrame(Car& c) {
 // point moves exactly so much; hard hits are impacts (kWhoMap) like a node's.
 const float kSkinStep = 0.08f;  // m between a triangle's points (a 10 cm pole meets one); smaller triangles: nodes only
 const float kEdgeStep = 0.04f;
+// v94: the passes sweep from where the nodes were at the last pass (c.xo), as soon as a node of a triangle near the
+// map could have moved kSkinTravel since (at 3400 Hz: every substep from 17 km/h, as v93 did always; every 4th at
+// 10 km/h), at most every kSkinEveryMax-th substep (a wreck resting on a pole: v93's two passes every substep cost
+// it 2-3 times the rest of the physics). A push moves a node at most kSkinMove, and never across the map (mapNode
+// stops it on the face it would cross: a node pushed through a prop stayed inside it, held there, and the car went
+// on without it).
+const float kSkinTravel = 0.004f;
+const int kSkinEveryMax = 8;
+const float kSkinMove = 0.03f;
 
 inline bool& skinOn() { static bool on = true; return on; }        // the tests switch it off to compare
 inline long& skinHits() { static long n = 0; return n; }          // points put back (tests)
@@ -1627,6 +1683,8 @@ inline void mapTrisNear(Car& c, const World& w, float dt) {
                         if (dup) continue;
                         c.cand[nc] = ti;
                         c.candA[nc] = offFrom(v3(0, 0, 0), c.anchor, mt.a) * -1.0f;
+                        c.candB[2 * nc] = offFrom(v3(0, 0, 0), c.anchor, v3(mt.lo[0], mt.lo[1], mt.lo[2])) * -1.0f;
+                        c.candB[2 * nc + 1] = offFrom(v3(0, 0, 0), c.anchor, v3(mt.hi[0], mt.hi[1], mt.hi[2])) * -1.0f;
                         ++nc;
                     }
                 }
@@ -1652,7 +1710,11 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
         const TriDef& T = d.tris[c.triMap[k]];
         if (T.group != kNoGroup && T.group < c.nGroups && c.groupBroken[T.group]) continue;
         const int nd[3] = {T.n[0], T.n[1], T.n[2]};
-        const float im[3] = {c.im[nd[0]], c.im[nd[1]], c.im[nd[2]]};
+        // v94: a light node shares at most 3x the heaviest's part (a push spread by inverse mass moved a 1 kg node
+        // several times the depth, a jolt its stiff beams turned into speed)
+        float imin = 1e30f;
+        for (int q = 0; q < 3; ++q) if (c.im[nd[q]] > 0) imin = fminf(imin, c.im[nd[q]]);
+        const float im[3] = {fminf(c.im[nd[0]], 3 * imin), fminf(c.im[nd[1]], 3 * imin), fminf(c.im[nd[2]], 3 * imin)};
         const float fric = (d.nodes[nd[0]].fric + d.nodes[nd[1]].fric + d.nodes[nd[2]].fric) * (1.0f / 3.0f);
         auto node = [&](int q) { return v3(X[nd[q]], Y[nd[q]], Z[nd[q]]); };
         auto old = [&](int q) { return v3(xo[nd[q]], xo[nn + nd[q]], xo[2 * nn + nd[q]]); };
@@ -1687,7 +1749,15 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
             }
             for (int q = 0; q < 3; ++q) {
                 const float s = wt[q] * im[q] / S;
-                X[nd[q]] += nrm.x * move * s; Y[nd[q]] += nrm.y * move * s; Z[nd[q]] += nrm.z * move * s;
+                // v94: at most kSkinMove, and stopped on any map face the move would cross
+                V3 dp = nrm * (move * s);
+                const float dl = len(dp);
+                if (dl > kSkinMove) dp = dp * (kSkinMove / dl);
+                const V3 o = v3(X[nd[q]], Y[nd[q]], Z[nd[q]]);
+                V3 p = o + dp, fn;
+                float dep;
+                if (dl > 0 && mapNode(m, c.anchor, o, &p, &fn, &dep) == 2) p = o + dp;
+                X[nd[q]] = p.x; Y[nd[q]] = p.y; Z[nd[q]] = p.z;
                 VX[nd[q]] += dv.x * s; VY[nd[q]] += dv.y * s; VZ[nd[q]] += dv.z * s;
             }
             c.skinHit[k] = 1;
@@ -1700,6 +1770,8 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
         };
         for (int ci = c.candAt[k]; ci < c.candAt[k + 1]; ++ci) {
             const MapTri& mt = m.tri[c.cand[ci]];
+            const V3 bl = c.candB[2 * ci], bh = c.candB[2 * ci + 1];  // v94: only where the boxes meet this substep
+            if (bl.x > hi[0] || bh.x < lo[0] || bl.y > hi[1] || bh.y < lo[1] || bl.z > hi[2] || bh.z < lo[2]) continue;
             const V3 A = c.candA[ci];  // its first corner, anchored
             // 1) its points across this face: only if a corner changed sides of the face's plane
             bool pos = false, neg = false;
@@ -1714,11 +1786,18 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
                 int ns = (int)ceilf(edge / kSkinStep);
                 if (ns > 12) ns = 12;
                 const float inv = 1.0f / (float)(ns < 1 ? 1 : ns);
+                // v94: a point's side of the face, before and now, is its corners' by weight: only a point that
+                // can have changed sides is placed and tested exactly (the corners' again after each push)
+                float so3[3], sn3[3];
+                for (int q = 0; q < 3; ++q) { so3[q] = dot(old(q) - A, mt.n); sn3[q] = dot(node(q) - A, mt.n); }
+                const float eps = 1e-5f;
                 for (int ia = 0; ns >= 2 && ia <= ns; ++ia)
                     for (int ib = 0; ia + ib <= ns; ++ib) {
                         const int ic = ns - ia - ib;
                         if (ia == ns || ib == ns || ic == ns) continue;  // the corners: the nodes themselves
                         const float wt[3] = {ia * inv, ib * inv, ic * inv};
+                        const float lo3 = wt[0] * so3[0] + wt[1] * so3[1] + wt[2] * so3[2], ln3 = wt[0] * sn3[0] + wt[1] * sn3[1] + wt[2] * sn3[2];
+                        if ((lo3 > eps && ln3 > eps) || (lo3 < -eps && ln3 < -eps)) continue;
                         V3 pn = v3(0, 0, 0), po = v3(0, 0, 0);
                         for (int q = 0; q < 3; ++q) { pn = pn + node(q) * wt[q]; po = po + old(q) * wt[q]; }
                         const V3 oa = po - A, pa = pn - A;
@@ -1728,11 +1807,30 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
                         const V3 nrm = mt.n * (so >= 0 ? 1.0f : -1.0f);
                         const V3 vp = vel(wt);
                         respond(wt, nrm, 1e-4f - dot(pa, nrm), vp, -dot(vp, nrm), pn);
+                        for (int q = 0; q < 3; ++q) sn3[q] = dot(node(q) - A, mt.n);
                     }
             }
             // 2) its edges across this triangle: only where one changed sides of the triangle's plane
             const V3 vs[3] = {A, A + mt.e1, A + mt.e2};
-            for (int e = 0; e < 3; ++e) {
+            const V3 O0 = old(0), on = cross(old(1) - O0, old(2) - O0);
+            const float epsO = 1e-5f * len(on);
+            // v94: the triangle as it is now (its corner, sides, unit normal, barycentric terms), again after each push
+            V3 P0, e1, e2, n;
+            float d00 = 0, d01 = 0, d11 = 0, den = 0;
+            bool flat = false;
+            auto now = [&]() {
+                P0 = node(0);
+                e1 = node(1) - P0;
+                e2 = node(2) - P0;
+                const V3 cr = cross(e1, e2);
+                const float cl = len(cr);
+                flat = !(cl > 1e-8f);
+                n = flat ? v3(0, 0, 0) : cr * (1.0f / cl);
+                d00 = dot(e1, e1); d01 = dot(e1, e2); d11 = dot(e2, e2);
+                den = d00 * d11 - d01 * d01;
+            };
+            now();
+            for (int e = 0; e < 3 && !flat; ++e) {
                 const V3 E = vs[e], D = vs[(e + 1) % 3] - E;
                 float t0 = 0, t1 = 1;
                 const float Ea[3] = {E.x, E.y, E.z}, Da[3] = {D.x, D.y, D.z};
@@ -1748,24 +1846,20 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
                 }
                 if (t0 > t1) continue;
                 const V3 E0 = E + D * t0, E1 = E + D * t1;
-                V3 P0 = node(0);
-                const V3 O0 = old(0), on = cross(old(1) - O0, old(2) - O0);
-                V3 n = cross(node(1) - P0, node(2) - P0);
-                const float a0 = dot(E0 - P0, n), a1 = dot(E1 - P0, n), c0 = dot(E0 - O0, on), c1 = dot(E1 - O0, on);
+                float a0 = dot(E0 - P0, n), a1 = dot(E1 - P0, n);
+                const float c0 = dot(E0 - O0, on), c1 = dot(E1 - O0, on);
                 if ((a0 > 0) == (a1 > 0) && (c0 > 0) == (c1 > 0) && (a0 > 0) == (c0 > 0)) continue;  // all on one side
                 const int np = 1 + (int)(len(E1 - E0) / kEdgeStep);
                 for (int s = 0; s <= np; ++s) {
-                    const V3 q = E0 + (E1 - E0) * ((float)s / (float)np);
-                    P0 = node(0);
-                    const V3 e1 = node(1) - P0, e2 = node(2) - P0, cr = cross(e1, e2);
-                    const float cl = len(cr);
-                    if (!(cl > 1e-8f)) continue;
-                    n = cr * (1.0f / cl);
+                    const float f = (float)s / (float)np;
+                    // both sides are linear along the edge: only a sample that can have changed sides is tested
+                    const float dnL = a0 + (a1 - a0) * f, doL = c0 + (c1 - c0) * f;
+                    if ((dnL > 1e-5f && doL > epsO) || (dnL < -1e-5f && doL < -epsO)) continue;
+                    const V3 q = E0 + (E1 - E0) * f;
                     const float dn = dot(q - P0, n), dOld = dot(q - O0, on);
                     if ((dOld >= 0) == (dn >= 0)) continue;  // still on its side
                     const V3 r = q - n * dn - P0;
-                    const float d00 = dot(e1, e1), d01 = dot(e1, e2), d11 = dot(e2, e2), d20 = dot(r, e1), d21 = dot(r, e2);
-                    const float den = d00 * d11 - d01 * d01;
+                    const float d20 = dot(r, e1), d21 = dot(r, e2);
                     if (!(den > 1e-12f)) continue;
                     const float w1 = (d11 * d20 - d01 * d21) / den, w2 = (d00 * d21 - d01 * d20) / den, w0 = 1.0f - w1 - w2;
                     if (w0 < 0 || w1 < 0 || w2 < 0) continue;
@@ -1773,10 +1867,38 @@ inline void mapTriContacts(Car& c, const MapSurf& m, float fr, const uint8_t* on
                     const float wt[3] = {w0, w1, w2};
                     const V3 vp = vel(wt);
                     respond(wt, n * -side, 1e-4f - side * dn, vp, dot(vp, n) * side, q);
+                    now();
+                    if (flat) break;
+                    a0 = dot(E0 - P0, n);
+                    a1 = dot(E1 - P0, n);
                 }
             }
         }
     }
+}
+
+// Twice: one point's push can move another (the second pass: the triangles pushed in the first).
+inline void skinPass(Car& c, const MapSurf& m, float fr) {
+    mapTriContacts(c, m, fr, nullptr);
+    mapTriContacts(c, m, fr, c.skinHit);
+    c.skinPhase = 0;
+}
+
+// v94: the substeps until the next pass: as many as the fastest node of a triangle near the map takes to move
+// kSkinTravel (1 to kSkinEveryMax).
+inline int skinEveryFor(const Car& c, float h) {
+    float v2 = 0;
+    for (int k = 0; k < c.nTriMap; ++k) {
+        const TriDef& T = c.d->tris[c.triMap[k]];
+        for (int q = 0; q < 3; ++q) {
+            const int i = T.n[q];
+            v2 = fmaxf(v2, c.vx[i] * c.vx[i] + c.vy[i] * c.vy[i] + c.vz[i] * c.vz[i]);
+        }
+    }
+    const float step = sqrtf(v2) * h;
+    if (!(step * kSkinEveryMax > kSkinTravel)) return kSkinEveryMax;
+    const int e = (int)(kSkinTravel / step);
+    return e < 1 ? 1 : e;
 }
 
 inline void substep(Car& c, const World& world, float dt) {
@@ -2085,10 +2207,11 @@ inline void substep(Car& c, const World& world, float dt) {
         if (c.wAngle[i] < -6.2831853f) c.wAngle[i] += 6.2831853f;
     }
     const bool skin = w.map && c.nTriMap && skinOn();
-    if (skin) {  // v93: where each node began, for mapTriContacts
+    if (skin && c.skinPhase == 0) {  // where each node was when mapTriContacts last ran (v94: every skinEvery substeps)
         memcpy(c.xo, X, sizeof(float) * (size_t)n);
         memcpy(c.xo + n, Y, sizeof(float) * (size_t)n);
         memcpy(c.xo + 2 * (size_t)n, Z, sizeof(float) * (size_t)n);
+        c.skinEvery = skinEveryFor(c, dt);
     }
     // integrate; collide with the grid
     float fr = w.friction;
@@ -2221,10 +2344,13 @@ inline void substep(Car& c, const World& world, float dt) {
         VX[i] = vxn; VY[i] = vyn; VZ[i] = vzn;
         X[i] = nx; Y[i] = ny; Z[i] = nz;
     }
-    if (skin) {  // twice: one point's push can move another (the second pass: the triangles pushed in the first)
-        mapTriContacts(c, *w.map, fr, nullptr);
-        mapTriContacts(c, *w.map, fr, c.skinHit);
-    }
+    if (skin && ++c.skinPhase >= c.skinEvery) skinPass(c, *w.map, fr);
+}
+
+// v94: the frame's last substeps' contacts (the next frame rebases the anchor c.xo is relative to)
+inline void skinFlush(Car& c, const World& w) {
+    if (c.skinPhase && w.map && c.nTriMap && skinOn()) skinPass(c, *w.map, w.friction);
+    c.skinPhase = 0;
 }
 
 // The frame's controls before its substeps (steering rate, gearbox). False when the car sleeps
@@ -2387,7 +2513,9 @@ inline void step(Car& c, const World& w, float dt) {
     float h = 1.0f / c.d->rate;
     int steps = substepsFor(c, dt, h);
     float throttle = throttleIn(c);
+    c.skinPhase = 0;
     for (int s = 0; s < steps; ++s) substep(c, w, h);
+    skinFlush(c, w);
     c.throttle = throttle;
     stepEnd(c, dt, input);
 }
@@ -2396,6 +2524,7 @@ inline void step(Car& c, const World& w, float dt) {
 // BeamNG's vehicle collision: each car's nodes against the other's collision triangles, both ways.
 const float kTriThick = 0.05f;  // m: a node this close to a triangle is pushed off it
 inline void bounds(const Car& c, V3* lo, V3* hi);
+inline void bodyBounds(const Car& c, V3* lo, V3* hi, int* stray);
 
 inline bool triActive(const Car& c, int t) {
     uint16_t g = c.d->tris[t].group;
@@ -2583,6 +2712,7 @@ inline void stepTogether(Car* const* cars, const World* const* worlds, int n, fl
         c.acc = cars[clock]->acc;
         c.timeScale = cars[clock]->timeScale;
         mapTrisNear(c, *worlds[i], dt);
+        c.skinPhase = 0;
         thr[i] = throttleIn(c);
     }
     for (int s = 0; s < steps; ++s) {
@@ -2591,6 +2721,8 @@ inline void stepTogether(Car* const* cars, const World* const* worlds, int n, fl
         if (s % 8 == 0) buildContacts(cars, n, 8.0f * h);
         solveContacts(cars, n);
     }
+    for (int i = 0; i < n; ++i)
+        if (live[i] && !cars[i]->dead) skinFlush(*cars[i], *worlds[i]);
     for (int i = 0; i < n; ++i) {
         if (!live[i]) continue;
         cars[i]->throttle = thr[i];
@@ -2828,6 +2960,86 @@ inline void electrics(const Car& c, int lights, int signal, bool blink, float* e
     el[E_AUTO_N] = c.gear == 1 && !c.handbrake;
     el[E_AUTO_D] = c.gear >= 2;
 }
+// v94: a dashboard lamp BeamNG lights with the headlights only (the gauges' faces: their backlight) is lit while
+// the engine runs as well (the player read the speed off a dark dial by day), at its own strength.
+inline bool backlight(const LampDef& L) {
+    if (L.kind != LAMP_DASH || !L.nE) return false;
+    for (int k = 0; k < L.nE; ++k)
+        if (L.e[k] != E_LOWBEAM && L.e[k] != E_HIGHBEAM && L.e[k] != E_LOWHIGHBEAM) return false;
+    return true;
+}
+
+// ---- props (PRP1, v94) ----
+// A prop's electric as BeamNG's electrics.lua has it: the steering wheel's angle (degrees, left positive:
+// hydros.lua's -input x steeringWheelLock), the wheels' speed (m/s), the engine's rpm (0 stopped), the pedals
+// (0-1), the indicator (1 right, -1 left); fuel and the temperatures as a warm car with a full tank shows them.
+// signal: 0 off, 1 left, 2 right, 3 hazard (electrics()).
+inline float propElectric(const Def& d, const Car& c, int func, bool engineOn, int signal) {
+    switch (func) {
+        case PF_STEERING: return -c.steerState * d.steerLock;
+        case PF_WHEELSPEED: return fabsf(c.speed);
+        case PF_RPM: return engineOn ? c.rpm : 0.0f;
+        case PF_FUEL: return 0.8f;
+        case PF_WATERTEMP: return engineOn ? 90.0f : 20.0f;
+        case PF_OILTEMP: return engineOn ? 95.0f : 20.0f;
+        case PF_THROTTLE: return fminf(fmaxf(c.throttle, 0.0f), 1.0f);
+        case PF_BRAKE: return fminf(fmaxf(c.brake, 0.0f), 1.0f);
+        case PF_TURNSIGNAL: return signal == 1 ? -1.0f : signal == 2 ? 1.0f : 0.0f;
+        case PF_PARKINGBRAKE: return c.handbrake ? 1.0f : 0.0f;
+        default: return 0.0f;
+    }
+}
+inline float propValue(const PropDef& P, float electric) {
+    return fminf(fmaxf(electric * P.mult, P.lo), P.hi) + P.offset;
+}
+// Prop k's pose for its value, in its three nodes' frame coefficients (what the vertex shader moves a vertex's
+// coefficients c and normal covector m by): c' = M c + o, m' = N m, N = M^-T. M = F0^-1 R F0 with F0 the frame at
+// rest (e1 e2 e3 as columns, as a vertex's) and R the turn about the axis through the pivot. Column-major (GL).
+inline bool propPose(const Def& d, const PropDef& P, float value, float* M, float* o, float* N) {
+    const float* a = d.nodes[P.n[0]].pos;
+    const float* b = d.nodes[P.n[1]].pos;
+    const float* e = d.nodes[P.n[2]].pos;
+    const V3 e1 = v3(b[0] - a[0], b[1] - a[1], b[2] - a[2]), e2 = v3(e[0] - a[0], e[1] - a[1], e[2] - a[2]);
+    const V3 cr = cross(e1, e2);
+    const float l = len(cr);
+    if (!(l > 1e-9f)) return false;
+    const V3 e3 = cr * (1.0f / sqrtf(l));
+    const float F[9] = {e1.x, e1.y, e1.z, e2.x, e2.y, e2.z, e3.x, e3.y, e3.z};  // columns
+    // F^-1 by its adjugate: rows are the cross products of its columns over the determinant
+    const V3 r0 = cross(e2, e3), r1 = cross(e3, e1), r2 = cross(e1, e2);
+    const float det = dot(e1, r0);
+    if (!(fabsf(det) > 1e-12f)) return false;
+    const float id = 1.0f / det;
+    const float Fi[9] = {r0.x * id, r1.x * id, r2.x * id, r0.y * id, r1.y * id, r2.y * id, r0.z * id, r1.z * id, r2.z * id};
+    // R about the unit axis (Rodrigues), column-major
+    const float th = P.deg * value * 0.017453293f, cs = cosf(th), sn = sinf(th), t = 1 - cs;
+    const float x = P.axis[0], y = P.axis[1], z = P.axis[2];
+    const float R[9] = {t * x * x + cs, t * x * y + sn * z, t * x * z - sn * y,
+                        t * x * y - sn * z, t * y * y + cs, t * y * z + sn * x,
+                        t * x * z + sn * y, t * y * z - sn * x, t * z * z + cs};
+    auto mul = [](const float* A, const float* B, float* C) {  // C = A B, column-major
+        for (int col = 0; col < 3; ++col)
+            for (int row = 0; row < 3; ++row)
+                C[3 * col + row] = A[row] * B[3 * col] + A[3 + row] * B[3 * col + 1] + A[6 + row] * B[3 * col + 2];
+    };
+    float RF[9];
+    mul(R, F, RF);
+    mul(Fi, RF, M);
+    // o = pivot - M pivot + F^-1 (trans x value)
+    const float* p = P.pivot;
+    const float tv[3] = {P.trans[0] * value, P.trans[1] * value, P.trans[2] * value};
+    for (int row = 0; row < 3; ++row)
+        o[row] = p[row] - (M[row] * p[0] + M[3 + row] * p[1] + M[6 + row] * p[2]) + (Fi[row] * tv[0] + Fi[3 + row] * tv[1] + Fi[6 + row] * tv[2]);
+    // N = M^-T = F^T R F^-T (R orthonormal): (Fi R^T F)^T... computed as the inverse transpose of M directly
+    const V3 m0 = v3(M[0], M[1], M[2]), m1 = v3(M[3], M[4], M[5]), m2 = v3(M[6], M[7], M[8]);
+    const V3 c0 = cross(m1, m2), c1 = cross(m2, m0), c2 = cross(m0, m1);
+    const float dm = dot(m0, c0);
+    if (!(fabsf(dm) > 1e-12f)) return false;
+    const float im = 1.0f / dm;  // (M^-1)^T's columns are the cofactor columns over det
+    const float Nm[9] = {c0.x * im, c0.y * im, c0.z * im, c1.x * im, c1.y * im, c1.z * im, c2.x * im, c2.y * im, c2.z * im};
+    memcpy(N, Nm, sizeof Nm);
+    return true;
+}
 // The lamp groups gone (one byte each, kept once set): a trigger beam broken, or its rest length moved
 // from the one it was spawned with by more than its ratio (BeamNG's deformationTriggerRatio).
 inline void lampGroups(const Car& c, uint8_t* gone) {
@@ -2968,6 +3180,27 @@ inline void bounds(const Car& c, V3* lo, V3* hi) {
         lo->x = fminf(lo->x, c.x[i]); lo->y = fminf(lo->y, c.y[i]); lo->z = fminf(lo->z, c.z[i]);
         hi->x = fmaxf(hi->x, c.x[i]); hi->y = fmaxf(hi->y, c.y[i]); hi->z = fmaxf(hi->z, c.z[i]);
     }
+    *lo = *lo + c.anchor;
+    *hi = *hi + c.anchor;
+}
+
+// v94: the box of the nodes still with the car (within bodyR of its centre of mass), *stray the others: a piece
+// torn off and left behind (an exhaust at a pole) no longer widens the boxes the map's triangles and the voxel
+// grid are gathered in every frame (a 200 m box filled the gather and cost the physics thread tens of ms)
+inline void bodyBounds(const Car& c, V3* lo, V3* hi, int* stray = nullptr) {
+    const V3 o = c.origin - c.anchor;
+    const float r2 = c.bodyR > 0 ? c.bodyR * c.bodyR : 1e30f;
+    *lo = v3(1e30f, 1e30f, 1e30f);
+    *hi = v3(-1e30f, -1e30f, -1e30f);
+    int out = 0;
+    for (int i = 0; i < c.n; ++i) {
+        const float dx = c.x[i] - o.x, dy = c.y[i] - o.y, dz = c.z[i] - o.z;
+        if (dx * dx + dy * dy + dz * dz > r2) { ++out; continue; }
+        lo->x = fminf(lo->x, c.x[i]); lo->y = fminf(lo->y, c.y[i]); lo->z = fminf(lo->z, c.z[i]);
+        hi->x = fmaxf(hi->x, c.x[i]); hi->y = fmaxf(hi->y, c.y[i]); hi->z = fmaxf(hi->z, c.z[i]);
+    }
+    if (stray) *stray = out;
+    if (lo->x > hi->x) { bounds(c, lo, hi); if (stray) *stray = 0; return; }
     *lo = *lo + c.anchor;
     *hi = *hi + c.anchor;
 }

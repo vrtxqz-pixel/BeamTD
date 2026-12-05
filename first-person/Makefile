@@ -214,10 +214,18 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# repair and recover on BMAP_MOD with SB_CAR (v93): into a wall, the new car clear of the map's triangles and
 	# driven away, recovered upright off the wall; the inside view at the driver's eye. No BMAP_MOD or SB_CAR: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_repair.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/repair "$(BMAP_MOD)" "$(SB_CAR)"
+	# v94 on BMAP_MOD with SB_CAR: the reflection pass's screen-space rays (from behind, the car's glass and paint
+	# reflect the map; the sky unchanged; the patched pass compiled); the inside view's dashboard (PRP1: the steering wheel at full lock,
+	# the needles driving, the gauges lit with the engine running). No BMAP_MOD or SB_CAR: skipped.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_reflect.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/reflect "$(BMAP_MOD)" "$(SB_CAR)"
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_inside.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/inside "$(BMAP_MOD)" "$(SB_CAR)"
 	# BMAP_BIG_MOD in the engine: a large level (Pepper Valley, Johnson Valley's desert) from its own spawn,
 	# drawn at 250 m to 2 km through the cell grid, stood on, a forest rock solid to rays through its
 	# shape (SCL1), SB_CAR driving on it, VeryLow. No BMAP_BIG_MOD: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap_big.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/bigmap "$(BMAP_BIG_MOD)" "$(SB_CAR)"
+	# v94 on BMAP_BIG_MOD (Pepper Valley) with SB_CAR: full throttle into a power pole, held, then resting on it:
+	# stopped at the pole, the physics step resting on it within about twice driving free, the torn skin left out.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_pole.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/pole "$(BMAP_BIG_MOD)" "$(SB_CAR)"
 	# v85 on BMAP_BIG_MOD (Pepper Valley): the shadow maps (the canopy's shadow on the forecourt, none on the
 	# open ground), the patched sun / ambient / volume passes, Ray tracing on and off. Not Pepper Valley: skipped.
 	python3 tools/harness/rh_assets.py $(APK_DIR)/assets $(OUT)/rh/assets_fp_rt0 3 0 100 assets

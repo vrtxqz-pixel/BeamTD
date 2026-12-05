@@ -15,8 +15,8 @@ inline bool ground(const void* ctx, float x, float z, float* y, sb::V3* n) {
 }
 
 // The box the car can reach this frame, as the voxel grid's (softbody_glue.h buildGrid).
-inline void reach(const sb::Car& c, float dt, sb::V3* lo, sb::V3* hi) {
-    sb::bounds(c, lo, hi);
+inline void reach(const sb::Car& c, float dt, sb::V3* lo, sb::V3* hi, int* stray = nullptr) {
+    sb::bodyBounds(c, lo, hi, stray);  // v94: the nodes still with the car
     float m = 0.7f + fabsf(c.speed) * fminf(dt, 0.1f) * 1.5f;
     *lo = *lo - sb::v3(m, m, m);
     *hi = *hi + sb::v3(m, m, m);
@@ -27,7 +27,8 @@ inline void reach(const sb::Car& c, float dt, sb::V3* lo, sb::V3* hi) {
 // hundred, Grid Map's densest a few thousand).
 inline bool gather(const bmap::Map& m, const sb::Car& c, float dt, sb::MapStore& st, sb::World& w, bmap::Tri* scratch, int cap, bool* full = nullptr) {
     sb::V3 lo, hi;
-    reach(c, dt, &lo, &hi);
+    int stray = 0;
+    reach(c, dt, &lo, &hi, &stray);
     const float l[3] = {lo.x, lo.y, lo.z}, h[3] = {hi.x, hi.y, hi.z};
     bool over = false;
     int n = bmap::trisInBox(m, l, h, scratch, cap, &over);
@@ -42,6 +43,14 @@ inline bool gather(const bmap::Map& m, const sb::Car& c, float dt, sb::MapStore&
         // no terrain triangle in the box (a hole, or outside it): nodes still ask, in case they are under it
         st.s.terTop = hi.y;
     }
+    if (stray && st.s.ground)  // v94: a piece left outside the box still meets the terrain under it
+        for (int i = 0; i < c.n; ++i) {
+            const sb::V3 p = sb::nodeP(c, i);
+            if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) continue;
+            float gh;
+            sb::V3 tn;
+            if (st.s.ground(st.s.ctx, p.x, p.z, &gh, &tn)) st.s.terTop = fmaxf(st.s.terTop, gh + 0.5f);
+        }
     w.map = &st.s;
     return ok;
 }

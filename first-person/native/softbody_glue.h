@@ -50,6 +50,7 @@ struct Slot {
     // the harness's "sb lamptest" (electrics as if the car were driven: lights, signal, brake, reverse)
     float lampLevel[sb::kMaxLamps];
     float lampCast[sb::kMaxLamps];  // the light it casts: 0 none, else a brightness (a tail lamp's 1 braking)
+    float propVal[sb::kMaxProps];   // v94: each prop's value this frame (propsFrame)
     uint8_t lampGone[sb::kMaxLampGroups];
     int lampBeams;  // the lights as the lamps were worked out: 0 off, 1 low, 2 high beam
     bool lampTest;
@@ -466,7 +467,7 @@ inline void buildGrid(Grid& g, const sb::Car& c, float dt) {
     g.nShape = g.seen = g.read = g.solid = 0;
     if (!sc) return;
     sb::V3 lo, hi;
-    sb::bounds(c, &lo, &hi);
+    sb::bodyBounds(c, &lo, &hi);  // v94: not a piece left behind (the grid is at most 16 m across: it missed the car)
     float m = 0.7f + fabsf(c.speed) * fminf(dt, 0.1f) * 1.5f;
     const float cell = 0.1f;
     float org[3] = {floorf((lo.x - m) / cell) * cell, floorf((lo.y - m) / cell) * cell, floorf((lo.z - m) / cell) * cell};
@@ -681,6 +682,20 @@ inline void newEngine() {
 // the lights and bright braking, indicators only while their own signal is lit (not as marker lamps).
 const float kTailBlink = 0.6f;  // lampCast of a tail lamp blinking as its side's indicator (not braking)
 bool gFlareInside;  // the harness's "flare inside": v91's flare points (the lamps' centroids), to compare
+// v94: each car's props (PRP1) from the car as its last step left it: the driven (or harness-driven) car's engine
+// and indicator; a parked car's engine off, its dials at rest.
+inline void propsFrame() {
+    for (int i = 0; i < kMaxCars; ++i) {
+        Slot& s = gCars[i];
+        if (!s.used || !s.car.d || !s.car.d->nProps) continue;
+        const sb::Car& c = s.car;
+        const sb::Def& d = *c.d;
+        const bool driven = i == gSbDrive;
+        const bool engine = ((driven && !gSbEngineOff) || (gAuto && i == gAutoCar)) && carHealth(c) > 0;
+        for (int k = 0; k < d.nProps; ++k)
+            s.propVal[k] = sb::propValue(d.props[k], sb::propElectric(d, c, d.props[k].func, engine, driven ? gSignal : 0));
+    }
+}
 inline void lampsFrame() {
     const bool blink = blinkOn();
     for (int i = 0; i < kMaxCars; ++i) {
@@ -700,9 +715,13 @@ inline void lampsFrame() {
             s.lampBeams = gLights;
         }
         sb::lampGroups(c, s.lampGone);
+        // v94: the gauges' backlight with the engine running (sb::backlight), not only with the headlights
+        const bool engineRuns = !s.lampTest && i == gSbDrive && !gSbEngineOff && carHealth(c) > 0;
         for (int l = 0; l < d.nLamp; ++l) {
             const sb::LampDef& L = d.lamps[l];
-            const float lv = L.group != 0xFFFF && s.lampGone[L.group] ? 0.0f : sb::lampLevel(L, el);
+            const bool gone = L.group != 0xFFFF && s.lampGone[L.group];
+            float lv = gone ? 0.0f : sb::lampLevel(L, el);
+            if (lv <= 0 && !gone && engineRuns && sb::backlight(L)) lv = L.on;
             s.lampLevel[l] = lv;
             float cast = 0;
             if (lv > 0) {
@@ -917,6 +936,7 @@ inline void frame(void* phys, void* sc, float dt) {
     finish();  // the last frame's step, from the worker
     if (job::gPostDue) post(phys, sc, job::gFdt, now);
     lampsFrame();  // the lamps from the cars as that step left them
+    propsFrame();  // v94: and the steering wheel, the needles, the pedals
     // the controls, and each car's box grown by 0.3 m and how far it goes this frame
     sb::V3 lo[kMaxCars], hi[kMaxCars];
     int group[kMaxCars];
@@ -1836,6 +1856,18 @@ inline const char* debugCommand(const char* cmd) {
             at += snprintf(out + at, sizeof out - at, " (%.2f %.2f %.2f r%.0f)", ll[k].at.x, ll[k].at.y, ll[k].at.z, ll[k].reach);
         return out;
     }
+    if (!strncmp(cmd, "props", 5)) {  // v94: "props [i]": car i's props, each its function and value this frame
+        int i = gSbDrive >= 0 ? gSbDrive : 0;
+        sscanf(cmd + 5, "%d", &i);
+        if (i < 0 || i >= kMaxCars || !gCars[i].used || !gCars[i].car.d) return "props: no such car";
+        propsFrame();
+        const Slot& s = gCars[i];
+        const sb::Def& d = *s.car.d;
+        int at = snprintf(out, sizeof out, "props %d lock %.0f", d.nProps, d.steerLock);
+        for (int k = 0; k < d.nProps && at > 0 && at < (int)sizeof out - 40; ++k)
+            at += snprintf(out + at, sizeof out - at, " | f%d %.2f %.1fdeg", d.props[k].func, s.propVal[k], s.propVal[k] * d.props[k].deg);
+        return out;
+    }
     if (!strncmp(cmd, "damage", 6)) {  // "damage [setting]": the damage setting, set when given
         float s = 0;
         if (sscanf(cmd + 6, "%f", &s) == 1) setDamage(s);
@@ -2031,8 +2063,9 @@ inline const char* debugCommand(const char* cmd) {
                              ci, c.origin.x, c.origin.y, c.origin.z, atan2f(c.fwd.x, c.fwd.z) * 57.29578f, c.speed * 3.6f, c.gear - 1, c.rpm, c.beamsDeformed,
                              c.beamsBroken, c.deformation, c.asleep, gGridMs, gStepMs, gPoseMs, sbgl::gDrawn, sbgl::gTris, gSbDrive == ci);
             if (n > 0 && n < (int)sizeof out)
-                snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d steer %.2f carhits %d box %.2f %.2f %.2f %.2f %.2f %.2f",
-                         sqrtf(v2max), fast, sb::nodeP(c, fast).x, sb::nodeP(c, fast).y, sb::nodeP(c, fast).z, inside, c.steerState, gCarHits[ci], blo.x, blo.y, blo.z, bhi.x, bhi.y, bhi.z);
+                snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d steer %.2f carhits %d box %.2f %.2f %.2f %.2f %.2f %.2f torn %d",
+                         sqrtf(v2max), fast, sb::nodeP(c, fast).x, sb::nodeP(c, fast).y, sb::nodeP(c, fast).z, inside, c.steerState, gCarHits[ci], blo.x, blo.y, blo.z, bhi.x, bhi.y, bhi.z,
+                         sbgl::gTornHidden);
         } else {
             snprintf(out, sizeof out, "no car %d (catalog %d)", ci, gNCat);
         }
@@ -2113,8 +2146,10 @@ inline void drawCars(bool forward, const float* vp, const float* stable, const f
     sbgl::gInsideSlot = gChaseMode == 3 && hasEye() ? gSbDrive : -1;  // v93: the inside view's car
     if (!sbgl::begin(f, forward, vp, stable, old, light, gSwaps)) return;
     for (int i = 0; i < kMaxCars; ++i)
-        if (gCars[i].used && gDefOk[gCars[i].cat])
+        if (gCars[i].used && gDefOk[gCars[i].cat]) {
+            sbgl::setProps(i, gDefs[gCars[i].cat], gCars[i].propVal);  // v94: the steering wheel, the needles, the pedals
             sbgl::drawSlot(f, i, gCars[i].cat, gDefs[gCars[i].cat], gCars[i].car, hasLamps(i) ? gCars[i].lampLevel : nullptr);
+        }
     sbgl::end(f);
 }
 

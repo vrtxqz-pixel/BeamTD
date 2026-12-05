@@ -388,6 +388,16 @@ layout's logic.
     seams, grilles and lamp reflectors. DDS channel layouts: BC5U x = R, y = G; ATI2 x = G, y = R; DXT5nm
     x = A, y = G. `test_softbody` `testLook` checks `CAM1` and `LOK1`; `rh_carlook.py` draws the car by day,
     at night with its lamps, and from the driver's seat.
+  - `PRP1` (v94, optional, after `LOK1`, tag + size): BeamNG's props, the meshes that move by an electric:
+    the count (at most 16; the driven ones first), the steering wheel's lock (degrees), then each prop
+    (`PropDef`, 64 bytes: its electric (`PropFunc`), three nodes, the pivot in their frame, the axis and
+    translation in the car's frame at rest, and BeamNG's `deg`, `min`, `max`, `offset`, `multiplier`). A render
+    vertex's `MeshVert::prop` is its prop's slot + 1 (0: none). Each frame a prop turns `deg x value` degrees
+    about its axis through its pivot and moves `trans x value`, value = clamp(electric x multiplier, min, max)
+    + offset, as `props.lua`: the steering wheel by the steering, the speedometer by the wheels' speed, the rev
+    counter by the rpm, the pedals and the indicator stalk; fuel and temperatures read a warm car, full tank.
+    The gauges' backlight (a dash lamp BeamNG lights with the headlights) is also lit while the engine runs.
+    `test_softbody` checks the wheel's turn and the needle; `rh_inside.py` checks them in the engine.
 
 ## Converting a car
 
