@@ -210,26 +210,57 @@ int main() {
     px(gb, 0, x, y, p);
     CHECK(near3(p, 255, 0, 0, 3), "paint albedo (linear red): %d %d %d", p[0], p[1], p[2]);
     px(gb, 2, x, y, p);
-    CHECK(near3(p, 13, 179, 89, 3) && p[3] < 3, "paint material: the clear coat's reflectivity 0.05 (not the converter's 0.25), the paint's shininess and metallic: %d %d %d %d", p[0], p[1], p[2], p[3]);
-    {   // a reflection that leaves below the horizon (the panel's lower edge, seen from above) is mostly turned off
-        auto expect = [](float wx, float wy, float wz, float* r, float* g) {
+    CHECK(near3(p, 26, 179, 89, 3) && p[3] < 3, "paint material: the clear coat's reflectivity 0.1 (v95; v94 0.05; not the converter's 0.25), the paint's shininess and metallic: %d %d %d %d", p[0], p[1], p[2], p[3]);
+    {   // a reflection that leaves below the horizon (the panel's lower edge, seen from above) is mostly turned off;
+        // v95: with the screen-space rays (a BeamNG map, Ray tracing on: sbgl::gSsrSeen) only a little, as it meets the road
+        auto expect = [](float wx, float wy, float wz, bool ssr, float* r, float* g) {
             float l = sqrtf(wx * wx + wy * wy + wz * wz), ry = wy / l;  // the panel faces +z: reflect keeps y
             float t = fminf(fmaxf((ry + 0.35f) / 0.35f, 0.0f), 1.0f), s = t * t * (3 - 2 * t);
-            *r = 0.05f * (0.25f + 0.75f * s) * 255;
-            *g = 0.7f * (0.35f + 0.65f * s) * 255;
+            const float lr = ssr ? 0.6f : 0.25f, lg = ssr ? 0.85f : 0.35f;
+            *r = 0.1f * (lr + (1 - lr) * s) * 255;
+            *g = 0.7f * (lg + (1 - lg) * s) * 255;
         };
         unsigned char lo[4], hi[4];
         float rLo, gLo, rHi, gHi;
         win(vp, -0.2f, -0.95f, -5, &x, &y);
         px(gb, 2, x, y, lo);
-        expect(-0.2f, -0.95f, -5, &rLo, &gLo);
+        expect(-0.2f, -0.95f, -5, false, &rLo, &gLo);
         win(vp, -0.2f, 0.95f, -5, &x, &y);
         px(gb, 2, x, y, hi);
-        expect(-0.2f, 0.95f, -5, &rHi, &gHi);
+        expect(-0.2f, 0.95f, -5, false, &rHi, &gHi);
         CHECK(fabsf(hi[0] - rHi) <= 3 && fabsf(hi[1] - gHi) <= 3, "reflecting above the horizon: kept %d %d (expected %.0f %.0f)", hi[0], hi[1], rHi, gHi);
         CHECK(fabsf(lo[0] - rLo) <= 3 && fabsf(lo[1] - gLo) <= 3 && lo[0] < hi[0] && lo[1] < hi[1] - 40,
               "reflecting below the horizon: reflectivity and shininess turned down %d %d (expected %.0f %.0f)", lo[0], lo[1], rLo, gLo);
         CHECK(lo[2] == hi[2], "metallic unchanged: %d %d", lo[2], hi[2]);
+        // the same with the screen-space rays, over a cleared G-buffer; then the frame as it was for the checks below
+        GLboolean cm[4];
+        glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+        GLint fbWas = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbWas);
+        auto redraw = [&](bool ssr) {
+            glBindFramebuffer(GL_FRAMEBUFFER, gb);
+            glDrawBuffers(5, bufs);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDepthMask(GL_TRUE);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            sbgl::gSsrSeen = ssr;
+            sbgl::Frame fs;
+            CHECK(sbgl::begin(fs, false, vp, vp, vp, nullptr, 1), "deferred again (the screen-space rays %d)", ssr ? 1 : 0);
+            sbgl::drawSlot(fs, 0, 0, d, c);
+            sbgl::end(fs);
+            sbgl::gSsrSeen = false;
+        };
+        redraw(true);
+        win(vp, -0.2f, -0.95f, -5, &x, &y);
+        px(gb, 2, x, y, lo);
+        expect(-0.2f, -0.95f, -5, true, &rLo, &gLo);
+        CHECK(fabsf(lo[0] - rLo) <= 3 && fabsf(lo[1] - gLo) <= 3 && lo[1] > 153,
+              "with the screen-space rays below the horizon: only a little turned down %d %d (expected %.0f %.0f; shininess over the rays' 0.6)",
+              lo[0], lo[1], rLo, gLo);
+        redraw(false);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fbWas);
+        glColorMask(cm[0], cm[1], cm[2], cm[3]);
     }
     {   // the camera's position from the engine's matrices: rotated, moved and TAA-jittered
         float pr[16], view[16] = {}, m[16];
@@ -282,12 +313,13 @@ int main() {
     };
     int gHits, gPaint;
     bool gMat;
-    glassShare(&gHits, &gPaint, &gMat, 77, 77);  // a window: tinted
+    glassShare(&gHits, &gPaint, &gMat, 77, 107);  // a window: tinted (v95: 0.42 reflective)
     float share = gHits / (float)(gHits + gPaint > 0 ? gHits + gPaint : 1);
-    // v93: tinted glass from outside: 0.3 + 0.4 of its opacity + 0.6 of its Fresnel (4 % head-on): about 42 %
-    CHECK(gHits + gPaint > 200 && share > 0.3f && share < 0.55f, "glass: %.0f%% of its pixels drawn (opacity 25%%, tinted: about 42%%), the paint behind the rest: %d + %d",
+    // v93: tinted glass from outside: 0.3 + 0.4 of its opacity + 0.6 of its Fresnel (4 % head-on): about 42 %;
+    // v95 (the user: more reflection): 0.4 + 0.4 of its opacity + 0.6 of its Fresnel: about 52 %, 0.42 reflective
+    CHECK(gHits + gPaint > 200 && share > 0.4f && share < 0.65f, "glass: %.0f%% of its pixels drawn (opacity 25%%, tinted: about 52%%), the paint behind the rest: %d + %d",
           share * 100, gHits, gPaint);
-    CHECK(gMat, "its pixels reflective (v93: 0.3 1 0 0), dark (0.3 of its colour)");
+    CHECK(gMat, "its pixels reflective (v95: 0.42 1 0 0; v93 0.3), dark (0.3 of its colour)");
     win(vp, 0.65f, -0.65f, -4, &x, &y);
     px(gb, 0, x, y, p);
     CHECK(near3(p, 6, 161, 11, 6), "a cutout below alpha 0.5 is a hole (the texture behind): %d %d %d", p[0], p[1], p[2]);
@@ -375,7 +407,7 @@ int main() {
         CHECK(sbgl::begin(f, false, vp, vp, vp, nullptr, 5 + k), "deferred again");
         sbgl::drawSlot(f, 0, 0, d, c);
         sbgl::end(f);
-        glassShare(&gHits, &gPaint, &gMat, 77, 77);
+        glassShare(&gHits, &gPaint, &gMat, 77, 107);
         win(vp, -0.65f, 0.65f, -4, &x, &y);
         px(gb, 0, x, y, p);
         printf("window gone, damaged material %d: %d triangles drawn, %d glass and %d paint pixels\n", sw.damaged, sbgl::gTris, gHits, gPaint);
