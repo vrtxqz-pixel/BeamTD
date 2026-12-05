@@ -32,6 +32,8 @@ os.makedirs(out, exist_ok=True)
 files = '/data/data/' + rr + '/files'
 shutil.rmtree(files + '/softbody', ignore_errors=True)
 os.makedirs(files + '/softbody')
+if os.path.exists(files + '/sb_camera.txt'):  # v94: the chase camera, not the view a run before left (rh_inside's)
+    os.remove(files + '/sb_camera.txt')
 carname = ''
 if car:
     carname = os.path.splitext(os.path.basename(car))[0]

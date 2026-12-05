@@ -31,6 +31,8 @@ class Mesh:
         self.nrms = np.zeros((0, 3, 3))
         self.uvs = np.zeros((0, 3, 2))
         self.mat = []  # per-triangle material name
+        self.world = np.eye(4)  # v94: the node's matrix (its origin and axes: a prop turns about them)
+        self.unit = 1.0
 
 
 def face_normals(tris):
@@ -112,6 +114,7 @@ class Collada:
 
     def _build(self, name, world, insts):
         out = Mesh(name)
+        out.world, out.unit = world, self.unit
         tris, nrms, uvs, mats = [], [], [], []
         for inst in insts:
             g = self.geoms.get(inst.get('url', '').lstrip('#'))

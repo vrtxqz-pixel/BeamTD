@@ -50,6 +50,15 @@ struct AoProg { GLuint p = 0; GLint vp = -1, ao = -1; };
 AoProg gAo;
 GLuint gAoShaders[8];
 int gNAoShaders = 0;
+// v94: the reflection pass's programs with screen-space rays on BeamNG maps (shader_fix.h REFL; one per variant)
+struct SsrProg { GLuint p = 0; GLint ssr = -1; };
+const int kMaxSsr = 4;
+SsrProg gSsr[kMaxSsr];
+int gNSsr = 0;
+GLuint gSsrShaders[8];
+int gNSsrShaders = 0;
+bool gSsrWanted = true;  // the harness's "shadowmaps ssr 0|1"
+bool gSsrOn = false;     // as last set (setSsr)
 
 struct Gpu {
     GLuint tex = 0, fbo[smap::kCascades] = {0, 0, 0, 0};
@@ -88,6 +97,9 @@ inline void forget() {
     gNShaders = 0;
     gAo = AoProg();
     gNAoShaders = 0;
+    gNSsr = 0;
+    gNSsrShaders = 0;
+    gSsrOn = false;
     gGpu = Gpu();
     for (bool& h : gHave) h = false;
     gFailedRes = 0;
@@ -106,6 +118,7 @@ inline void remember(GLuint* list, int& n, GLuint s) {
 }
 inline void noteShader(GLuint s) { remember(gShaders, gNShaders, s); }
 inline void noteAoShader(GLuint s) { remember(gAoShaders, gNAoShaders, s); }
+inline void noteSsrShader(GLuint s) { remember(gSsrShaders, gNSsrShaders, s); }
 inline bool holds(const GLuint* sh, int n, const GLuint* list, int nList) {
     for (int i = 0; i < n; ++i)
         for (int k = 0; k < nList; ++k)
@@ -174,6 +187,26 @@ inline void noteLink(GLuint p) {
         }
     } else if (p == gAo.p) {
         gAo = AoProg();
+    }
+    {   // v94: a reflection program (linked again under the same id: what it holds now decides)
+        int at = -1;
+        for (int i = 0; i < gNSsr; ++i)
+            if (gSsr[i].p == p) at = i;
+        if (at >= 0) gSsr[at] = gSsr[--gNSsr];
+        GLint ok = 0;
+        if (holds(sh, n, gSsrShaders, gNSsrShaders)) glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        const GLint loc = ok ? glGetUniformLocation(p, "uFpSsr") : -1;
+        if (loc >= 0) {
+            GLint prev = 0;
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
+            glUseProgram(p);
+            glUniform4f(loc, 0, 0, 0, 0);
+            glUseProgram((GLuint)prev);
+            if (gNSsr == kMaxSsr) memmove(gSsr, gSsr + 1, sizeof(SsrProg) * (kMaxSsr - 1)), --gNSsr;
+            gSsr[gNSsr].p = p;
+            gSsr[gNSsr++].ssr = loc;
+            LOG("reflections: the reflection pass is program %u (screen-space rays on BeamNG maps)", p);
+        }
     }
     const int at = findSun(p);  // the id linked again: what it holds now decides
     GLint ok = 0;
@@ -344,6 +377,28 @@ inline void setAo(bool on, const float* vp) {
     glUniform4f(gAo.ao, on ? 1.0f : 0.0f, a, b, 0.0f);
     glUseProgram((GLuint)prev);
     gAoOn = on;
+}
+
+// v94: the reflection pass's screen-space rays: on (a BeamNG map), the same depth mapping as setAo, and the
+// smoothness a pixel needs (the material target's green: the cars' paint 0.92, glass, chrome).
+const float kSsrSmooth = 0.6f;
+inline void setSsr(bool on, const float* vp) {
+    if (!gNSsr || (!on && !gSsrOn)) return;
+    const float* r2 = vp + 2;
+    const float* r3 = vp + 3;
+    float a = 0, l = 0;
+    for (int k = 0; k < 3; ++k) a += r2[4 * k] * r3[4 * k], l += r3[4 * k] * r3[4 * k];
+    if (!(l > 1e-12f)) on = false;
+    a = l > 1e-12f ? a / l : 0.0f;
+    const float b = r2[12] - a * r3[12];
+    GLint prev = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
+    for (int i = 0; i < gNSsr; ++i) {
+        glUseProgram(gSsr[i].p);
+        glUniform4f(gSsr[i].ssr, on ? 1.0f : 0.0f, a, b, kSsrSmooth);
+    }
+    glUseProgram((GLuint)prev);
+    gSsrOn = on;
 }
 
 

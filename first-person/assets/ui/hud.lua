@@ -396,6 +396,11 @@ function draw()
 			if p[31] == 1 then
 				str = str .. "\n" .. string.format("GPU: %.1f ms (worst %.0f): shadow maps %.1f, world %.1f, rest %.1f",
 					p[26], p[27], p[28], p[29], p[30])
+				-- v94: the rest by the engine's pass
+				if p[40] ~= nil then
+					str = str .. "\n" .. string.format("GPU rest: sun %.1f, ambient %.1f, reflections %.1f, lamps %.1f, fog %.1f, other %.1f",
+						p[35], p[36], p[37], p[38], p[39], p[40])
+				end
 			elseif p[31] == 2 then
 				str = str .. "\nGPU: no timer queries on this GPU"
 			end

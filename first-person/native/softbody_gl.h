@@ -48,6 +48,8 @@ struct CarGl {
     GLuint ibo;          // its own index buffer: the torn triangles collapsed (tornIbo: in use)
     bool tornIbo, tornDirty;
     unsigned tornAt;     // the frame it was last looked at, + 1
+    int nProp;           // v94: its props' poses this frame (setProps; column-major, sb::propPose)
+    float propM[sb::kMaxProps * 9], propN[sb::kMaxProps * 9], propO[sb::kMaxProps * 3];
 };
 DefGl gDef[kMaxDefs];
 CarGl gCar[kMaxCarsGl];
@@ -63,6 +65,7 @@ struct Prog {
     GLuint p;
     GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye, lit, glassSeen, detail, hasDetail;
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
+    GLint propCount, propM, propN, propO;  // v94: the props' poses (PRP1)
 };
 Prog gDeferred, gForward;
 
@@ -74,9 +77,13 @@ layout(location=1) in vec3 aCoef;
 layout(location=2) in vec3 aCov;
 layout(location=3) in vec2 aUv;
 layout(location=4) in float aAo;  // v93: ambient occlusion (LOK1; 1 without)
+layout(location=5) in uint aProp;  // v94: a prop's slot + 1 (PRP1), 0 for the rest of the car
 uniform highp sampler2D uNodes;
 uniform int uNodeW, uNodeRows;
 uniform mat4 uVp, uStableVp, uOldStableVp;
+uniform int uPropCount;
+uniform mat3 uPropM[16], uPropN[16];  // sb::kMaxProps: each prop's turn in its nodes' frame (sb::propPose)
+uniform vec3 uPropO[16];
 out vec3 vNormal;
 out vec2 vUv;
 out vec4 vCur, vOld;
@@ -86,19 +93,25 @@ vec3 node(uint i, int prev) {
     int k = int(i);
     return texelFetch(uNodes, ivec2(k % uNodeW, k / uNodeW + prev * uNodeRows), 0).xyz;
 }
-vec3 bend(int prev, out vec3 nrm) {
+vec3 bend(int prev, vec3 coef, vec3 cov, out vec3 nrm) {
     vec3 a = node(aNodes.x, prev);
     vec3 e1 = node(aNodes.y, prev) - a, e2 = node(aNodes.z, prev) - a;
     vec3 cr = cross(e1, e2);
     float l = length(cr);
     vec3 e3 = l > 1e-9 ? cr * inversesqrt(l) : vec3(0.0);
-    nrm = aCov.x * cross(e2, e3) + aCov.y * cross(e3, e1) + aCov.z * cr;
-    return a + aCoef.x * e1 + aCoef.y * e2 + aCoef.z * e3;
+    nrm = cov.x * cross(e2, e3) + cov.y * cross(e3, e1) + cov.z * cr;
+    return a + coef.x * e1 + coef.y * e2 + coef.z * e3;
 }
 void main() {
+    vec3 coef = aCoef, cov = aCov;
+    int k = int(aProp) - 1;
+    if (k >= 0 && k < uPropCount) {
+        coef = uPropM[k] * aCoef + uPropO[k];
+        cov = uPropN[k] * aCov;
+    }
     vec3 n, n1;
-    vec3 p = bend(0, n);
-    vec3 q = bend(1, n1);
+    vec3 p = bend(0, coef, cov, n);
+    vec3 q = bend(1, coef, cov, n1);
     vNormal = n;
     vUv = aUv;
     vWorld = p;
@@ -297,6 +310,10 @@ inline bool makeProg(Prog& pr, const char* fs) {
     }
     pr.p = p;
     pr.nodes = glGetUniformLocation(p, "uNodes");
+    pr.propCount = glGetUniformLocation(p, "uPropCount");  // v94
+    pr.propM = glGetUniformLocation(p, "uPropM");
+    pr.propN = glGetUniformLocation(p, "uPropN");
+    pr.propO = glGetUniformLocation(p, "uPropO");
     pr.nodeW = glGetUniformLocation(p, "uNodeW");
     pr.nodeRows = glGetUniformLocation(p, "uNodeRows");
     pr.vp = glGetUniformLocation(p, "uVp");
@@ -357,6 +374,8 @@ inline bool defReady(int di, const sb::Def& d) {
     glVertexAttribPointer(2, 3, GL_SHORT, GL_TRUE, st, (const void*)20);
     glEnableVertexAttribArray(3);
     glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, st, (const void*)28);
+    glEnableVertexAttribArray(5);  // v94: the prop slot (MeshVert::prop)
+    glVertexAttribIPointer(5, 1, GL_UNSIGNED_SHORT, st, (const void*)6);
     // v93: each vertex's ambient occlusion (LOK1) as attribute 4; without it a constant 1 (drawCar)
     g.hasAo = d.ao != nullptr;
     if (g.hasAo) {
@@ -712,8 +731,28 @@ inline void tornUpdate(int ci, DefGl& dg, const sb::Def& d, const sb::Car& c, un
 // The index buffer car slot ci draws from (its VAO is bound): its own while part of its skin is torn.
 inline void bindIndices(const DefGl& g, const CarGl& cg) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, cg.tornIbo && cg.ibo ? cg.ibo : g.ibo); }
 
+// v94: car slot ci's props for this frame's draw, from their values (sb::propValue); a pose that cannot be made
+// (a degenerate frame) leaves its prop as it rests.
+inline void setProps(int ci, const sb::Def& d, const float* values) {
+    CarGl& cg = gCar[ci];
+    cg.nProp = values ? d.nProps : 0;
+    for (int k = 0; k < cg.nProp; ++k)
+        if (!sb::propPose(d, d.props[k], values[k], cg.propM + 9 * k, cg.propO + 3 * k, cg.propN + 9 * k)) {
+            static const float kI[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            memcpy(cg.propM + 9 * k, kI, sizeof kI);
+            memcpy(cg.propN + 9 * k, kI, sizeof kI);
+            cg.propO[3 * k] = cg.propO[3 * k + 1] = cg.propO[3 * k + 2] = 0;
+        }
+}
+
 inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass, float glassSeen,
                     const float* lamps = nullptr) {
+    if (pr.propCount >= 0) glUniform1i(pr.propCount, cg.nProp);
+    if (cg.nProp > 0 && pr.propM >= 0) {
+        glUniformMatrix3fv(pr.propM, cg.nProp, GL_FALSE, cg.propM);
+        glUniformMatrix3fv(pr.propN, cg.nProp, GL_FALSE, cg.propN);
+        glUniform3fv(pr.propO, cg.nProp, cg.propO);
+    }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, cg.nodes);
     glUniform1i(pr.nodes, 1);

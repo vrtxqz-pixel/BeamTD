@@ -29,6 +29,8 @@ R = max(12, int(round(28 * W / 960)))
 files = '/data/data/' + rr + '/files'
 shutil.rmtree(files + '/softbody', ignore_errors=True)
 os.makedirs(files + '/softbody')
+if os.path.exists(files + '/sb_camera.txt'):  # v94: the chase camera, not the view a run before left (rh_inside's)
+    os.remove(files + '/sb_camera.txt')
 name = os.path.splitext(os.path.basename(car))[0]
 shutil.copy(car, os.path.join(files, 'softbody', name + '.sbc'))
 

@@ -301,13 +301,38 @@ static void v92Dark() {
     snprintf(amb, sizeof amb, "%s%s%s%s", kHead, kVolume, kAmbLight, strstr(kAmbMain, "in vec2 vUv;"));
     sfix::Which w = sfix::NONE;
     char* a = sfix::patch(amb, &w);
-    check(a && w == (sfix::AO | sfix::BOX | sfix::BOX2 | sfix::DARK), "v92: the traced ambient pass's floor follows the night (AO and the box as before)");
+    check(a && w == (sfix::AO | sfix::BOX | sfix::BOX2 | sfix::DARK | sfix::AMBFAST), "v92: the traced ambient pass's floor follows the night (AO and the box as before; v94 its rays' sum)");
     if (a) {
         const char* u = strstr(a, "uniform float uFpDark;\nvec3 ambientLight(");
         check(u && sfix::count(a, "uniform float uFpDark;") == 1, "uFpDark declared once, just before ambientLight");
         check(strstr(a, "        acc += vec3(0.003 - 0.003 * uFpDark) * (incoming * max(1.0, hitDist / 4.0));") && !strstr(a, "vec3(0.003) *"),
               "the floor scaled by 1 - uFpDark (0, as a program links: the engine's)");
+        // v94: a pixel no ray can take into the volume's box gets the rays' sum at once, the floor as DARK has it
+        const char* fast = strstr(a, "distance(pos, clamp(pos, fpVolLo, fpVolHi)) > kAmbientDist + 2.0 * uVolTexelSize");
+        const char* loop = strstr(a, "    for (int i = 0; i < AMBIENT_SAMPLES; ++i) {");
+        check(fast && loop && fast < loop && strstr(a, "return ambientAvg * incoming + vec3(0.003 - 0.003 * uFpDark) * (incoming * max(1.0, kAmbientDist / 4.0));"),
+              "v94: past the volume's reach the rays' sum is taken at once, before the loop, with the night's floor");
         check(sfix::patch(a) == nullptr, "a traced ambient pass already fixed is left alone");
+    }
+    {   // v94: the sum: the rays' mean "incoming" (dir.y * 0.2 + 0.8) over cosine-weighted directions is 0.8 + 0.4/3 n.y
+        unsigned s = 12345u;
+        auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (s >> 8) * (1.0f / 16777216.0f); };
+        float worst = 0;
+        for (int k = 0; k < 6; ++k) {
+            const float ny = -1.0f + k * 0.4f, nx = sqrtf(fmaxf(0.0f, 1.0f - ny * ny));
+            double sum = 0;
+            const int n = 200000;
+            for (int i = 0; i < n; ++i) {  // the engine's cosineSampleHemisphere about the normal (nx, ny, 0)
+                const float r = sqrtf(rnd()), th = 6.28f * rnd(), z = sqrtf(fmaxf(0.0f, 1.0f - r * r));
+                const float lx = r * cosf(th), ly = r * sinf(th);
+                // t0 = (-n.y, n.x, 0), t1 = n x t0 = (0, 0, nx * nx + ny * ny): dir.y = t0.y lx + t1.y ly + n.y z
+                sum += (nx * lx + ny * z) * 0.2 + 0.8;
+                (void)ly;
+            }
+            worst = fmaxf(worst, fabsf((float)(sum / n) - (0.8f + 0.4f / 3.0f * ny)));
+        }
+        printf("     the rays' mean against 0.8 + 0.4/3 n.y: %.4f off at most\n", worst);
+        check(worst < 0.002f, "v94: the rays' sum taken at once is their mean (cosine-weighted, 0.8 + 0.4/3 of the normal's up)");
     }
     free(a);
     snprintf(ss, sizeof ss, "%s%s", kHead, kSsaoMain);
@@ -321,6 +346,155 @@ static void v92Dark() {
         check(sfix::patch(s) == nullptr, "a screen-space ambient pass already fixed is left alone");
     }
     free(s);
+}
+
+// v94: the reflection pass (Teardown mobile's libTeardownCore.so, its text as compiled after the engine's common
+// pieces: the volume's uniforms and marches, blue noise, the fog): screen-space rays on BeamNG maps.
+static const char* kReflBody = R"(in vec2 vTexCoord;
+uniform sampler2D uNormal;
+uniform sampler2D uMaterial;
+uniform sampler2D uDiffuse;
+uniform sampler2D uDepth;
+uniform mat3 uCubeMapRot;
+uniform samplerCube uCubeMap;
+uniform mat4 uVpMatrix;
+uniform mat4 uVpInvMatrix;
+uniform vec3 uCameraPos;
+uniform float uInvFar;
+uniform float uJitter;
+layout(location=0) out vec4 glFragColor;
+
+vec3 worldAt(vec2 tc, float d) {
+    vec4 wc = uVpInvMatrix * vec4(tc * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+    return wc.xyz / wc.w;
+}
+float linearAt(vec2 tc) {
+    float d = texture(uDepth, tc).r;
+    if (d >= 1.0) return 1.0;
+    return length(worldAt(tc, d) - uCameraPos) * uInvFar;
+}
+
+bool blockedInScreenspace(vec3 start, vec3 dir, float rnd) {
+    vec3 mid = start + dir * (uVolTexelSize * 0.5 * rnd);
+    float thickness = uVolTexelSize * uInvFar;
+    vec4 p = uVpMatrix * vec4(mid, 1.0);
+    vec2 tc = (p.xy / p.w) * 0.5 + vec2(0.5);
+    if (tc.x < 0.0 || tc.x > 1.0 || tc.y < 0.0 || tc.y > 1.0) return false;
+    float pDepth = p.w * uInvFar * 0.99;
+    float depth = linearAt(tc);
+    return (pDepth > depth && pDepth < depth + thickness);
+}
+
+#if RT_REFLECT
+float reflRay(vec3 pos, vec3 normal, vec3 dir, float dist, float rnd) {
+    if (blockedInScreenspace(pos, dir, rnd)) return uVolTexelSize * 0.5;
+    pos += normal * uVolTexelSize * 0.5;
+    return raycastShadowVolumeSparse(pos, dir, dist);
+}
+#endif
+
+void main() {
+    vec2 tc = vTexCoord;
+    float sceneDepth = texture(uDepth, tc).r;
+    if (sceneDepth >= 1.0) { glFragColor = vec4(0.0); return; }
+    vec3 normal = normalize(texture(uNormal, tc).xyz * 2.0 - 1.0);
+    if (dot(normal, normal) == 0.0) { glFragColor = vec4(0.0); return; }
+
+    vec3 pos = worldAt(tc, sceneDepth);
+    vec4 material = texture(uMaterial, tc);
+
+    vec3 toPix = pos - uCameraPos;
+    vec3 refDir = normalize(toPix - normal * (2.0 * dot(normal, toPix)));
+
+    float roughness = 1.0 - material.g;
+    float deviation = 0.1 * roughness;
+
+    float reflectivity = material.r;
+    float t = clamp(-dot(normalize(toPix), normal), 0.0, 1.0);
+    t = exp2(-8.656170 * t);
+    float roughFresnel = (0.1 + 0.9 * material.g);
+    reflectivity += t * (1.0 - reflectivity) * roughFresnel;
+    reflectivity -= 0.01;
+    if (reflectivity <= 0.0) { glFragColor = vec4(0.0); return; }
+
+#if RT_REFLECT
+    blueNoiseInit(gl_FragCoord.xy);
+    vec3 rnd3 = blueNoise3();
+    vec3 rndDir = rnd3 * 2.0 - vec3(1.0);
+    vec3 dir = normalize(refDir + rndDir * deviation);
+
+    float maxDist = 32.0;
+    float d = reflRay(pos, normal, dir, maxDist, rnd3.x);
+#else
+    vec3 dir = refDir;
+    float maxDist = 32.0;
+    float d = maxDist;
+#endif
+
+    vec4 env;
+    env.rgb = textureLod(uCubeMap, uCubeMapRot * refDir, 5.0 * roughness).rgb;
+    env = applyDistanceFog(env, refDir, 1.0);
+    env.a = reflectivity;
+
+    if (d < maxDist) {
+        vec3 hitPos = pos + dir * d;
+        vec4 hp = uVpMatrix * vec4(hitPos, 1.0);
+        vec2 xy = hp.xy / hp.w * 0.5 + vec2(0.5);
+        float rDepth = length(hitPos - uCameraPos) * uInvFar;
+        vec2 a2 = clamp(hp.xy / hp.w, vec2(-1.0), vec2(1.0));
+        a2 = pow(abs(a2), vec2(1.0));
+        float a = (1.0 - a2.x) * (1.0 - a2.y);
+        float dDiff = (linearAt(xy) - rDepth);
+        float thickness = 2.0 * uVolTexelSize * uInvFar;
+        a *= smoothstep(thickness, 0.0, abs(dDiff));
+        glFragColor.rgb = texture(uDiffuse, xy).rgb * a;
+
+        float envT = d / maxDist;
+        envT *= envT;
+        envT *= envT;
+        glFragColor = mix(glFragColor, env, envT);
+        glFragColor.a = reflectivity;
+    } else {
+        glFragColor = env;
+    }
+}
+)";
+static void v94Refl() {
+    static const char* kVol = "uniform float uVolTexelSize;\nuniform vec3 uVolOffset;\nuniform vec3 uVolResolution;\n"
+                              "float raycastShadowVolumeSparse(vec3 origin, vec3 dir, float dist)\n{\n    origin -= uVolOffset;\n    return dist;\n}\n";
+    char src[16384];
+    snprintf(src, sizeof src, "%s#define RT_REFLECT 1\n%s%s", kHead, kVol, kReflBody);
+    sfix::Which w = sfix::NONE;
+    char* r = sfix::patch(src, &w);
+    check(r && (w & sfix::REFL) && (w & sfix::BOX), "v94: the reflection pass gets screen-space rays (and the volume's box)");
+    if (r) {
+        const char* fn = strstr(r, "float fpSsr(");
+        const char* refl = strstr(r, "float reflRay(");
+        const char* depth = strstr(r, "uniform sampler2D uDepth;");
+        const char* vp = strstr(r, "uniform mat4 uVpMatrix;");
+        check(fn && refl && depth && vp && depth < fn && vp < fn && fn < refl && sfix::count(r, "float fpSsr(") == 1,
+              "fpSsr declared once, after uDepth and uVpMatrix and before reflRay");
+        check(strstr(r, "#if RT_REFLECT\nfloat reflRay(") != nullptr, "reflRay still opens its own #if RT_REFLECT");
+        check(strstr(r, "    float d = reflRay(pos, normal, dir, maxDist, rnd3.x);\n    if (d >= maxDist && uFpSsr.x > 0.0 && material.g > uFpSsr.w) d = fpSsr(") != nullptr,
+              "a ray the volume missed is marched on screen, only on a BeamNG map and a smooth pixel");
+        check(strstr(r, "float thickness = max(2.0 * uVolTexelSize, uFpSsr.x * 0.05 * d) * uInvFar;") != nullptr,
+              "its depth tolerance grows with the distance on a BeamNG map (the voxel one as before)");
+        check(strstr(r, "mix(env.rgb, texture(uDiffuse, xy).rgb, a) : texture(uDiffuse, xy).rgb * a;") != nullptr,
+              "towards the screen's edges it fades to the cubemap on a BeamNG map, to black as before elsewhere");
+        check(sfix::count(r, "uniform vec4 uFpSsr;") == 1 && sfix::patch(r) == nullptr, "uFpSsr declared once; a pass already fixed is left alone");
+        check(strlen(r) > strlen(src) && strncmp(r, src, strlen(kHead)) == 0, "the header is unchanged");
+        free(r);
+    }
+    char changed[16384];
+    snprintf(changed, sizeof changed, "%s", src);
+    char* p = strstr(changed, "glFragColor.rgb = texture(uDiffuse, xy).rgb * a;");
+    if (p) memcpy(p, "glFragColor.rgb = texture(uDiffuse, xy).rgb * A;", strlen("glFragColor.rgb = texture(uDiffuse, xy).rgb * a;"));
+    char* c = sfix::patch(changed, &w);
+    check(p && !(w & sfix::REFL) && (!c || !strstr(c, "fpSsr")), "a changed reflection pass (a piece missing): no screen-space rays");
+    free(c);
+    // the temporal pass after it has the same roughness line but no rays: not touched by this fix
+    const char* temporal = "uniform sampler2D uMaterial;\nvoid main() {\n    vec4 material = texture(uMaterial, vTexCoord);\n    float roughness = 1.0 - material.g;\n}\n";
+    check(sfix::patch(temporal) == nullptr, "the reflections' temporal pass is not touched");
 }
 
 int main(int argc, char** argv) {
@@ -408,11 +582,15 @@ int main(int argc, char** argv) {
             for (const auto& e : sfix::kDark) v92 = v92 && has(e.find);
             for (const auto& e : sfix::kDark2) v92 = v92 && has(e.find);
             check(v92, "... and both ambient passes' floor lines (v92)");
+            bool v94 = bin && has(sfix::kReflMark) && has(sfix::kAmbFast[0].find);
+            for (const auto& e : sfix::kRefl) v94 = v94 && has(e.find);
+            check(v94, "... and every piece of the reflection pass the screen-space rays go into, and the ambient rays' loop (v94)");
             free(bin);
         }
     }
     v85Fixes();
     v92Dark();
+    v94Refl();
     free(fixed);
     printf("%s: %d failed\n", gFails ? "FAILED" : "OK", gFails);
     return gFails ? 1 : 0;
