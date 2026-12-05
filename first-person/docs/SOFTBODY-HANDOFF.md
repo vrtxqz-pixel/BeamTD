@@ -25,8 +25,28 @@
   wheel 540 deg in 0.25 s); the front wheels steer as before. More reflection (WIP): paint 0.05 -> 0.1, outside
   glass 0.3 -> 0.42 and more coverage; on BeamNG maps with Ray tracing the lower body keeps most of its road
   reflection. Glass breakage, strength, sounds and collision unchanged.
-- `tools/harness/rh_rain.py` (new, in the suite after rh_inside): Grid Map (barrel on) and Pepper Valley (barrel
-  off) and the Test level. SUITE_RESULTS
+- `tools/harness/rh_rain.py` (new, in the suite after rh_inside, 30 checks): Grid Map (barrel on) and Pepper Valley
+  (barrel off) and the Test level. In the suite's run: the wet ground 0.79 of the dry in the same light; the puddles
+  brighten 26.5 % of the far ground (none darker); the streaks move 2.80 % of the sky between frames (0.00 %
+  without); 40 drops put on the lens change 40.6 % of the picture (made from the barrel pass's input; on Pepper
+  Valley, barrel off, a copy of the frame) and in the chase view 41 gather by themselves; the inside view clears
+  the lens and nothing of the rain lands on the cab (0.089 % of it changed, 0.056 % between two dry frames); the
+  ground right under the parked Covet is as wet as the open (0.717 / 0.723); Pepper Valley's open asphalt 18.3
+  levels darker while the forecourt under the canopy stays dry (-1.0), the eye covered there and no new drops;
+  Fog 100 % hides everything by 143 m and the map draws to 150 m at most (122,844 triangles, 146,574 clear to
+  1000 m); the Test level wets its own voxels and dries back. On the desktop's software GPU (Mesa, finished at
+  each switch): the rain 3.23 ms of a 148.64 ms frame at 800 x 360 (the streaks 2.56), Fog 100 % 100.68 ms against
+  109.96 clear on Pepper Valley at 640 x 360. Not phone numbers.
+- Tests: the full suite 433 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves
+  classes.dex aside; v94: 401), 28 min on 2 vCPUs; new in it: rh_rain.py; test_softbody on all three v94 cars
+  (v95 changed no converter; the Covet in the suite: braking from 60 km/h in 17.8 m dry, 22.9 m wet, 28.7 m
+  through puddles, the wheel drawn at 192 deg 0.3 s into a full lock; the Pessima and D-Series after it, same
+  log); test_softbody_gl expects v95's paint and glass (a first run failed only its four v94-value checks).
+  Log: the skill ZIP's `logs/first-person/v95/make-test.txt`.
+- APK: `Breakdown-zylxdev-FirstPerson-v95.apk`: 258,836,468 bytes, sha256
+  `d6417df4f91e524c0ab5d3e60a59d51cc7ae96142fa99a89c9548f293e06978c`, same certificate (7e519bac...92dccb), v1 + v2
+  signatures and zipalign verified; against v94 only the four native libraries, `hud.lua` and `sky.lua` change;
+  packaged like v94 (base88 APK, the v94 cars, the v88 maps).
 - Nothing is phone-tested. The 60-70 FPS goal on the Adreno 740 at 2400 x 1080 is not measured; ask for the
   FPS overlay with Rain 100 % and Fog 100 %.
 
