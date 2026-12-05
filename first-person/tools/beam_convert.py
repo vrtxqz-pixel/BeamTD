@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import beam_jbeam as jb  # noqa: E402
 import beam_mesh as bm  # noqa: E402
 import beam_render as br  # noqa: E402
+import beam_ao  # noqa: E402
 
 MAGIC, VERSION = b'SBC1', 2
 GLASS, WOOD, METAL, PLASTIC, HARDMETAL = 1, 2, 5, 10, 11
@@ -108,15 +109,40 @@ def drive_ratios(v):
 
 
 # ---- materials ------------------------------------------------------------------------------
-def material_class(name):
+# v93: the look of each kind of material by BeamNG's names, as the engine's material channels
+# (reflectivity, shininess = 1 - roughness, metallic, emissive). Paint is the clear coat (its head-on
+# reflectivity capped in the renderer, Fresnel adds the rest); its metallic flake from the paint's fourth
+# value (BeamNG's legacy "chrominess").
+LOOKS = [
+    ('mirror', ('glass_mirror', 'mirrorglass', 'mirror_glass'), (0.85, 0.98, 1.0, 0.0)),
+    ('chrome', ('chrome', 'lettering', 'badge', 'emblem', 'logo', 'reflector', '_lights', 'lights_', 'trim_chrome'), (0.55, 0.93, 1.0, 0.0)),
+    ('rubber', ('tire', 'tyre', 'rubber', 'seal', 'mudflap', 'hose', 'belt', 'bushing', 'wiper'), (0.01, 0.12, 0.0, 0.0)),
+    ('interior', ('interior', 'seat', 'gauges', 'dash', 'carpet', 'steer', 'headliner', 'pedal', 'shifter', 'cloth', 'leather', 'cabin'),
+     (0.02, 0.3, 0.0, 0.0)),
+    ('wheel', ('steelwheel', 'steel_wheel'), (0.1, 0.62, 0.35, 0.0)),
+    ('alloy', ('wheel', 'hubcap', 'rim', 'alloy'), (0.3, 0.78, 0.9, 0.0)),
+    ('mechanical', ('mechanical', 'mech', 'engine', 'v8', 'v6', 'i4', 'i6', 'diesel', 'transmission', 'gearbox', 'suspension', 'shock', 'spring',
+                    'exhaust', 'muffler', 'brake', 'disc', 'caliper', 'axle', 'driveshaft', 'diff', 'radiator', 'frame', 'chassis', 'hitch', 'tank',
+                    'strut', 'hub'), (0.05, 0.35, 0.6, 0.0)),
+    ('plastic', ('plastic', 'grille', 'grill', 'trim', 'bumper', 'mirror', 'handle', 'vent', 'cladding'), (0.03, 0.45, 0.0, 0.0)),
+    ('plate', ('licenseplate', 'license_plate', 'plate'), (0.06, 0.5, 0.25, 0.0)),
+]
+LOOK_TRIM = (0.03, 0.45, 0.0, 0.0)    # a paint material's unpainted part (black trims, bumpers)
+LOOK_METAL = (0.1, 0.6, 0.4, 0.0)     # anything else: bare panels
+
+
+def material_look(name, flags, paint):
+    """(kind, base, paint) for material `name` (BeamNG's), its baked flags and the car's paint (rgb, chrominess)."""
     low = name.lower()
-    if 'glass' in low or 'lens' in low:
-        return GLASS
-    if any(k in low for k in ('tire', 'rubber', 'interior', 'seat', 'plastic', 'gauges', 'dash')):
-        return PLASTIC
-    if any(k in low for k in ('chrome', 'mech', 'engine', 'brake', 'exhaust', 'wheel', 'hub', 'suspension')):
-        return HARDMETAL
-    return METAL  # body panels and paint
+    if flags & br.FLAG_GLASS:
+        return 'glass', (0.1, 1.0, 0.0, 0.0), (0.1, 1.0, 0.0, 0.0)
+    if flags & br.FLAG_PAINT:
+        flake = min(0.5, 0.3 * max(0.0, float(paint[3]) if len(paint) > 3 else 1.0))
+        return 'paint', LOOK_TRIM, (0.25, 0.92, flake, 0.0)
+    for kind, keys, look in LOOKS:
+        if any(k in low for k in keys):
+            return kind, look, look
+    return 'metal', LOOK_METAL, LOOK_METAL
 
 
 def flex_transform(fb):
@@ -429,9 +455,9 @@ def main():
         bind_err.max(initial=0), int((bind_err > 0.01).sum()), nrm_err.max(initial=0)))
 
     # ---- materials: the stages baked into one ETC2 texture each, sized by how much of the car they cover
-    cls_params = {GLASS: (0.1, 1.0, 0.0, 0.0), METAL: (0.25, 0.7, 0.35, 0.0), HARDMETAL: (0.15, 0.4, 0.6, 0.0)}
     plain = (0.02, 0.2, 0.0, 0.0)
     textures, mats_out, tex_bytes, mat_rep = [], [], 0, []
+    details, detail_of = [], {}  # v93: the detail textures (LOK1) and each real material's
     # the damaged materials are baked too (no triangles of their own: the switch draws them instead)
     for key, (g, base, dmg) in sorted(switches.items()):
         if dmg not in HIDDEN_MATS:
@@ -450,13 +476,15 @@ def main():
                 textures.append((rgba.shape[1], rgba.shape[0], levels))
                 tex_bytes += sum(len(lv) for lv in levels)
             baked[real] = (ti, flags, colour)
+            if not (flags & br.FLAG_GLASS):  # v93: its normal and spec maps (LOK1)
+                drgba = beam_ao.detail_rgba(mats, real, 512 if ar >= 0.25 else 256)
+                if drgba is not None:
+                    detail_of[real] = len(details)
+                    details.append((drgba.shape[1], drgba.shape[0], br.etc2_levels(drgba)))
         ti, flags, colour = baked[real]
-        cls = GLASS if flags & br.FLAG_GLASS else material_class(real)
-        base = paintp = cls_params.get(cls, plain)
-        if flags & br.FLAG_PAINT:
-            base, paintp = plain, cls_params[METAL]  # the trim between the panels; the paint
+        kind, base, paintp = material_look(real, flags, paint)
         mats_out.append((ti, flags, colour, base, paintp))
-        mat_rep.append({'name': mname, 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': round(ar, 3)})
+        mat_rep.append({'name': mname, 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': round(ar, 3), 'look': kind})
     # lamps (LMP1): each lit look is a material of its own (no triangles: drawn instead of the lamp while
     # it is on, opaque, its emissive set by the game), and each lamp's light sits at its lens, bound to
     # the nodes like a vertex, with its outward direction in the same frame
@@ -634,6 +662,35 @@ def main():
                                 *[float(x) for x in cc[0]], float(cm['fov']))
         out += b'CAM1' + struct.pack('<I', len(body)) + body
     step('inside cameras: %s' % (', '.join('%s %.2f %.2f %.2f' % (cm['type'], *cm['pos']) for cm in cams) or 'none'))
+    # LOK1 v2 (v93, optional, after CAM1; tag + byte size): version, vertex count, material count, detail
+    # texture count; each render vertex's ambient occlusion (a byte, 255 open), padded to 4; each material's
+    # detail texture (int32, -1 none); the detail textures (w, h, GL format, levels, then each level's size
+    # and ETC2 data padded to 4: linear RGBA, RG the normal, B the spec map)
+    glass_ids = {mid for mname, mid in builder.mat_ids.items() if baked.get(mname.split('@')[0], (0, 0, 0))[1] & br.FLAG_GLASS}
+    ao = beam_ao.bake(rmesh['pos'], rmesh['nrm'], rmesh['tris'], rmesh['mat'], rmesh['wheel'], glass_ids, float(rmesh['pos'][:, 1].min()),
+                      step=step)
+    mat_detail = [-1] * len(mats_out)
+    for mname, mid in builder.mat_ids.items():
+        mat_detail[mid] = detail_of.get(mname.split('@')[0], -1)
+    body = bytearray(struct.pack('<4I', 2, len(ao), len(mats_out), len(details))) + ao.tobytes()
+    body += b'\0' * (-len(body) % 4)
+    body += struct.pack('<%di' % len(mat_detail), *mat_detail)
+    detail_bytes = 0
+    for w, h, levels in details:
+        body += struct.pack('<4I', w, h, 0x9278, len(levels))  # GL_COMPRESSED_RGBA8_ETC2_EAC: linear
+        for lv in levels:
+            body += struct.pack('<I', len(lv)) + lv + b'\0' * (-len(lv) % 4)
+            detail_bytes += len(lv)
+    out += b'LOK1' + struct.pack('<I', len(body)) + body
+    step('detail maps: %d (%d bytes) for %s' % (len(details), detail_bytes, ', '.join(sorted(detail_of)) or 'none'))
+    kind_of = {mid: material_look(mname.split('@')[0], baked.get(mname.split('@')[0], (0, 0, 0))[1], paint)[0] for mname, mid in builder.mat_ids.items()}
+    ao_kind = {}
+    for kind in sorted(set(kind_of.values())):
+        ids = [mid for mid, k in kind_of.items() if k == kind]
+        vs = np.unique(rmesh['tris'][np.isin(rmesh['mat'], ids)])
+        if len(vs):
+            ao_kind[kind] = round(float(ao[vs].mean()) / 255, 2)
+    step('ambient occlusion by kind: %s' % ', '.join('%s %.2f' % kv for kv in ao_kind.items()))
     Path(a.out).write_bytes(bytes(out))
 
     rep = {

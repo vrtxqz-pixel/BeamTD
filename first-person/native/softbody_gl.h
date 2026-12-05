@@ -22,8 +22,10 @@ const int kMaxDefs = 24, kMaxCarsGl = 3, kNodeW = 1024;
 
 struct DefGl {
     bool ready, failed;
-    GLuint vao, vbo, ibo;
+    GLuint vao, vbo, ibo, aoVbo;  // aoVbo (v93): each vertex's ambient occlusion (LOK1), attribute 4
+    bool hasAo;
     GLuint tex[256];
+    GLuint detail[sb::kMaxDetail];  // v93: the detail maps (LOK1 v2), texture unit 2
     sbs::Graph graph;  // the nodes' beam neighbours, for the softer crash creases (native/sb_smooth.h)
     bool graphTried;
 };
@@ -45,7 +47,7 @@ int gDrawn, gTris;  // the last frame's (harness)
 
 struct Prog {
     GLuint p;
-    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye, lit;
+    GLint nodes, nodeW, nodeRows, vp, stableVp, oldStableVp, tex, hasTex, flags, frame, colour, base, paint, eye, lit, glassSeen, detail, hasDetail;
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
 };
 Prog gDeferred, gForward;
@@ -57,6 +59,7 @@ layout(location=0) in uvec3 aNodes;
 layout(location=1) in vec3 aCoef;
 layout(location=2) in vec3 aCov;
 layout(location=3) in vec2 aUv;
+layout(location=4) in float aAo;  // v93: ambient occlusion (LOK1; 1 without)
 uniform highp sampler2D uNodes;
 uniform int uNodeW, uNodeRows;
 uniform mat4 uVp, uStableVp, uOldStableVp;
@@ -64,6 +67,7 @@ out vec3 vNormal;
 out vec2 vUv;
 out vec4 vCur, vOld;
 out vec3 vWorld;
+out float vAo;
 vec3 node(uint i, int prev) {
     int k = int(i);
     return texelFetch(uNodes, ivec2(k % uNodeW, k / uNodeW + prev * uNodeRows), 0).xyz;
@@ -84,6 +88,7 @@ void main() {
     vNormal = n;
     vUv = aUv;
     vWorld = p;
+    vAo = aAo;
     vCur = uStableVp * vec4(p, 1.0);
     vOld = uOldStableVp * vec4(q, 1.0);
     gl_Position = uVp * vec4(p, 1.0);
@@ -103,16 +108,24 @@ in vec3 vNormal;
 in vec2 vUv;
 in vec4 vCur, vOld;
 in vec3 vWorld;
+in float vAo;
 uniform sampler2D uTex;
 uniform int uHasTex, uFlags, uFrame;
 uniform vec4 uColour, uBase, uPaint;
 uniform vec4 uLit;  // a lit lamp (a = 1): no darker than its light's colour (v91); a = 2: in its colour (v93)
 uniform vec3 uEye;
+uniform float uGlassSeen;  // v93: how much of intact glass shows: 1, less from inside the car (the inside view)
+uniform sampler2D uDetail;  // v93: the material's detail map (LOK1 v2): RG its normal (OpenGL Y+), B its spec map
+uniform int uHasDetail;
 const vec4 kGlassMat = vec4(0.6, 1.0, 0.0, 0.0);
 const float kPaintReflect = 0.05;
 void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
+    // the surface's slopes for the detail map, before anything is discarded (derivatives)
+    vec3 dp1 = dFdx(vWorld), dp2 = dFdy(vWorld);
+    vec2 du1 = dFdx(vUv), du2 = dFdy(vUv);
     vec4 c = uHasTex != 0 ? texture(uTex, vUv) * vec4(pow(uColour.rgb, vec3(2.2)), uColour.a)
                           : vec4(pow(uColour.rgb, vec3(2.2)), uColour.a);
+    vec4 dt = uHasDetail != 0 ? texture(uDetail, vUv) : vec4(0.5, 0.5, 0.5, 1.0);
     if ((uFlags & 2) != 0 && c.a < 0.5) discard;
     albedo = c.rgb;
     // v93: a red stop / turn lens blinking as an amber indicator (sb::lampRoles): amber, with the lens's pattern
@@ -120,10 +133,57 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
     else if (uLit.a > 0.0) albedo = max(albedo, uLit.rgb);
     mat = uBase;
     alpha = 1.0;
-    if ((uFlags & 1) != 0) { alpha = clamp(c.a, 0.0, 1.0); mat = kGlassMat; }
-    else if ((uFlags & 4) != 0) mat = mix(uBase, vec4(min(uPaint.r, kPaintReflect), uPaint.gba), c.a);
     n = normalize(vNormal);
     if (!gl_FrontFacing) n = -n;
+    if ((uFlags & 1) != 0) {
+        if ((uFlags & 16) != 0) {  // a broken window or lens (its damaged material): its cracks as before
+            alpha = clamp(c.a, 0.0, 1.0);
+            mat = kGlassMat;
+        } else {
+            // v93: clear glass: its reflection by Fresnel (Schlick, glass's 4 % head-on) and its tint, the
+            // car's inside and what is behind it through the rest
+            float cv = clamp(abs(dot(normalize(uEye - vWorld), n)), 0.0, 1.0);
+            float F = 0.04 + 0.96 * pow(1.0 - cv, 5.0);
+            if ((uFlags & 32) != 0) {  // a lamp's lens: clear, its reflector and bulb show through
+                alpha = clamp(0.25 * c.a + 0.9 * F, 0.0, 1.0);
+                albedo *= 0.35;
+                mat = vec4(0.9, 1.0, 0.0, 0.0);
+            } else if (uGlassSeen < 1.0) {  // from the driver's seat: the outside, the glass only at grazing angles
+                alpha = clamp(0.5 * F, 0.0, 1.0);
+                albedo *= 0.35;
+                mat = vec4(0.3, 1.0, 0.0, 0.0);
+            } else {
+                // from outside, tinted as car glass looks by day. The G-buffer holds one surface a pixel, so
+                // glass is a dither over the cabin: more glass pixels, each reflecting less, keep it from
+                // showing as bright dots
+                alpha = clamp(0.3 + 0.4 * c.a + 0.6 * F, 0.0, 1.0);
+                albedo *= 0.3;
+                mat = vec4(0.3, 1.0, 0.0, 0.0);
+            }
+        }
+    } else if ((uFlags & 4) != 0) mat = mix(uBase, vec4(min(uPaint.r, kPaintReflect), uPaint.gba), c.a);
+    if (uHasDetail != 0 && (uFlags & 1) == 0) {
+        // v93: BeamNG's normal map through the cotangent frame of the surface's slopes (no tangents stored),
+        // and its spec map: the tread's grooves, panel seams and grilles shade and reflect as in BeamNG
+        vec2 xy = dt.rg * 2.0 - 1.0;
+        vec3 tn = vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+        vec3 p2 = cross(dp2, n), p1 = cross(n, dp1);
+        vec3 T = p2 * du1.x + p1 * du2.x, B = p2 * du1.y + p1 * du2.y;
+        float m2 = max(dot(T, T), dot(B, B));
+        if (m2 > 1e-24) {
+            float im = inversesqrt(m2);
+            n = normalize(T * (im * tn.x) + B * (im * tn.y) + n * tn.z);
+        }
+        mat.r *= 0.4 + 1.2 * dt.b;
+        mat.g = mix(mat.g * 0.75, min(1.0, mat.g * 1.1), dt.b);
+    }
+    if ((uFlags & 1) == 0 && uLit.a == 0.0) {
+        // v93: ambient occlusion (LOK1): the cabin, wheel wells and the gaps between parts darker and
+        // reflecting less (no sky inside the car)
+        float ao = 0.18 + 0.82 * vAo;
+        albedo *= ao;
+        mat.r *= ao * ao;
+    }
     if ((uFlags & 1) == 0) {
         vec3 r = reflect(normalize(vWorld - uEye), n);
         mat.rg *= mix(vec2(0.25, 0.35), vec2(1.0), smoothstep(-0.35, 0.0, r.y));
@@ -233,6 +293,9 @@ inline bool makeProg(Prog& pr, const char* fs) {
     pr.paint = glGetUniformLocation(p, "uPaint");
     pr.lit = glGetUniformLocation(p, "uLit");
     pr.eye = glGetUniformLocation(p, "uEye");
+    pr.glassSeen = glGetUniformLocation(p, "uGlassSeen");
+    pr.detail = glGetUniformLocation(p, "uDetail");
+    pr.hasDetail = glGetUniformLocation(p, "uHasDetail");
     pr.ambient = glGetUniformLocation(p, "uAmbient");
     pr.lightColor = glGetUniformLocation(p, "uLightColor");
     pr.lightDir = glGetUniformLocation(p, "uLightDir");
@@ -276,12 +339,38 @@ inline bool defReady(int di, const sb::Def& d) {
     glVertexAttribPointer(2, 3, GL_SHORT, GL_TRUE, st, (const void*)20);
     glEnableVertexAttribArray(3);
     glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, st, (const void*)28);
+    // v93: each vertex's ambient occlusion (LOK1) as attribute 4; without it a constant 1 (drawCar)
+    g.hasAo = d.ao != nullptr;
+    if (g.hasAo) {
+        glGenBuffers(1, &g.aoVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, g.aoVbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)d.nVert, d.ao, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 1, GL_UNSIGNED_BYTE, GL_TRUE, 1, (const void*)0);
+    } else {
+        glDisableVertexAttribArray(4);
+    }
     glBindVertexArray(0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     for (int t = 0; t < d.nTex && t < 256; ++t) {
         const sb::MeshTex& mt = d.tex[t];
         glGenTextures(1, &g.tex[t]);
         glBindTexture(GL_TEXTURE_2D, g.tex[t]);
+        for (int l = 0; l < mt.levels; ++l) {
+            int lw = mt.w >> l, lh = mt.h >> l;
+            glCompressedTexImage2D(GL_TEXTURE_2D, l, (GLenum)mt.format, lw ? lw : 1, lh ? lh : 1, 0, (GLsizei)mt.size[l], mt.data[l]);
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, mt.levels - 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+    // v93: the detail maps (LOK1 v2: BeamNG's normal and spec maps, linear)
+    for (int t = 0; t < d.nDetail && t < sb::kMaxDetail; ++t) {
+        const sb::MeshTex& mt = d.detail[t];
+        glGenTextures(1, &g.detail[t]);
+        glBindTexture(GL_TEXTURE_2D, g.detail[t]);
         for (int l = 0; l < mt.levels; ++l) {
             int lw = mt.w >> l, lh = mt.h >> l;
             glCompressedTexImage2D(GL_TEXTURE_2D, l, (GLenum)mt.format, lw ? lw : 1, lh ? lh : 1, 0, (GLsizei)mt.size[l], mt.data[l]);
@@ -370,7 +459,7 @@ inline bool visible(const float* vp, const float* lo, const float* hi) {
 
 // Every GL state the draw touches, put back afterwards.
 struct Saved {
-    GLint prog, vao, abuf, unpackBuf, active, tex[2], sampler[2], align, rowLen, skipRows, skipPix, depthFunc, frontFace, cullMode;
+    GLint prog, vao, abuf, unpackBuf, active, tex[3], sampler[3], align, rowLen, skipRows, skipPix, depthFunc, frontFace, cullMode;
     GLint fbo, nDraw, draw[8], blend4[4], blendEq[2];
     GLfloat offset[2];
     GLboolean depthTest, cull, blend, polyOffset, alphaCov, depthMask, colorMask[4];
@@ -380,7 +469,7 @@ struct Saved {
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
         glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuf);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
-        for (int u = 0; u < 2; ++u) {
+        for (int u = 0; u < 3; ++u) {
             glActiveTexture(GL_TEXTURE0 + u);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex[u]);
             glGetIntegerv(GL_SAMPLER_BINDING, &sampler[u]);
@@ -420,7 +509,7 @@ struct Saved {
         glBindVertexArray((GLuint)vao);
         glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpackBuf);
-        for (int u = 0; u < 2; ++u) {
+        for (int u = 0; u < 3; ++u) {
             glActiveTexture(GL_TEXTURE0 + u);
             glBindTexture(GL_TEXTURE_2D, (GLuint)tex[u]);
             glBindSampler(u, (GLuint)sampler[u]);
@@ -461,7 +550,7 @@ inline void prepare(Saved& s) {
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
     glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-    for (int u = 0; u < 2; ++u) glBindSampler(u, 0);
+    for (int u = 0; u < 3; ++u) glBindSampler(u, 0);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glDisable(GL_CULL_FACE);  // per material in drawCar; the winding faces the normals (beam_render)
@@ -479,7 +568,7 @@ inline void prepare(Saved& s) {
 // draws its lit material, opaque, with the engine's emissive (the material target's .w) at its level, and
 // (v91) no darker than its light's colour: a lit look the converter baked dark (the pickup's front headlight
 // layer, a dark green-grey 1.6 cm ahead of its bright one) glows like the lamp.
-inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass,
+inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarGl& cg, const sb::Car& car, bool glass, float glassSeen,
                     const float* lamps = nullptr) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, cg.nodes);
@@ -488,10 +577,14 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
     glUniform1i(pr.nodeRows, cg.rows);
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(pr.tex, 0);
+    if (pr.detail >= 0) glUniform1i(pr.detail, 2);
     glBindVertexArray(g.vao);
+    if (!g.hasAo) glVertexAttrib4f(4, 1, 1, 1, 1);
+    if (pr.glassSeen >= 0) glUniform1f(pr.glassSeen, glassSeen);
     for (int s = 0; s < d.nSub; ++s) {
         const sb::SubMesh& sm = d.subs[s];
         int mi = sb::matNow(d, car, (int)sm.mat);
+        const bool broken = mi != (int)sm.mat;  // v93: a window or lens showing its damaged material
         if (mi < 0) continue;
         float emissive = -1;
         float lit[4] = {0, 0, 0, 0};
@@ -514,7 +607,16 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
         else glEnable(GL_CULL_FACE);
         glBindTexture(GL_TEXTURE_2D, m.tex >= 0 ? g.tex[m.tex] : 0);
         glUniform1i(pr.hasTex, m.tex >= 0 ? 1 : 0);
-        glUniform1i(pr.flags, (GLint)m.flags);
+        // v93: its detail map (LOK1 v2) on unit 2
+        const int dti = d.matDetail && !glass ? d.matDetail[mi] : -1;
+        if (pr.hasDetail >= 0) {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, dti >= 0 && dti < sb::kMaxDetail ? g.detail[dti] : 0);
+            glActiveTexture(GL_TEXTURE0);
+            glUniform1i(pr.hasDetail, dti >= 0 ? 1 : 0);
+        }
+        const bool lens = glass && d.lampOf && d.lampOf[sm.mat] >= 0;
+        glUniform1i(pr.flags, (GLint)(m.flags | (glass && broken ? 16u : 0u) | (lens ? 32u : 0u)));
         glUniform4fv(pr.colour, 1, m.colour);
         if (emissive >= 0) {
             const float b[4] = {m.base[0], m.base[1], m.base[2], emissive};
@@ -570,6 +672,7 @@ inline bool eyeFromVp(const float* m, float* eye) {
 GLuint gGbDepth, gGbNormal;
 float gGbVp[16];
 float gGbStable[16];  // v91: the engine's unjittered view-projection for the frame (VoxelRenderer::render's m0)
+int gInsideSlot = -1;  // v93: the car slot the view is inside (the inside view), -1: none (drawSlot: its windows show less)
 // v92: Camera::viewProjStable for the very camera, size and field of view the cars were drawn with (gGbVp
 // without its jitter), set after them (sbg::drawDeferred). The flares use it: in the driving camera on the
 // phone the engine's m0 put them about 9 % nearer the screen's middle than the lamps.
@@ -640,7 +743,8 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
     const float l[3] = {lo.x - 0.6f, lo.y - 0.6f, lo.z - 0.6f}, h[3] = {hi.x + 0.6f, hi.y + 0.6f, hi.z + 0.6f};
     if (!visible(f.vp, l, h)) return;
     ++gDrawn;
-    drawCar(*f.pr, d, gDef[di], gCar[ci], c, false, lamps);
+    const float glassSeen = ci == gInsideSlot ? 0.4f : 1.0f;  // v93: from the driver's seat the windows show less
+    drawCar(*f.pr, d, gDef[di], gCar[ci], c, false, glassSeen, lamps);
     // the windows: blended over the forward target (luma kept), or dithered into the G-buffer's albedo
     // and material only: a kept pixel keeps the depth, normal and motion of what is behind it, because
     // the engine's TAA averages only taps on one surface plane (and clamps its history to them), so a
@@ -652,11 +756,13 @@ inline void drawSlot(Frame& f, int ci, int di, const sb::Def& d, const sb::Car& 
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         glDepthMask(GL_FALSE);
     } else {
-        const GLenum surface[5] = {(GLenum)f.saved.draw[0], GL_NONE, nGb > 2 ? (GLenum)f.saved.draw[2] : GL_NONE, GL_NONE, GL_NONE};
+        // v93: and the glass's normal, so its pixels reflect as the glass does, not as the seat behind it
+        const GLenum surface[5] = {(GLenum)f.saved.draw[0], GL_NONE, nGb > 2 ? (GLenum)f.saved.draw[2] : GL_NONE,
+                                   nGb > 3 ? (GLenum)f.saved.draw[3] : GL_NONE, GL_NONE};
         glDrawBuffers(nGb, surface);
         glDepthMask(GL_FALSE);
     }
-    drawCar(*f.pr, d, gDef[di], gCar[ci], c, true, lamps);
+    drawCar(*f.pr, d, gDef[di], gCar[ci], c, true, glassSeen, lamps);
     if (f.forward) {
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
@@ -725,8 +831,10 @@ inline void drawDepth(const float* lightVp, int ci, int di, const sb::Def& d, co
 inline void forget() {
     for (DefGl& g : gDef) {
         g.ready = g.failed = false;
-        g.vao = g.vbo = g.ibo = 0;
+        g.vao = g.vbo = g.ibo = g.aoVbo = 0;
+        g.hasAo = false;
         memset(g.tex, 0, sizeof g.tex);
+        memset(g.detail, 0, sizeof g.detail);
     }
     for (CarGl& g : gCar) {
         g.nodes = 0;

@@ -124,6 +124,8 @@ struct SubMesh { uint32_t first, count, mat, wheel; };  // wheel 0xFFFFFFFF: the
 struct MeshTex { int w, h, format, levels; const uint8_t* data[14]; uint32_t size[14]; };
 enum { MAT_GLASS = 1, MAT_CUTOUT = 2, MAT_PAINT = 4, MAT_TWO_SIDED = 8 };
 const uint32_t kEtc2Srgba = 0x9279;  // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
+const uint32_t kEtc2Rgba = 0x9278;   // GL_COMPRESSED_RGBA8_ETC2_EAC (v93: the detail maps, linear)
+const int kMaxDetail = 64;
 static_assert(sizeof(MeshVert) == 36 && sizeof(MeshMat) == 56 && sizeof(SubMesh) == 16, "sbc layout");
 // A collision triangle (the optional TRI1 section after the mesh): three nodes and the break group
 // that removes it (0xFFFF none).
@@ -227,6 +229,10 @@ struct Def {
     uint8_t* lampRole = nullptr;       // owned (v93): each lamp's LampRole (null: none rewired)
     int nCam = 0, eyeCam = -1;         // CAM1 (v93): inside cameras; the driver's eye ("dash"), or -1
     const CamDef* cams = nullptr;
+    const uint8_t* ao = nullptr;       // LOK1 (v93): each render vertex's ambient occlusion (255 open), or null
+    MeshTex* detail = nullptr;         // LOK1 v2 (v93): detail textures (owned array; data in the blob)
+    const int32_t* matDetail = nullptr; // each material's detail texture, -1 none (null: none at all)
+    int nDetail = 0;
 };
 
 inline void defFree(Def& d) {
@@ -236,6 +242,7 @@ inline void defFree(Def& d) {
     free(d.lens);
     free(d.lampsOwned);
     free(d.lampRole);
+    free(d.detail);
     d = Def();
 }
 
@@ -712,6 +719,48 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
                 if (d.eyeCam < 0 && !strncmp(C.name, "dash", 4)) d.eyeCam = (int)i;
             }
             d.nCam = (int)nc;
+        } else if (!memcmp(h, "LOK1", 4)) {
+            // LOK1 (v93): version, vertex count, then (v1) reserved or (v2) material and detail texture counts;
+            // each render vertex's ambient occlusion byte (padded to 4); v2: each material's detail texture
+            // (-1 none) and the detail textures (linear ETC2 RGBA: RG the normal, B the spec map)
+            uint32_t ver = 0, nv = 0, nm = 0, nd = 0;
+            r.get(&ver); r.get(&nv); r.get(&nm);
+            if (ver >= 2) r.get(&nd);
+            if (r.bad || (ver >= 2 ? 16 : 12) + (size_t)nv > size) return fail("bad look section");
+            if (nv == (uint32_t)d.nVert) {
+                d.ao = r.take(nv);
+                r.take((4 - nv % 4) % 4);
+            }
+            if (ver >= 2 && nv == (uint32_t)d.nVert && nm == (uint32_t)d.nMat && nd <= (uint32_t)kMaxDetail) {
+                const int32_t* md = (const int32_t*)r.take(4 * (size_t)nm);
+                MeshTex* dt = (MeshTex*)calloc(nd ? nd : 1, sizeof(MeshTex));
+                if (!dt) return fail("out of memory");
+                d.detail = dt;
+                for (uint32_t t = 0; t < nd; ++t) {
+                    MeshTex& mt = dt[t];
+                    uint32_t hd[4];
+                    for (int k = 0; k < 4; ++k) r.get(&hd[k]);
+                    if (r.bad || hd[0] < 4 || hd[0] > 2048 || hd[1] < 4 || hd[1] > 2048 || hd[2] != kEtc2Rgba || hd[3] < 1 || hd[3] > 14)
+                        return fail("bad detail texture");
+                    mt.w = (int)hd[0]; mt.h = (int)hd[1]; mt.format = (int)hd[2]; mt.levels = (int)hd[3];
+                    for (int l = 0; l < mt.levels; ++l) {
+                        uint32_t sz = 0;
+                        r.get(&sz);
+                        uint32_t lw = (uint32_t)mt.w >> l, lh = (uint32_t)mt.h >> l;
+                        lw = lw ? lw : 1; lh = lh ? lh : 1;
+                        if (r.bad || sz != ((lw + 3) / 4) * ((lh + 3) / 4) * 16) return fail("bad detail texture level");
+                        mt.size[l] = sz;
+                        mt.data[l] = r.take(sz);
+                        r.take((4 - sz % 4) % 4);
+                    }
+                }
+                if (r.bad || !md) return fail("truncated look section");
+                for (uint32_t i = 0; i < nm; ++i)
+                    if (md[i] < -1 || md[i] >= (int32_t)nd) return fail("detail texture out of range");
+                d.matDetail = md;
+                d.nDetail = (int)nd;
+            }
+            if (r.bad || r.at > end) return fail("truncated look section");
         }
         r.at = end;
     }

@@ -25,11 +25,13 @@ shutil.copy(car, os.path.join(files, 'softbody', name + '.sbc'))
 # The car faces +z (yaw pi) at x 21, z -14 (front near z -11.8, rear near -16.6; its left, the driver's side,
 # towards +x). A view: (name, where the player's feet are, heading, pitch, sky, lamps: lights signal brake reverse)
 DAY, NIGHT = '13 200 50 1', '23 90 55 1'
-VIEWS = [('front34', '25 1.6 -9', 225, -12, DAY, ''), ('rear34', '17.4 1.6 -19.6', 41, -12, DAY, ''),
-         ('side', '25.6 1.6 -14.2', 270, -14, DAY, ''), ('wheel', '23.4 1.6 -11.4', 232, -32, DAY, ''),
+VIEWS = [('front34', '25 1.6 -9', 225, -12, DAY, ''), ('rear34', '18.5 1.6 -19.5', 25, -12, DAY, ''),
+         ('side', '23.4 1.6 -18.4', 331, -12, DAY, ''), ('wheel', '23.4 1.6 -11.4', 232, -32, DAY, ''),
          ('cabin', '23.1 1.6 -14.4', 272, -10, DAY, ''), ('hood', '21 1.6 -9.4', 180, -24, DAY, ''),
          ('n-front34', '25 1.6 -9', 225, -12, NIGHT, '1 0 0 0'), ('n-brake', '21 1.6 -20.5', 0, -12, NIGHT, '1 0 1 0'),
          ('n-left', '21 1.6 -20.5', 0, -12, NIGHT, '1 1 0 0'), ('n-hazard-brake', '21 1.6 -20.5', 0, -12, NIGHT, '1 3 1 0')]
+# v93: then from the driver's seat (the inside view, "sb cam 3"): ahead, the dashboard, out of the side window
+INSIDE = [('inside', 0, -6), ('inside-dash', 0, -32), ('inside-side', 80, -8)]
 STEP = 30
 
 os.makedirs(out, exist_ok=True)
@@ -43,6 +45,12 @@ for v, stand, hd, pt, sky, lamps in VIEWS:
               '+%d sb lamptest 0 %s' % (t + 1, lamps) if lamps else '+%d sb lamptest 0' % (t + 1),
               '+%d sky view %d %d' % (t + 3, hd, pt), '+%d shot' % (t + 24)]
     t += STEP
+lines += ['+%d sky on %s' % (t, DAY), '+%d sb lamptest 0' % (t + 1), '+%d sb enter' % (t + 2), '+%d sb cam 3' % (t + 3)]
+for v, hd, pt in INSIDE:
+    lines += ['+%d sky view %d %d' % (t + 6, hd, pt), '+%d shot' % (t + 24)]
+    t += STEP
+lines += ['+%d sb cam 0' % t]
+VIEWS = VIEWS + [(v, '', hd, pt, DAY, '') for v, hd, pt in INSIDE]
 lines.append('+%d end' % t)
 open(os.path.join(out, 'mod.txt'), 'w').write('\n'.join(lines) + '\n')
 env = dict(os.environ, EGL_PLATFORM='surfaceless', RH_FREECAM='1', RH_DT='0.0333', RH_MOD_SCRIPT=os.path.join(out, 'mod.txt'))

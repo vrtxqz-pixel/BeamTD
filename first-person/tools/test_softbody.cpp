@@ -22,6 +22,7 @@
 static void testMap(const sb::Def& d, float settleTol);
 static void testPlace(const sb::Def& d);
 static void testPole(const sb::Def& d);
+static void testLook(const sb::Def& d);
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -1043,6 +1044,7 @@ static void testReal(const char* path, const char* ppm) {
     testMap(d, 0.03f);
     testPlace(d);
     testPole(d);
+    testLook(d);
     sb::defFree(d);
 }
 
@@ -1404,6 +1406,59 @@ static void testPole(const sb::Def& d) {
 }
 
 static float maxZ(const sb::Car& c) { float m = -1e30f; for (int i = 0; i < c.n; ++i) m = fmaxf(m, sb::nodeP(c, i).z); return m; }
+
+// v93: the look sections. CAM1: the driver's eye inside the car's box, above its middle; LOK1: an ambient
+// occlusion byte for each render vertex, the roof's top lighter than the cabin's middle.
+static void testLook(const sb::Def& d) {
+    if (d.eyeCam < 0 && !d.ao) { printf("%s: no CAM1 / LOK1 (converted before v93)\n", d.name); return; }
+    sb::V3 lo = sb::v3(1e30f, 1e30f, 1e30f), hi = sb::v3(-1e30f, -1e30f, -1e30f);
+    for (int k = 0; k < d.nNodes; ++k) {
+        lo = sb::v3(fminf(lo.x, d.nodes[k].pos[0]), fminf(lo.y, d.nodes[k].pos[1]), fminf(lo.z, d.nodes[k].pos[2]));
+        hi = sb::v3(fmaxf(hi.x, d.nodes[k].pos[0]), fmaxf(hi.y, d.nodes[k].pos[1]), fmaxf(hi.z, d.nodes[k].pos[2]));
+    }
+    auto rest = [&](int i) { return sb::v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]); };
+    if (d.eyeCam >= 0) {
+        const sb::CamDef& C = d.cams[d.eyeCam];
+        sb::V3 a = rest(C.n[0]), e1 = rest(C.n[1]) - a, e2 = rest(C.n[2]) - a, cr = sb::cross(e1, e2);
+        float l = sb::len(cr);
+        sb::V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : sb::v3(0, 0, 0), eye = a + e1 * C.c[0] + e2 * C.c[1] + e3 * C.c[2];
+        printf("%s: the driver's eye at %.2f %.2f %.2f (CAM1 rest %.2f %.2f %.2f), fov %.0f\n", d.name, eye.x, eye.y, eye.z, C.pos[0], C.pos[1], C.pos[2], C.fov);
+        CHECK(sb::len(eye - sb::v3(C.pos[0], C.pos[1], C.pos[2])) < 0.01f && eye.x > lo.x && eye.x < hi.x && eye.z > lo.z && eye.z < hi.z &&
+                  eye.y > (lo.y + hi.y) * 0.5f && eye.y < hi.y + 0.2f,
+              "%s: CAM1 puts the driver's eye inside the car, above its middle", d.name);
+    }
+    if (d.ao) {
+        // each render vertex at rest, from its nodes as the renderer bends it (body vertices only)
+        double sum = 0, roof = 0, cabin = 0;
+        int nRoof = 0, nCabin = 0, nBody = 0;
+        for (int v = 0; v < d.nVert; ++v) {
+            const sb::MeshVert& mv = d.verts[v];
+            if (mv.n[0] >= d.nNodes || mv.n[1] >= d.nNodes || mv.n[2] >= d.nNodes) continue;  // a wheel's
+            sb::V3 a = rest(mv.n[0]), e1 = rest(mv.n[1]) - a, e2 = rest(mv.n[2]) - a, cr = sb::cross(e1, e2);
+            float l = sb::len(cr);
+            sb::V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : sb::v3(0, 0, 0), p = a + e1 * mv.c[0] + e2 * mv.c[1] + e3 * mv.c[2];
+            const float ao = d.ao[v] / 255.0f;
+            sum += ao;
+            ++nBody;
+            const float fx = (p.x - lo.x) / (hi.x - lo.x), fy = (p.y - lo.y) / (hi.y - lo.y), fz = (p.z - lo.z) / (hi.z - lo.z);
+            if (fy > 0.93f) { roof += ao; ++nRoof; }
+            if (fx > 0.3f && fx < 0.7f && fy > 0.35f && fy < 0.6f && fz > 0.35f && fz < 0.65f) { cabin += ao; ++nCabin; }
+        }
+        const float mean = nBody ? (float)(sum / nBody) : 0, mr = nRoof ? (float)(roof / nRoof) : 0, mc = nCabin ? (float)(cabin / nCabin) : 1;
+        printf("%s: LOK1 ambient occlusion: %d vertices, body mean %.2f, its top %.2f (%d), the cabin's middle %.2f (%d)\n", d.name, d.nVert, mean, mr, nRoof,
+               mc, nCabin);
+        CHECK(mean > 0.15f && mean < 0.95f && nRoof > 20 && nCabin > 20 && mr > mc + 0.15f, "%s: LOK1: the top of the car open, the cabin's middle shaded (%.2f > %.2f)",
+              d.name, mr, mc);
+    }
+    if (d.matDetail) {
+        int with = 0;
+        for (int m = 0; m < d.nMat; ++m) with += d.matDetail[m] >= 0;
+        int bad = 0;
+        for (int t = 0; t < d.nDetail; ++t) bad += d.detail[t].format != (int)sb::kEtc2Rgba || d.detail[t].w < 4 || !d.detail[t].data[0];
+        printf("%s: LOK1 detail maps: %d textures for %d of %d materials\n", d.name, d.nDetail, with, d.nMat);
+        CHECK(d.nDetail > 0 && with >= d.nDetail && bad == 0, "%s: LOK1: the detail maps read back (%d, %d bad)", d.name, d.nDetail, bad);
+    }
+}
 
 // v93: the repair's place on a BeamNG map (softbody_glue.h findPlace: bmsb::blocked and sb::placeTries).
 // The car crashes into the synthetic map's wall (x 44..56 at z -20); a new car where the wreck's centre

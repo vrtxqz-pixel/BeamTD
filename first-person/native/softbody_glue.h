@@ -2110,6 +2110,7 @@ inline void drawCars(bool forward, const float* vp, const float* stable, const f
         return;
     }
     sbgl::Frame f;
+    sbgl::gInsideSlot = gChaseMode == 3 && hasEye() ? gSbDrive : -1;  // v93: the inside view's car
     if (!sbgl::begin(f, forward, vp, stable, old, light, gSwaps)) return;
     for (int i = 0; i < kMaxCars; ++i)
         if (gCars[i].used && gDefOk[gCars[i].cat])
