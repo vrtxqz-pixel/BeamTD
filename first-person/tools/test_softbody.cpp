@@ -25,6 +25,7 @@ static void testPole(const sb::Def& d);
 static void testSnag(const sb::Def& d);
 static void testLook(const sb::Def& d);
 static void testProps(const sb::Def& d);
+static void testWet(const sb::Def& d);
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -1049,6 +1050,7 @@ static void testReal(const char* path, const char* ppm) {
     testSnag(d);
     testLook(d);
     testProps(d);
+    testWet(d);
     sb::defFree(d);
 }
 
@@ -1489,6 +1491,77 @@ static void testProps(const sb::Def& d) {
     printf("%s: the speedometer's needle tip at 0 km/h %.3f %.3f, at %.0f km/h %.3f %.3f, at 100 km/h %.3f %.3f (x left -, y up)\n", d.name, t0.x, t0.y,
            -S.offset * 3.6f, tm.x, tm.y, tf.x, tf.y);
     CHECK(t0.y < tm.y && tf.x > t0.x, "%s: the speedometer's needle rises from a standstill and sweeps right with the speed", d.name);
+}
+
+// v95: wet ground (native/weather.h wx::grip on the tyres): braking from 60 km/h stops farther on wet ground and
+// farther still through standing water, dry ground as before; the puddles' share of flat ground; the steering
+// wheel as drawn (Car::wheelShown) turning at a driver's pace while the front wheels follow the steering at once.
+static float brakeRun(const sb::Def& d, TestWorld& tw, float kmh, float wet, float puddles, float startX) {
+    sb::Car k;
+    initCar(k, d, sb::v3(startX, 0.05f, -12), 0);
+    tw.w.wet = tw.w.puddles = 0;
+    run(k, tw.w, 3);
+    const float v = kmh / 3.6f;
+    for (int i = 0; i < k.n; ++i) k.vz[i] -= v;
+    for (int i = 0; i < d.nWheels; ++i) k.wOmega[i] = k.wSign[i] * v / d.wheels[i].radius;
+    k.handbrake = false;
+    k.brake = 1;
+    tw.w.wet = wet, tw.w.puddles = puddles;
+    const float z0 = k.origin.z;
+    run(k, tw.w, 7);
+    tw.w.wet = tw.w.puddles = 0;
+    const float dist = z0 - k.origin.z;
+    sb::carFree(k);
+    return dist;
+}
+static void testWet(const sb::Def& d) {
+    // the numbers
+    CHECK(fabsf(wx::grip(1, 0, 0, 0, 1, 50) - 0.78f) < 1e-5f && wx::grip(0, 1, 0, 0, 1, 50) == 1.0f, "wet ground grips 78 %% of dry, dry ground 100 %%");
+    float worst = 1, share1 = 0, share03 = 0;
+    for (int z = 0; z < 400; ++z)
+        for (int x = 0; x < 400; ++x) {
+            const float px = -2000.0f + x * 0.5f, pz = 1000.0f + z * 0.5f;
+            const float m = wx::puddle(px, pz, 1.0f);
+            share1 += m > 0.5f;
+            share03 += wx::puddle(px, pz, 0.3f) > 0.5f;
+            if (m > 0.99f) worst = fminf(worst, wx::grip(1, 1, px, pz, 1, 90) / 0.78f);
+        }
+    share1 /= 160000, share03 /= 160000;
+    printf("%s: puddles cover %.1f %% of flat ground at full rain, %.1f %% at 30 %%; grip in one at 90 km/h %.0f %% of wet\n", d.name,
+           100 * share1, 100 * share03, 100 * worst);
+    CHECK(share1 > 0.12f && share1 < 0.4f && share03 > 0.005f && share03 < share1, "puddles: some of the flat ground, more in heavier rain (%.3f, %.3f)", share1, share03);
+    CHECK(fabsf(worst - 0.25f) < 0.01f, "standing water at 90 km/h: a quarter of wet grip (aquaplaning): %.3f", worst);
+    // braking from 60 km/h on flat ground (no wall within 100 m); the puddle run where the puddles lie thickest
+    TestWorld tw;
+    tw.build(-120);
+    float bestX = 0, bestCover = -1;
+    for (int k = -60; k <= 60; ++k) {
+        float cover = 0;
+        for (int s = 0; s < 60; ++s) cover += wx::puddle(k * 0.1f, -12.0f - s * 0.5f, 1.0f);
+        if (cover > bestCover) bestCover = cover, bestX = k * 0.1f;
+    }
+    const float dry = brakeRun(d, tw, 60, 0, 0, bestX), wet = brakeRun(d, tw, 60, 1, 0, bestX), pud = brakeRun(d, tw, 60, 1, 1, bestX);
+    printf("%s: braking from 60 km/h stops in %.1f m dry, %.1f m wet, %.1f m through puddles (%.0f %% of its path under water)\n", d.name, dry, wet, pud,
+           100 * bestCover / 60);
+    CHECK(dry > 5 && dry < 40, "%s: braking from 60 km/h on dry ground stops in %.1f m", d.name, dry);
+    CHECK(wet > dry * 1.08f, "%s: wet ground stops it farther: %.1f m against %.1f dry", d.name, wet, dry);
+    CHECK(pud > wet * 1.03f, "%s: standing water farther still: %.1f m against %.1f wet", d.name, pud, wet);
+    // the steering wheel: the front wheels at full lock within a quarter of a second, the wheel drawn turning to it
+    sb::Car c;
+    initCar(c, d, sb::v3(0, 0.05f, -12), 0);
+    run(c, tw.w, 1);
+    c.handbrake = false;
+    c.steer = 1;
+    run(c, tw.w, 0.3f);
+    const float at03 = c.wheelShown * d.steerLock, state03 = c.steerState;
+    run(c, tw.w, 1.5f);
+    const float at18 = c.wheelShown * d.steerLock;
+    printf("%s: steering at full lock: the front wheels at %.2f of lock after 0.3 s; the wheel drawn at %.0f deg then, %.0f deg after 1.8 s (lock %.0f)\n",
+           d.name, state03, at03, at18, d.steerLock);
+    CHECK(state03 > 0.95f, "%s: the front wheels reach full lock in 0.3 s as before (%.2f)", d.name, state03);
+    CHECK(at03 <= sb::kWheelTurn * 0.37f + 1.0f, "%s: the wheel drawn turns at most %.0f deg a second (%.0f deg after 0.3 s)", d.name, sb::kWheelTurn, at03);
+    CHECK(fabsf(at18 - c.steerState * d.steerLock) < 1.0f, "%s: and reaches the lock the front wheels hold (%.0f deg of %.0f)", d.name, at18, c.steerState * d.steerLock);
+    sb::carFree(c);
 }
 
 static void testLook(const sb::Def& d) {

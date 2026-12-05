@@ -39,6 +39,7 @@ struct Settings {
     float heading = 0;    // degrees: the compass direction of the noon sun (0 = +Z, 90 = +X)
     float height = 55;    // degrees: the sun's height at noon
     float bright = 1;     // the scene's brightness (exposure target), 1 = the engine's own
+    float overcast = 0;   // v95: the weather's grey sky, 0..1 (weather.h)
 };
 
 // The atmosphere (metres): the same numbers as skyGlsl().
@@ -158,7 +159,28 @@ struct State {
     float stars;           // star brightness
     float moonI;           // the moon's scattering intensity (0 by day: it is below the horizon)
     V3 nightSky;           // the sky's floor at night (airglow)
+    V3 cloud;              // v95: the overcast's radiance overhead (overcastState)
+    float overcast;        // v95: 0 clear .. 1 a grey sky
 };
+
+inline float lum(V3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+// v95: the weather's grey sky (o 0..1): the sun mostly hidden and its light spread into the sky's; a cloud deck
+// over everything, brightest overhead (the CIE overcast sky, (1 + 2 sin elevation) / 3), on average as bright
+// as the sky light it gives; grey fog as its horizon; no god rays. sky() blends the cloud over the discs and
+// stars.
+inline void overcastState(float o, State* st) {
+    o = clampf(o, 0.0f, 1.0f);
+    st->overcast = o;
+    st->cloud = v3(0, 0, 0);
+    if (o <= 0) return;
+    const V3 grey = v3(0.94f, 0.97f, 1.0f);
+    const float skyL = lum(st->ambient) + 0.3f * lum(st->lightColor) * fmaxf(st->light.y, 0.0f);
+    st->ambient = st->ambient * (1 - o) + grey * (skyL * o);
+    st->lightColor = st->lightColor * (1 - 0.8f * o);
+    st->cloud = grey * (1.5f * skyL);
+    st->fog = st->fog * (1 - o) + grey * (0.6f * skyL * o);
+    st->fogScale *= 1 - 0.8f * o;
+}
 
 // The height of the sun's path for hour angle h: Sun height by day, at least kNightDepth by night.
 inline float pathHeight(float height, float h) {
@@ -208,6 +230,7 @@ inline V3 sky(const State& st, V3 d) {
         c = c + st.moonDisc * (smooth(1 - kMoonDisc, 1 - kMoonDisc * 0.7f, cm) * vis);
         if (st.stars > 0) c = c + v3(0.8f, 0.85f, 1.0f) * (st.stars * star(d) * smooth(0.0f, 0.15f, d.y));
     }
+    if (st.overcast > 0) c = c * (1 - st.overcast) + st.cloud * ((1 + 2 * fmaxf(d.y, 0.0f)) / 3 * st.overcast);  // v95
     if (d.y < 0) {
         V3 ground = (st.lightColor * fmaxf(st.light.y, 0.0f) + st.ambient) * 0.18f;
         float f = smooth(0.0f, -0.08f, d.y);
@@ -279,6 +302,7 @@ inline void compute(const Settings& s, State* st) {
     st->expMin = 1.0f;
     st->expMax = (5.0f - st->night) * fmaxf(1.0f, s.bright);  // the Brightness slider lifts night too
     st->fogScale = 1.0f - 0.5f * smooth(0.5f, 0.05f, st->sunUp) - 0.3f * st->night;
+    overcastState(s.overcast, st);  // v95: the weather
 }
 
 // Settings for the level's own sun: the heading it shines from and the hour it stands at, so the
@@ -315,6 +339,7 @@ precision highp int;
 uniform int uFace;
 uniform float uSize, uStars, uMoonI;
 uniform vec3 uSun, uMoon, uSunDisc, uMoonDisc, uNightSky, uLight, uLightColor, uAmbient;
+uniform vec4 uCloud;  // v95: the overcast overhead (rgb), its amount
 out vec4 oColor;
 const float kPlanet = 6371e3, kAtmos = 6471e3, kEye = 2.0, kHR = 8000.0, kHM = 1200.0, kG = 0.76;
 const vec3 kBetaR = vec3(5.8e-6, 13.5e-6, 33.1e-6);
@@ -399,6 +424,7 @@ void main() {
         c += uMoonDisc * (smoothstep(1.0 - kMoonDisc, 1.0 - kMoonDisc * 0.7, dot(d, uMoon)) * vis);
         if (uStars > 0.0) c += vec3(0.8, 0.85, 1.0) * (uStars * star(d) * smoothstep(0.0, 0.15, d.y));
     }
+    if (uCloud.a > 0.0) c = mix(c, uCloud.rgb * ((1.0 + 2.0 * max(d.y, 0.0)) / 3.0), uCloud.a);  // v95
     if (d.y < 0.0) {
         vec3 ground = (uLightColor * max(uLight.y, 0.0) + uAmbient) * 0.18;
         c = mix(c, ground, smoothstep(0.0, -0.08, d.y));

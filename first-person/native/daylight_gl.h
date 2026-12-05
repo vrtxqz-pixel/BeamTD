@@ -18,7 +18,7 @@ const int kCpuSize = 32;
 struct Gl {
     GLuint prog, vao, fbo, tex;
     int size, levels;
-    GLint uFace, uSize, uStars, uMoonI, uSun, uMoon, uSunDisc, uMoonDisc, uNightSky, uLight, uLightColor, uAmbient;
+    GLint uFace, uSize, uStars, uMoonI, uSun, uMoon, uSunDisc, uMoonDisc, uNightSky, uLight, uLightColor, uAmbient, uCloud;
     bool cpu;        // the CPU fills tex
     bool gpuFailed;  // the shader or the framebuffer failed once: the CPU from then on
     int renders;
@@ -156,9 +156,9 @@ inline bool initGpu(int size) {
     if (f) glDeleteShader(f);
     if (!p) return false;
     gGl.prog = p;
-    const char* names[] = {"uFace", "uSize", "uStars", "uMoonI", "uSun", "uMoon", "uSunDisc", "uMoonDisc", "uNightSky", "uLight", "uLightColor", "uAmbient"};
-    GLint* locs[] = {&gGl.uFace, &gGl.uSize, &gGl.uStars, &gGl.uMoonI, &gGl.uSun, &gGl.uMoon, &gGl.uSunDisc, &gGl.uMoonDisc, &gGl.uNightSky, &gGl.uLight, &gGl.uLightColor, &gGl.uAmbient};
-    for (int i = 0; i < 12; ++i) *locs[i] = glGetUniformLocation(p, names[i]);
+    const char* names[] = {"uFace", "uSize", "uStars", "uMoonI", "uSun", "uMoon", "uSunDisc", "uMoonDisc", "uNightSky", "uLight", "uLightColor", "uAmbient", "uCloud"};
+    GLint* locs[] = {&gGl.uFace, &gGl.uSize, &gGl.uStars, &gGl.uMoonI, &gGl.uSun, &gGl.uMoon, &gGl.uSunDisc, &gGl.uMoonDisc, &gGl.uNightSky, &gGl.uLight, &gGl.uLightColor, &gGl.uAmbient, &gGl.uCloud};
+    for (int i = 0; i < 13; ++i) *locs[i] = glGetUniformLocation(p, names[i]);
     Saved s;
     s.save();
     glGenVertexArrays(1, &gGl.vao);
@@ -227,6 +227,7 @@ inline void renderGpu(const dl::State& st) {
     vec(gGl.uLight, st.light);
     vec(gGl.uLightColor, st.lightColor);
     vec(gGl.uAmbient, st.ambient);
+    glUniform4f(gGl.uCloud, st.cloud.x, st.cloud.y, st.cloud.z, st.overcast);  // v95
     for (int f = 0; f < 6; ++f) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, gGl.tex, 0);
         glUniform1i(gGl.uFace, f);

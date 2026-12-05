@@ -1854,6 +1854,7 @@ void warmSounds() {
 }
 
 void drawFlares();  // v91: the lit lamps' flares (native/flare_gl.h, defined after daylight_glue.h)
+void drawRain();    // v95: the rain's streaks, splashes and drops on the lens (native/rain_gl.h)
 void h_uiBeginFrame(void* ui, int w, int h) {
     gUiPtr = ui;
     // The first call of a frame comes straight after the scene, before any UI.
@@ -1895,6 +1896,7 @@ void h_uiBeginFrame(void* ui, int w, int h) {
             }
         }
         // the lit lamps' glare over the finished frame, under the held weapon and the HUD
+        drawRain();
         drawFlares();
         drawWeapon(gAnim, &view, tracers, n, props, np);
         // Hurt and death: over the 3D frame and the held weapon, under the HUD.
@@ -2570,6 +2572,8 @@ unsigned h_swap(void* display, void* surface) {
 typedef long (*VoxelRenderFn)(void* r, const void* cam, int w, int h, float fov, unsigned a, const float* b,
                               unsigned c, float d, const void* m0, const void* m1, const void* cull);
 VoxelRenderFn o_voxelRender;
+void rainBeforeWorld(void* r, const void* m0);                     // v95: native/rain_gl.h, further down
+void rainAfterWorld(const void* cam, int w, int h, float fov);
 // v92: the viewport the engine's tonemap pass put the 3D picture on the screen with (h_glDrawArrays), and the
 // frame: the flares are drawn through it, whatever viewport the UI starts with (on the phone the flares sat
 // about 9 % nearer the screen's middle than the lamps, a centred 0.905 scale the desktop never showed)
@@ -2580,6 +2584,7 @@ long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a
     double t0 = nowSec();
     gpuT::mark(gpuT::SHADOWMAPS);
     gpuT::finishSwitch(gpuT::kOursShadow);
+    rainBeforeWorld(r, m0);  // v95: the rain's cover map, the wet voxels
     smapg::frame(cam, w, h, fov, m0);  // the sun's shadow maps first: before anything of this frame's G-buffer
     gPerf.addMs(Perf::SHADOWMAPS, t0);
     t0 = nowSec();
@@ -2590,6 +2595,7 @@ long h_voxelRender(void* r, const void* cam, int w, int h, float fov, unsigned a
     bmapg::drawDeferred(cam, w, h, fov, m0, m1);  // a BeamNG map into the G-buffer, lit with the world
     gpuT::finishSwitch(gpuT::kOursCars);
     sbg::drawDeferred(cam, w, h, fov, m0, m1);  // soft-body cars into the G-buffer, lit with the world
+    rainAfterWorld(cam, w, h, fov);  // v95: the frame's depth and camera, for the rain
     gpuT::finishSwitch(0);
     gpuT::mark(gpuT::AFTER);
     gPerf.addMs(Perf::WORLD_DRAW, t0);
@@ -3561,6 +3567,7 @@ inline void frame(const void* cam, int w, int h, float fov, const void* stable) 
         const Mat4Ret vp = h_viewProj(cam, w, h, fov);
         smgl::setAo(bmapg::g.active, vp.m);
         smgl::setSsr(bmapg::g.active && smgl::gSsrWanted, vp.m);  // v94: reflections on BeamNG maps
+        sbgl::gSsrSeen = smgl::gSsrOn;  // v95: the cars' paint reflects the road then
     }
     bmgl::gShadowStats = bmgl::ShadowStats{0, 0, 0};
     sbgl::gDepthDrawn = 0;
@@ -3646,9 +3653,80 @@ int lua_FpShadowMapInfo(lua_State* L) {
 }
 #include "daylight_glue.h"
 #include "flare_gl.h"
+#include "rain_gl.h"
 // v91: the lit lamps' flares over the finished frame (h_uiBeginFrame, before the held weapon), fainter by
 // day as the engine's environment says
 void drawFlares() { flgl::draw(gSwaps, sky::env(), gFinalSwap == gSwaps ? gFinalVp : nullptr); }
+
+// ---- rain (v95: native/weather.h, native/rain_gl.h): Pause > Sky's Rain and Fog ----------------------------
+// The cover map's casters: the map and the cars as the shadow maps draw them (things under 25 cm left out)
+inline void rainCasters(const float* vp, const float* eye) {
+    pthread_mutex_lock(&bmapg::gLock);
+    if (bmapg::g.active) bmgl::drawShadow(bmapg::g.map, vp, eye, 0.25f, 3);
+    pthread_mutex_unlock(&bmapg::gLock);
+    sbg::drawShadowCasters(vp);
+}
+// The lens stays dry inside the car (the inside view) and under the map's roofs (a ray up, 4 times a second)
+inline bool rainEyeCovered(const float* eye) {
+    if (gChaseMode == 3 && sbg::hasEye()) return true;
+    static double at = -1;
+    static bool covered;
+    const double now = nowSec();
+    if (now - at < 0.25) return covered;
+    at = now;
+    pthread_mutex_lock(&bmapg::gLock);
+    covered = bmapg::g.active && bmapg::ray(Vec3{eye[0], eye[1] + 0.3f, eye[2]}, Vec3{0, 1, 0}, 40.0f) < 40.0f;
+    pthread_mutex_unlock(&bmapg::gLock);
+    return covered;
+}
+void rainBeforeWorld(void* r, const void* m0) {
+    wx::g.map = bmapg::g.active;
+    rngl::step(sky::gLoads);
+    rngl::gEyeCovered = rainEyeCovered;
+    rngl::cover((const float*)m0, rainCasters);
+    rngl::voxelWet(r, sky::env());
+}
+void rainAfterWorld(const void* cam, int w, int h, float fov) {
+    const Mat4Ret sv = h_viewProjStable(cam, w, h, fov);
+    rngl::capture(sv.m, gSwaps);
+}
+void drawRain() {
+    gpuT::finishSwitch(gpuT::kOursRain);
+    rngl::draw(gSwaps, sky::env(), gFinalSwap == gSwaps ? gFinalVp : nullptr);
+    gpuT::finishSwitch(0);
+}
+// The harness: "rain set <rain %> <fog %> [now]" (now: the ground as wet as that rain makes it at once; held
+// while the HUD's own setting stays as it was), "rain drops <n>" (n drops on the lens at once), "rain stat".
+const char* rainCommand(const char* cmd) {
+    static char out[512];
+    float r = 0, f = 0;
+    if (sscanf(cmd, "set %f %f", &r, &f) == 2) {
+        wx::g.rain = wx::clampf(r / 100.0f, 0, 1);
+        wx::g.fog = wx::clampf(f / 100.0f, 0, 1);
+        if (strstr(cmd, "now")) wx::step(wx::g, 0, true);
+        snprintf(out, sizeof out, "rain %.2f fog %.2f wet %.2f puddles %.2f", wx::g.rain, wx::g.fog, wx::g.wet, wx::g.puddles);
+    } else if (sscanf(cmd, "drops %f", &r) == 1) {
+        for (int i = 0; i < (int)r && rngl::gNDrops < rngl::kMaxDrops; ++i) {
+            rngl::Drop d;
+            const float s = rngl::drnd();
+            d.r = 0.006f + 0.018f * s * s;
+            d.x = rngl::drnd(), d.y = 0.05f + 0.95f * rngl::drnd();
+            d.age = 0.1f, d.life = 30.0f, d.slide = 0;
+            rngl::gDrops[rngl::gNDrops++] = d;
+        }
+        snprintf(out, sizeof out, "drops %d", rngl::gNDrops);
+    } else if (!strcmp(cmd, "stat")) {
+        const wx::State& s = wx::g;
+        snprintf(out, sizeof out,
+                 "rain %.2f fog %.2f wet %.2f puddles %.2f overcast %.2f fogamt %.2f cap %.0f cover %d renders %d %.2f ms at %.1f %.1f top %.1f "
+                 "streaks %d drops %d drawn %d why %d voxwet %d sky %d",
+                 s.rain, s.fog, s.wet, s.puddles, s.overcast, s.fogAmt, s.drawCap, s.coverOn ? 1 : 0, rngl::gCoverRenders, rngl::gCoverMs, s.cover[0],
+                 s.cover[1], s.cover[3], rngl::gStreaks, rngl::gNDrops, rngl::gDropsDrawn, rngl::gWhy, rngl::gVoxWrote ? 1 : 0, sky::gOn ? 1 : 0);
+    } else {
+        snprintf(out, sizeof out, "rain: set <rain %%> <fog %%> [now] | drops <n> | stat");
+    }
+    return out;
+}
 // The FPS overlay (v92): the flares drawn last frame, the viewport they went through (the 3D picture's, as the
 // engine's tonemap pass drew it) and the UI's, which differ on a phone that draws the picture elsewhere.
 int lua_FpFlareInfo(lua_State* L) {
@@ -3681,6 +3759,7 @@ void* h_createCtx(void* dpy, void* cfg, void* share, const int* attr) {
     sbgl::forget();
     clgl::lost();
     flgl::forget();
+    rngl::forget();
     bmgl::forgetGl();
     smgl::forget();
     dlgl::forget();
@@ -3734,6 +3813,7 @@ void modWeather(float snow, const char* id);  // FpModWeather, further down
 // "modplay [id]" for the map the menu is about to start (as FpModWeather), anything else for the mods.
 extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const char* cmd) {
     if (!strncmp(cmd, "sky ", 4)) return sky::debugCommand(cmd + 4);
+    if (!strncmp(cmd, "rain ", 5)) return rainCommand(cmd + 5);  // v95: the weather (native/rain_gl.h)
     if (!strcmp(cmd, "carlight")) {  // the cars' lamp light pass (native/carlight_gl.h): lights drawn last frame, why not
         static char out[96];
         snprintf(out, sizeof out, "carlight drawn %d why %d program %d", clgl::gDrawn, clgl::gWhy, clgl::gOk ? 1 : 0);
@@ -3799,7 +3879,7 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
             for (int i = 0; i < n && i < 14 && at < (int)sizeof out - 80; ++i) {
                 at += snprintf(out + at, sizeof out - at, " | %u %.2f ms", t[i].p, t[i].ms / fr);
                 if (t[i].p >= gpuT::kOursShadow)
-                    at += snprintf(out + at, sizeof out - at, " %s", t[i].p == gpuT::kOursShadow ? "ours:shadowmaps" : t[i].p == gpuT::kOursMap ? "ours:map" : "ours:cars");
+                    at += snprintf(out + at, sizeof out - at, " %s", t[i].p == gpuT::kOursShadow ? "ours:shadowmaps" : t[i].p == gpuT::kOursMap ? "ours:map" : t[i].p == gpuT::kOursRain ? "ours:rain" : "ours:cars");
                 for (const char* u : kNames)
                     if (t[i].p < gpuT::kOursShadow && at < (int)sizeof out - 24 && glIsProgram(t[i].p) && glGetUniformLocation(t[i].p, u) >= 0)
                         at += snprintf(out + at, sizeof out - at, " %s", u);
@@ -4583,6 +4663,7 @@ void h_gameApiBind(lua_State* L, void* app) {
     reg(L, "FpShadowMapInfo", lua_FpShadowMapInfo);
     reg(L, "FpFlareInfo", lua_FpFlareInfo);
     reg(L, "FpSetSky", lua_FpSetSky);
+    reg(L, "FpSetWeather", lua_FpSetWeather);
     reg(L, "FpSky", lua_FpSky);
     reg(L, "FpMapView", bmapg::luaGet);
     reg(L, "FpSetMapView", bmapg::luaSet);

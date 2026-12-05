@@ -43,6 +43,8 @@ struct Prog {
     GLint ambient, lightColor, lightDir, exposure, invGamma, lumaScale;
     // terrain
     GLint chunk, skirt, height, layer, diff, det, arrays, ter, h, matA, matC, eye, holes;
+    // v95: the rain (weather.h)
+    GLint wet, coverXf, coverZ, cover;
 };
 struct Gpu {
     const bmap::Map* map;
@@ -94,6 +96,7 @@ uniform mat4 uVp, uStableVp, uOldStableVp;
 out vec3 vNormal;
 out vec2 vUv;
 out vec4 vCur, vOld;
+out vec3 vWorld;  // v95: the rain's wet ground (weather.h wxWet)
 void main() {
     vec4 l = vec4(aPos, 1.0);
     vec3 p = vec3(dot(aR0, l), dot(aR1, l), dot(aR2, l));
@@ -102,6 +105,7 @@ void main() {
     vec3 c0 = cross(a1, a2), c1 = cross(a2, a0), c2 = cross(a0, a1);
     vNormal = (c0 * aNrm.x + c1 * aNrm.y + c2 * aNrm.z) * sign(dot(a0, c0));
     vUv = aUv;
+    vWorld = p;
     vCur = uStableVp * vec4(p, 1.0);
     vOld = uOldStableVp * vec4(p, 1.0);
     gl_Position = uVp * vec4(p, 1.0);
@@ -114,6 +118,8 @@ void main() {
 in vec3 vNormal;
 in vec2 vUv;
 in vec4 vCur, vOld;
+in vec3 vWorld;
+uniform vec3 uEye;
 uniform sampler2D uTex;
 uniform int uHasTex, uFlags, uFrame;
 uniform vec4 uColour, uBase;
@@ -216,6 +222,7 @@ void main() {
     vec4 mat;
     float alpha;
     surface(albedo, mat, n, alpha);
+    wxWet(vWorld, albedo, mat, n);  // v95: rain on it (weather.h)
     if (alpha < 1.0) {
         vec2 p = gl_FragCoord.xy + float(uDither % 64) * vec2(5.588238);
         if (fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) >= alpha) discard;
@@ -251,9 +258,9 @@ void main() {
 )"
 
 #define BM_HEAD "#version 300 es\nprecision highp float;\nprecision highp int;\n"
-const char* kMeshFsDef = BM_HEAD BM_MESH_GLSL BM_DEFERRED_MAIN;
+const char* kMeshFsDef = BM_HEAD BM_MESH_GLSL WX_GLSL BM_DEFERRED_MAIN;
 const char* kMeshFsFwd = BM_HEAD BM_MESH_GLSL BM_FORWARD_MAIN;
-const char* kTerFsDef = BM_HEAD BM_TER_GLSL BM_DEFERRED_MAIN;
+const char* kTerFsDef = BM_HEAD BM_TER_GLSL WX_GLSL BM_DEFERRED_MAIN;
 const char* kTerFsFwd = BM_HEAD BM_TER_GLSL BM_FORWARD_MAIN;
 
 inline GLuint compile(GLenum type, const char* src) {
@@ -302,6 +309,7 @@ inline bool link(Prog& pr, const char* vs, const char* fs) {
     pr.chunk = u("uChunk"); pr.skirt = u("uSkirt"); pr.height = u("uHeight"); pr.layer = u("uLayer");
     pr.diff = u("uDiff"); pr.det = u("uDet"); pr.arrays = u("uArrays"); pr.ter = u("uTer"); pr.h = u("uH");
     pr.matA = u("uMatA"); pr.matC = u("uMatC"); pr.eye = u("uEye"); pr.holes = u("uHoles");
+    pr.wet = u("uWet"); pr.coverXf = u("uCoverXf"); pr.coverZ = u("uCoverZ"); pr.cover = u("uCover");
     return true;
 }
 inline bool programs(bool forward) {
@@ -716,6 +724,20 @@ inline void setMatrices(const Prog& pr, const float* vp, const float* stable, co
     glUniformMatrix4fv(pr.oldStableVp, 1, GL_FALSE, old);
     glUniform1i(pr.frame, (GLint)(frame & 0x7fffffff));
 }
+// v95: the rain on the map (weather.h): wet ground and puddles, the cover map on unit 6 (rain_gl.h)
+inline void setWet(const Prog& pr, const float* eye) {
+    if (pr.wet < 0) return;
+    const wx::State& s = wx::g;
+    const bool cover = s.coverOn && s.coverTex && glIsTexture(s.coverTex);
+    glUniform4f(pr.wet, s.wet, s.puddles, (float)s.time, s.rain);
+    glUniform4f(pr.coverXf, s.cover[0], s.cover[1], s.cover[2], s.cover[3]);
+    glUniform2f(pr.coverZ, s.coverRange, cover ? 1.0f : 0.0f);
+    glUniform1i(pr.cover, 6);
+    glUniform3fv(pr.eye, 1, eye);
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, cover ? s.coverTex : 0);
+    glActiveTexture(GL_TEXTURE0);
+}
 
 // The detail level a terrain chunk d metres from the eye is drawn at: every 2^L-th height, halving its
 // detail at lod0 x 2, x 4, ... metres. The view and the shadow maps both draw this one: a coarser
@@ -759,6 +781,7 @@ inline void drawTerrain(Gpu& g, const bmap::Map& m, const Prog& pr, const Frustu
             const float* y = g.chunkY + 2 * (cz * g.chunks + cx);
             float lo[3] = {t.org[0] + cx * span, y[0] - 50.0f, t.org[2] + cz * span}, hi[3] = {lo[0] + span, y[1], lo[2] + span};
             if (!boxIn(fr, lo, hi)) continue;
+            if (wx::g.drawCap > 0 && boxDist(eye, lo, hi) > wx::g.drawCap) continue;  // v95: hidden in the fog
             const int L = terLevel(boxDist(eye, lo, hi), lod0);
             glUniform2i(pr.chunk, cx * kChunk, cz * kChunk);
             glUniform1f(pr.skirt, (float)(1 << L) * t.sq + 0.5f);
@@ -776,7 +799,7 @@ inline int gather(Gpu& g, const bmap::Map& m, const Frustum& fr, const float* ey
     const int nb = 2 * (int)m.nMesh;
     memset(g.count, 0, sizeof(int) * (size_t)nb);
     int n = 0;
-    const float far2 = gView.drawDist;
+    const float far2 = wx::g.drawCap > 0 ? fminf(gView.drawDist, wx::g.drawCap) : gView.drawDist;  // v95: nothing past the fog that hides it
     auto one = [&](uint32_t i) {
         const bmap::Inst& in = m.inst[i];
         if (!boxIn(fr, in.lo, in.hi)) return;
@@ -864,8 +887,8 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
     if (g.failed || !programs(forward)) return;
     sbgl::Saved saved;
     saved.save();
-    GLint extraTex[4][2];
-    for (int u = 2; u < 6; ++u) {
+    GLint extraTex[5][2];  // units 2-6 (6: the rain's cover map, v95)
+    for (int u = 2; u < 7; ++u) {
         glActiveTexture(GL_TEXTURE0 + u);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &extraTex[u - 2][0]);
         glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &extraTex[u - 2][1]);
@@ -873,7 +896,7 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
     GLint unpackAlign = 4;
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlign);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    for (int u = 0; u < 6; ++u) glBindSampler(u, 0);
+    for (int u = 0; u < 7; ++u) glBindSampler(u, 0);
     if (!g.ready) {
         if (g.ready || g.vao) release(g);
         glBindVertexArray(0);
@@ -909,6 +932,7 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
         if (m.ter.n && gView.terrain) {
             glUseProgram(tp.p);
             setMatrices(tp, vp, stable, old, frame);
+            if (!forward) setWet(tp, eye);
             if (forward && light) setLight(tp, light);
             drawTerrain(g, m, tp, fr, eye);
         }
@@ -922,6 +946,7 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
                 glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(float) * 12 * (size_t)n), g.rows, GL_STREAM_DRAW);
                 glUseProgram(mp.p);
                 setMatrices(mp, vp, stable, old, frame);
+                if (!forward) setWet(mp, eye);
                 if (forward && light) setLight(mp, light);
                 drawMeshes(g, m, mp, false);
                 // glass: blended over the forward target, or dithered into the G-buffer's albedo and
@@ -948,7 +973,7 @@ inline void draw(const bmap::Map& m, unsigned gen, bool forward, const float* vp
         }
         glBindVertexArray(0);
     }
-    for (int u = 2; u < 6; ++u) {
+    for (int u = 2; u < 7; ++u) {
         glActiveTexture(GL_TEXTURE0 + u);
         glBindTexture(GL_TEXTURE_2D, (GLuint)extraTex[u - 2][0]);
         glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)extraTex[u - 2][1]);

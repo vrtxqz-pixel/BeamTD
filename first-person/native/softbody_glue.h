@@ -981,6 +981,9 @@ inline void frame(void* phys, void* sc, float dt) {
             for (int k = 0; k < n; ++k) {
                 buildGrid(gGrids[idx[k]], gCars[idx[k]].car, dt);
                 bmapg::carWorld(idx[k], gCars[idx[k]].car, dt, gGrids[idx[k]].w);  // a BeamNG map's surfaces round it, or none
+                // v95: the rain on the ground (weather.h): the puddles only where the map draws them
+                gGrids[idx[k]].w.wet = wx::g.wet;
+                gGrids[idx[k]].w.puddles = bmapg::g.active ? wx::g.puddles : 0.0f;
             }
         gGridMs += (nowSec() - t0) * 1000;
         job::Group& jg = job::gGroups[job::gNGroups++];

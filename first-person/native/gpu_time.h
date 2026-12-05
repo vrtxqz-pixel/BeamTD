@@ -88,7 +88,7 @@ inline void program(GLuint p) {
 // (the desktop's software GPU draws a pass only when its picture is flushed, so its timer queries put a pass's
 // time on a later one); "gpu programs" lists the costliest. Not for the phone: glFinish stalls the frame.
 bool gFinish = false;
-const GLuint kOursShadow = 0xFFFFFF01u, kOursMap = 0xFFFFFF02u, kOursCars = 0xFFFFFF03u;  // our own draws' rows
+const GLuint kOursShadow = 0xFFFFFF01u, kOursMap = 0xFFFFFF02u, kOursCars = 0xFFFFFF03u, kOursRain = 0xFFFFFF04u;  // our own draws' rows (rain: v95)
 GLuint gProg = 0;
 double gProgAt = 0;
 struct ProgTime { GLuint p; double ms; };
