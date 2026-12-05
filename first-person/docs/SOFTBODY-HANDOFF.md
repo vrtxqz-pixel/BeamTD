@@ -1,4 +1,55 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92 and v93 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93 and v94 below)
+
+## v94: crashes, the dashboard, reflections on BeamNG maps, the GPU's rest (draft release FIRSTPERSON_BETA94, draft PR stacked on #21)
+- The user's v93 phone test: "The reflection only works in test map and the performance is terrible, sometimes i
+  get a fps spike (60 to 13 for a few seconds). The crashes are very laggy and the parts get stretched out. The
+  first person view does not have working steering wheel and the speedometer screen inside the car only light up
+  when i turn on headlights and doesnt" (cut off; screenshots in the skill ZIP's `references/v94-wip/`: car physics 53.9 ms a frame
+  with the wreck on a pole, the GPU's rest 29.5 ms there against 11.5 in the other shot).
+- Crash cost (`softbody.h`): v93's skin contacts (`mapTriContacts`) ran two passes every substep, 2-3 times the
+  rest of the physics with a wreck resting on a pole. Now a pass runs once a node of a triangle near the map could
+  have moved 4 mm since the last one (every substep from 17 km/h, every 4th at 10 km/h, at most every 8th),
+  sweeping from where the nodes were then; points and edges are box-pruned and only those that can have changed
+  sides are tested exactly; a push moves a node at most 3 cm and never across the map. From the WIP: the map
+  gather and the voxel grid cover the car's body only (`sb::bodyBounds`), so pieces left behind no longer grow
+  them. `test_softbody`, all three re-converted cars: the poles as v93 (Covet: the skin at most 7.0 cm past a pole,
+  32.8 without the contacts); the SB_SNAG probe is now a check (the contacts at most twice the physics without
+  them, no more nodes left inside the pole; Covet 9.2 against 5.5 ms over its 90 and 50 km/h runs).
+  `tools/harness/rh_pole.py` (new, in the suite): the Covet at full throttle (49 km/h) into Pepper Valley's power
+  pole (instance 25192), the gas held, then resting on it: stopped with the front crushed to the pole (its origin,
+  1 m ahead of its centre, on the pole's axis), the physics step 5.32 ms resting (worst 5.61) against 5.00 driving
+  free on the 2-vCPU sandbox, no torn triangles.
+- Stretched parts (WIP, `softbody_gl.h` tornBuild / tornUpdate): a triangle whose corners' nodes are torn apart is
+  left out of the car's own index buffer instead of stretching across the gap (test_softbody_gl: 12 triangles left
+  out with a node torn 5 m away, all back after repair).
+- The dashboard (`PRP1`: `tools/beam_jbeam.py` / `beam_convert.py`; `softbody.h` props): BeamNG's props move by
+  the electrics as its `props.lua` does: the steering wheel turns with the steering (540 degrees at full lock on the
+  Covet), the speedometer and rev counter needles move (fuel and temperatures read a warm car, full tank); the gauges' backlight, which BeamNG
+  lights with the headlights, is lit while the engine runs. A car with more than 16 props keeps the driven ones
+  first (the D-Series). Cars must be re-converted with v94's converter for this; older `.sbc` files load without
+  props. `tools/harness/rh_inside.py` (new, in the suite): the Covet's wheel at full lock, the needles moving at
+  42 km/h, the dash lit with the engine on and the lights off.
+- Reflections on BeamNG maps (`shader_fix.h` `REFL`, `shadowmap_gl.h` setSsr): the engine's reflection pass
+  traces the voxel volume, which on a BeamNG map holds only the cars, so they reflected the sky alone. With Ray
+  tracing on and a BeamNG map loaded, a shiny pixel's ray (smoothness above 0.6) that misses the volume is marched
+  against the depth buffer (14 growing steps, 4 refinements) and takes the lit picture where it lands, else the
+  cubemap as before. Screen-space: what is off screen is not reflected. `tools/harness/rh_reflect.py` (new, in
+  the suite; the rays off and on in turn, averaged): from behind, the Covet's rear window and roof reflect Grid
+  Map's wall (2.47 % of the picture changed against 0.94 % noise); Grid Map's rails reflect too; the sky does not
+  change; side-on and from the front the change is within the noise (those rays leave the screen).
+- The GPU's rest: the FPS overlay's new line splits "rest" (the time after the G-buffer) by the engine's pass:
+  sun, ambient, reflections, lamps, fog, other (`gpu_time.h`: each program classified by its uniforms).
+  `tools/harness/rh_gpucost.py` (desktop software GPU, Grid Map): the lighting passes are 4-9 ms of a 28-36 ms
+  rest; the rest is the engine's own composite, bloom, exposure, TAA and tonemap ("other"). The phone's crash rest
+  (29.5 ms, with world only 6.2) most likely came from the stretched skin: a long sheet / spike of shiny paint over
+  much of the screen is cheap to draw into the G-buffer but shaded pixel by pixel by the reflection and ambient
+  passes; v94 leaves torn triangles out. Ambient rays from pixels that cannot reach the volume now skip the trace
+  (most of a BeamNG map's screen). None of this is measured on the Adreno 740: the new overlay line will tell.
+- Tests: the full suite 401 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves classes.dex aside; v93: 372), 26 min on 2 vCPUs; new in it: rh_reflect.py, rh_inside.py, rh_pole.py; test_softbody on all three v94 cars (the Covet in the suite, the Pessima and D-Series in `logs/first-person/v94/test_softbody-v94-cars.txt`); the car harnesses now start from the chase camera (the inside view rh_inside.py left saved failed rh_drivehud's horn and camera checks on a second run). Log: `logs/first-person/v94/make-test.txt`.
+- APK: `Breakdown-zylxdev-FirstPerson-v94.apk`: 258,761,673 bytes, sha256 `f862e17c8e6d74ab55620d511ca11ebe1f910ab0ed741a6c013607d494a35384`, same certificate (7e519bac...92dccb), v1 + v2 signatures and zipalign verified; against v93 only the four native libraries, `hud.lua` and the three re-converted cars (PRP1) change; packaged like v93 (base88 APK, the v94 cars, the v88 maps); not phone-tested.
+- Next: the user's phone test (the FPS overlay, both GPU lines, in a crash into a pole and resting on it; the
+  steering wheel and gauges in the inside view by day with the lights off; reflections on Grid Map / Pepper Valley
+  with Ray tracing on). The 60-70 FPS goal on the Adreno 740 at 2400 x 1080 is not measured: no device here.
 
 ## v93: repair off walls, the inside view, thin poles, the car's look (draft release FIRSTPERSON_BETA93, draft PR stacked on #20)
 - The user's requests: "add first person view inside the car and sometimes the fix car buttons only reset car
