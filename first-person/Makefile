@@ -152,6 +152,9 @@ test: all
 	# soft-body cars' renderer (native/softbody_gl.h): G-buffer outputs, forward light, bending, GL state
 	c++ -std=c++17 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody_gl tools/test_softbody_gl.cpp -lEGL -lGLESv2
 	EGL_PLATFORM=surfaceless $(OUT)/test/test_softbody_gl
+	# the engine's barrel distortion and its inverse (v93, native/barrel.h): where the flares go when it is on
+	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_barrel tools/test_barrel.cpp
+	$(OUT)/test/test_barrel
 	# time of day (native/daylight.h, daylight_gl.h): the sun, light and sky by the hour; the shader
 	# against the model through GL's cube lookup, the CPU path, GL state
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_daylight tools/test_daylight.cpp
@@ -208,6 +211,9 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# draw distance) and on the mesh renderer, stood on, SB_CAR settling and driving on it, Pause > Map
 	# played with a finger, the map loading with its level as the menu starts it. No BMAP_MOD: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_beammap.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/assets_fp_q0 $(RH)/rh/beammap "$(BMAP_MOD)" "$(SB_CAR)"
+	# repair and recover on BMAP_MOD with SB_CAR (v93): into a wall, the new car clear of the map's triangles and
+	# driven away, recovered upright off the wall; the inside view at the driver's eye. No BMAP_MOD or SB_CAR: skipped.
+	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_repair.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/repair "$(BMAP_MOD)" "$(SB_CAR)"
 	# BMAP_BIG_MOD in the engine: a large level (Pepper Valley, Johnson Valley's desert) from its own spawn,
 	# drawn at 250 m to 2 km through the cell grid, stood on, a forest rock solid to rays through its
 	# shape (SCL1), SB_CAR driving on it, VeryLow. No BMAP_BIG_MOD: skipped.

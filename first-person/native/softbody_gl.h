@@ -144,10 +144,14 @@ void material(out vec3 albedo, out vec4 mat, out vec3 n, out float alpha) {
             // car's inside and what is behind it through the rest
             float cv = clamp(abs(dot(normalize(uEye - vWorld), n)), 0.0, 1.0);
             float F = 0.04 + 0.96 * pow(1.0 - cv, 5.0);
-            if ((uFlags & 32) != 0) {  // a lamp's lens: clear, its reflector and bulb show through
-                alpha = clamp(0.25 * c.a + 0.9 * F, 0.0, 1.0);
-                albedo *= 0.35;
-                mat = vec4(0.9, 1.0, 0.0, 0.0);
+            if ((uFlags & 32) != 0) {
+                // a lamp's glass: a coloured one (red, amber) keeps its colour and opacity; a clear one shows
+                // its reflector and bulb through it
+                float sat = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
+                float tinted = smoothstep(0.15, 0.4, sat);
+                alpha = clamp(mix(0.25 * c.a + 0.9 * F, max(c.a, F), tinted), 0.0, 1.0);
+                albedo *= mix(0.35, 1.0, tinted);
+                mat = mix(vec4(0.9, 1.0, 0.0, 0.0), kGlassMat, tinted);
             } else if (uGlassSeen < 1.0) {  // from the driver's seat: the outside, the glass only at grazing angles
                 alpha = clamp(0.5 * F, 0.0, 1.0);
                 albedo *= 0.35;
@@ -615,7 +619,10 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
             glActiveTexture(GL_TEXTURE0);
             glUniform1i(pr.hasDetail, dti >= 0 ? 1 : 0);
         }
-        const bool lens = glass && d.lampOf && d.lampOf[sm.mat] >= 0;
+        // v93: a lamp's glass (its own material, or glass whose break group shatters as a lens) is not a window
+        bool lens = glass && d.lampOf && d.lampOf[sm.mat] >= 0;
+        for (int k = 0; glass && !lens && d.dg && k < d.nDgSwitch; ++k)
+            lens = d.dgSwitch[k].mat == sm.mat && d.dgSwitch[k].group < d.nDg && d.dg[d.dgSwitch[k].group].shatter == 1;
         glUniform1i(pr.flags, (GLint)(m.flags | (glass && broken ? 16u : 0u) | (lens ? 32u : 0u)));
         glUniform4fv(pr.colour, 1, m.colour);
         if (emissive >= 0) {

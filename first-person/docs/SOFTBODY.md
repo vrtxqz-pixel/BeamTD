@@ -374,8 +374,10 @@ layout's logic.
     over what is behind it, writing its colour, material and normal (so it reflects as glass, not as the seat
     behind it; depth and motion stay the cabin's for the TAA). A window from outside is tinted: 0.3 + 0.4 x
     its opacity + 0.6 x Fresnel (Schlick, 4 % head-on) of its pixels, each 0.3 of its colour and 0.3
-    reflective, so it shows the sky without bright dots; from the driver's seat only 0.5 x Fresnel; a lamp's
-    lens (`uFlags` 32) clear (a quarter of its tint + 0.9 x Fresnel, 0.9 reflective). A broken one (its
+    reflective, so it shows the sky without bright dots; from the driver's seat only 0.5 x Fresnel. A lamp's
+    glass (`uFlags` 32: its own material, or glass whose break group shatters as a lens) keeps a coloured
+    lens's colour and opacity (red, amber: the WIP's look); a clear one shows its reflector (a quarter of
+    its tint + 0.9 x Fresnel, 0.9 reflective). A broken one (its
     damaged material, `uFlags` 16) is drawn as before so its cracks show.
   - `LOK1` (after `CAM1`, tag + size; v2): each render vertex's ambient occlusion (`beam_ao.py`: 32
     cosine-weighted rays to 0.9 m through a 3 cm occupancy grid of the car without its glass, a ground

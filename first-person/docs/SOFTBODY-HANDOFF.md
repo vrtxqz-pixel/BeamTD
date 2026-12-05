@@ -1,4 +1,47 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91 and v92 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92 and v93 below)
+
+## v93: repair off walls, the inside view, thin poles, the car's look (draft release FIRSTPERSON_BETA93, draft PR stacked on #20)
+- The user's requests: "add first person view inside the car and sometimes the fix car buttons only reset car
+  in place so sometime after crash into a wall it get clip into the wall and stuck. And if you can make the soft
+  body calculation more accurate when something small ahead so i give the best simulation instead of clipping
+  through it"; the look: "Better paint roughness and metallic response. Proper glass reflections and
+  transparency. Separate rubber, plastic, metal and glass materials. More detailed tires and wheel wells. Better
+  headlights and taillights. Improved interior geometry." (glass: the look only; its cracking, shattering,
+  strength, sounds and collision as they were). Also from the v93 WIP: flares through the barrel distortion,
+  no flare box, amber rear indicators on the D-Series (red brake lights).
+- Repair / recover into walls: `fits` tested only the level's voxels (a BeamNG map's scene has one), never the
+  map's triangles, so the repair's new car could be put across the wall the wreck stood against and stay caught
+  (nodes meet map triangles only by crossing them). Now `bmsb::blocked` tests the map (a node or beam crossing a
+  mesh triangle, a node 25 cm under the terrain); the repair tries in place and 1 m along / beside, then rings
+  2, 3 and 4 m out (away from the wall first), then the car's last 8 clear spots; recover moves the car the same
+  way when turning it upright in place leaves it across the map. `test_softbody` `testPlace` (synthetic map,
+  D-Series: the wreck's place 298 blocked, repaired at try 2, 0.5 m beside, backs away 11.3 m);
+  `tools/harness/rh_repair.py` (Grid Map: into a wall, repair, drive away, recover: 0 blocked).
+- Inside view: the HUD camera button's 4th mode (kept in `sb_camera.txt`); the eye is BeamNG's own "dash"
+  camera (`camerasInternal`, `CAM1`) on three cab nodes, so it moves with the cab and its dents; touch look
+  125 degrees either side, 50 down, 35 up. `rh_repair.py`: the drawn view 0.000 m from the drawn eye. Cars
+  converted before v93 have no `CAM1` (the mode is skipped) and no `LOK1`: re-convert them.
+- Thin poles: only nodes met the world (20-50 cm apart), so a 10 cm pole went about 1 m into the D-Series at
+  30-60 km/h. `sb::mapTriContacts`: collision-triangle points (8 cm) against map faces and map edges (4 cm)
+  against collision triangles, near mesh triangles only; flat walls behave as before. `testPole`: the skin
+  stops within 5-7 cm of the pole (98 / 33 / 38 cm without) for the D-Series / Covet / Pessima at 10-60 km/h.
+  Cost on the 2-vCPU sandbox: touching the pole 4.5 -> 8.5-9.2 ms of physics a frame; away from mesh
+  triangles 3.72 -> 3.77 ms. Voxel (Teardown) props are as before.
+- Look (`docs/SOFTBODY.md` v93): material classes (`beam_convert.py`: paint as a clear coat with BeamNG's
+  chrominess as metallic, rubber, plastic, interior, mechanical metal, wheels, chrome, trim, mirror); `LOK1`
+  (per-vertex ambient occlusion from `tools/beam_ao.py`: cabin, wheel wells and gaps darker and reflecting
+  less; BeamNG's normal + spec maps as linear ETC2 detail textures: tyre tread, seams, grilles, reflectors);
+  glass tinted from outside and writing its own normal (it reflects as glass, not as the seat behind it),
+  nearly invisible from the driver's seat; coloured lamp lenses keep their red / amber, clear ones show the
+  reflector; broken glass drawn as before.
+  `tools/harness/rh_carlook.py`: 13 views (day, night lamps, inside); before/after sheets in the skill ZIP's
+  `logs/first-person/v93/evidence/`.
+- Flares: TBD-FLARE
+- Tests: TBD-SUITE
+- APK: TBD-APK
+- Next: the user's phone test (FPS overlay by day and at night, outside and in the inside view; a crash into a
+  wall then repair; a pole at speed; the night flares with barrel distortion on). The 60-70 FPS goal on the
+  Adreno 740 at 2400 x 1080 is not measured: no device here.
 
 ## v92: a pitch-black night, the red rear blinkers, flares on the front glass (draft release FIRSTPERSON_BETA92, draft PR stacked on #19)
 - The user's v91 phone test (the pickup at night; a BeamNG night picture): "the fps is pretty good ngl, and
