@@ -1237,6 +1237,9 @@ inline bool chaseCam(float dt);
 inline void flush(void* app);
 inline void explode(const Vec3& at, float size);
 inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool fast, double dt, bool* tap);
+inline void camModeRead();
+inline void setCamMode(int m);
+inline bool hasEye();
 inline void drawDeferred(const void* cam, int w, int h, float fov, const void* stable, const void* old);
 inline void drawForward(const void* vp, const void* light);
 }  // namespace sbg
@@ -1303,7 +1306,7 @@ float steerInput() {
     return (gRouter.held(BTN_RIGHT) || hudHeld(HUD_RIGHT) ? 1.0f : 0.0f) - (gRouter.held(BTN_LEFT) || hudHeld(HUD_LEFT) ? 1.0f : 0.0f);
 }
 // Chase camera distance (the HUD's camera button): normal, far, close.
-const float kChaseScale[3] = {1.0f, 1.45f, 0.7f};
+const float kChaseScale[4] = {1.0f, 1.45f, 0.7f, 1.0f};  // v93: 3 is inside a soft-body car (sbg::chaseCam; the engine's cars: the normal chase)
 int gChaseMode;
 // The car's lights (the HUD's headlight button: 0 off, 1 low, 2 high beam) and indicators (0 off, 1 left,
 // 2 right, 3 hazard) blinking from gSignalAt; both off again once the player is out of the car.
@@ -2851,7 +2854,8 @@ bool driveFrame(void* cam, float mx, float my, bool up, bool down, bool fast, fl
     bool tap = gDriveTap;
     gDriveTap = false;
     bool atWheel = gDriving() && drv::gSeat == 0 && !gUiCapture && !gDead && !gScriptPilot;
-    if (hudTap(HUD_CAMERA)) gChaseMode = (gChaseMode + 1) % 3;
+    sbg::camModeRead();
+    if (hudTap(HUD_CAMERA)) sbg::setCamMode((gChaseMode + 1) % (sbg::hasEye() ? 4 : 3));  // v93: inside a soft-body car as the 4th
     // the lights and indicators: the HUD's headlight button, and the arrows and hazard of its warning-light bar
     if (!gDriving()) gLights = gSignal = 0;
     if (atWheel && hudTap(HUD_LIGHTS)) gLights = (gLights + 1) % 3;
@@ -3635,7 +3639,9 @@ int lua_FpFlareInfo(lua_State* L) {
     l_pushnumber(L, gSwaps - flgl::gAt <= 2u ? flgl::gN : 0);
     for (int k = 0; k < 4; ++k) l_pushnumber(L, flgl::gVpPic[k]);
     for (int k = 0; k < 4; ++k) l_pushnumber(L, flgl::gVpUi[k]);
-    return 9;
+    // v93: the engine's barrel distortion the flares followed last frame (-1: its pass did not run)
+    l_pushnumber(L, gSwaps - flgl::gBarrelAt <= 2u ? flgl::gBarrel : -1.0f);
+    return 10;
 }
 // v91: the engine's light (env 5-7), brightest channel: the shadow maps rest when it is too dim to cast
 // shadows that show (shadowmap_gl.h kDimLight); 1 without a scene
@@ -3743,6 +3749,9 @@ extern "C" __attribute__((visibility("default"))) const char* fp_debug_mod(const
         if (at > 0 && at < (int)sizeof out) at += snprintf(out + at, sizeof out - at, " at");
         for (int k = 0; k < flgl::gN && k < flgl::kMax && at > 0 && at < (int)sizeof out; ++k)
             at += snprintf(out + at, sizeof out - at, " %.4f %.4f", flgl::gNdcAll[2 * k], flgl::gNdcAll[2 * k + 1]);
+        // v93: the engine's barrel distortion the flares went through (-1: its pass did not run that frame)
+        if (at > 0 && at < (int)sizeof out)
+            snprintf(out + at, sizeof out - at, " barrel %.3f", gSwaps - flgl::gBarrelAt <= 2u ? flgl::gBarrel : -1.0f);
         return out;
     }
     if (!strncmp(cmd, "bmap ", 5)) return bmapg::debugCommand(cmd + 5);
@@ -4602,6 +4611,7 @@ void h_glLinkProgram(GLuint p) {
     us::onLink(p);
     smgl::noteLink(p);
     sky::noteLink(p);
+    flgl::noteLink(p);  // v93: the engine's barrel distortion pass, for the flares
 }
 void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (us::isTonemap()) {
@@ -4609,6 +4619,7 @@ void h_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
         if (fb == 0) glGetIntegerv(GL_VIEWPORT, gFinalVp), gFinalSwap = gSwaps;
     }
+    flgl::onDraw(us::gS.cur, gSwaps);
     if (!us::draw(o_glDrawArrays, mode, first, count)) o_glDrawArrays(mode, first, count);
 }
 

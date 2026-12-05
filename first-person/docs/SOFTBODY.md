@@ -326,6 +326,69 @@ The player's health bar is hidden in a car (the reference has none). `rh_drivehu
 the HUD's controls only, through the touch classifier (`hudpress`); `tools/test_hud.lua` checks the
 layout's logic.
 
+## v93: repair off walls, the inside view, thin props, the car's look
+
+- **Repair and recover on BeamNG maps** (`softbody_glue.h` `fits`, `findPlace`, `recoverDriven`). Nodes
+  meet a map's mesh triangles only by crossing them (`sb::mapNode`), so a car put down across a wall
+  stays caught in it; `fits` used to test only the level's voxels (a BeamNG map's scene has one), so the
+  repair's new car could be put into the wall the wreck was against. Now `bmsb::blocked` also tests the
+  map: a segment from the car's rest centre to any node, or any beam, crossing a mesh triangle, or a node
+  over 25 cm under the terrain, blocks the place. The repair tries where the car stands and up to a metre
+  along or beside it, then rings 2, 3 and 4 m out every 30 degrees, the side away from what blocked it
+  first (`sb::placeTries`; only ground within 1 m above and 2 m below the car's lowest node, so not onto a
+  roof or down a drop), then the car's last clear spots (`noteClear`: every half second while it is upright
+  on three wheels or more and unhit for a second, 1.5 m apart, the last 8; the new car keeps them).
+  Recover turns the car upright where it is (`sb::upright`); when that leaves it across the map it is
+  moved, damage kept, to where a repair would put a new one. The Spawn panel's `fits` gets the map test too.
+  Harness: `sb repair`, `sb recover`, `sb blocked [i]`; `tools/harness/rh_repair.py` (Grid Map: into a
+  wall, repair, recover); `test_softbody` `testPlace` (the synthetic map's wall).
+- **The inside view** (the HUD camera button's 4th mode after chase, far and near; `files/sb_camera.txt`).
+  The eye is BeamNG's own driver camera: the jbeam's `camerasInternal` row "dash" (x, y, z, fov and up to
+  six cab nodes), exported by `beam_convert.py` as `CAM1` and bound to three of its nodes like a lamp's
+  point, so it moves with the cab and its crash damage (`sb::eyeAt`). The view turns and tilts with the
+  car; the finger looks round at most 125 degrees to either side and 50 down / 35 up from the nose and it
+  swings back ahead as the chase view does. From inside, the windows show only at grazing angles (`uGlassSeen`).
+  `sb cam [mode]` reports the eye, the camera and how far the drawn view is from the drawn car's eye
+  (`drawn off`, 0 in `rh_repair.py`). Cars converted before v93 have no `CAM1`: the 4th mode is skipped.
+- **Thin props against the skin** (`sb::mapTrisNear`, `sb::mapTriContacts`, each substep after the nodes
+  moved). Only nodes meet the world and they sit 20-50 cm apart, so a pole could slip between them: on the
+  synthetic map a 10 cm pole went about 1 m into the D-Series at 30-60 km/h. Each collision triangle near
+  the map's mesh this frame (not the terrain) now also stops (1) its points, 8 cm apart, where their move
+  across the substep (from the nodes' start positions, `c.xo`) crosses a mesh face, and (2) the mesh's
+  edges, points 4 cm apart, where the triangle sweeps past them (a corner or a rod pokes through between
+  its points otherwise). Each push and velocity change (the speed into the face, Coulomb friction) is
+  shared by the triangle's nodes by weight and inverse mass; a pair is only sampled when a corner changed
+  sides of the other's plane, and the pass runs twice (the second only on triangles pushed in the first).
+  Against a flat wall the nodes already hold the triangles (convex mixes of them), so walls behave as before.
+  `test_softbody` `testPole`: the skin within 5-7 cm of the pole face (triangles wrapping its corners;
+  98 / 33 / 38 cm without) for the D-Series / Covet / Pessima at 10-60 km/h; the physics' cost while
+  touching the pole about doubles (4.5 -> 8.5-9.2 ms a frame on the 2-vCPU sandbox), nothing extra away
+  from mesh triangles (the synthetic map's drive 3.72 -> 3.77 ms).
+- **The look** (drawing only: glass breaks, its groups, sounds and collision as before).
+  - Materials (`beam_convert.py` `material_look`, by BeamNG's names): paint is a clear coat (shininess
+    0.92, its metallic flake from the paint's fourth value, BeamNG's legacy "chrominess"), the painted
+    material's unpainted part black trim; rubber (tyres, seals) matte; interior, plastic trim, mechanical
+    metal, steel and alloy wheels, chrome (lamp housings, lettering) and mirror glass each their own
+    reflectivity, shininess and metallic.
+  - Glass (`softbody_gl.h` `material`): the G-buffer holds one surface a pixel, so intact glass is a dither
+    over what is behind it, writing its colour, material and normal (so it reflects as glass, not as the seat
+    behind it; depth and motion stay the cabin's for the TAA). A window from outside is tinted: 0.3 + 0.4 x
+    its opacity + 0.6 x Fresnel (Schlick, 4 % head-on) of its pixels, each 0.3 of its colour and 0.3
+    reflective, so it shows the sky without bright dots; from the driver's seat only 0.5 x Fresnel. A lamp's
+    glass (`uFlags` 32: its own material, or glass whose break group shatters as a lens) keeps a coloured
+    lens's colour and opacity (red, amber: the WIP's look); a clear one shows its reflector (a quarter of
+    its tint + 0.9 x Fresnel, 0.9 reflective). A broken one (its
+    damaged material, `uFlags` 16) is drawn as before so its cracks show.
+  - `LOK1` (after `CAM1`, tag + size; v2): each render vertex's ambient occlusion (`beam_ao.py`: 32
+    cosine-weighted rays to 0.9 m through a 3 cm occupancy grid of the car without its glass, a ground
+    plane at the tyres' bottom; a wheel's vertices see only their own wheel) darkens the cabin, wheel wells
+    and gaps (`ao = 0.18 + 0.82 x`, on albedo, its square on reflectivity; not glass or lit lamps); and each
+    material's detail map, BeamNG's normal and spec maps (RG the normal, OpenGL Y+; B the spec map; linear
+    ETC2, unit 2), applied through the surface's cotangent frame (no tangents stored): the tyres' tread, panel
+    seams, grilles and lamp reflectors. DDS channel layouts: BC5U x = R, y = G; ATI2 x = G, y = R; DXT5nm
+    x = A, y = G. `test_softbody` `testLook` checks `CAM1` and `LOK1`; `rh_carlook.py` draws the car by day,
+    at night with its lamps, and from the driver's seat.
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the

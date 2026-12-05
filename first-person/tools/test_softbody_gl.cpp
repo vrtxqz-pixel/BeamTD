@@ -260,8 +260,8 @@ int main() {
     CHECK(near3(p, 6, 161, 11, 6), "texture albedo (sRGB 43 208 59 read linear): %d %d %d", p[0], p[1], p[2]);
     px(gb, 2, x, y, p);
     CHECK(near3(p, 5, 51, 0, 2), "plain material: %d %d %d", p[0], p[1], p[2]);
-    // glass, opacity 0.25: a quarter of its pixels drawn (shiny, reflective), the paint behind through the rest
-    auto glassShare = [&](int* hits, int* paint, bool* matOk) {
+    // glass, opacity 0.25: a share of its pixels drawn (tinted, reflective), the paint behind through the rest
+    auto glassShare = [&](int* hits, int* paint, bool* matOk, int ga, int gm) {  // ga, gm: its albedo and reflectivity bytes
         int gx0, gy0, gx1, gy1;
         win(vp, -0.8f, 0.5f, -4, &gx0, &gy0);
         win(vp, -0.5f, 0.8f, -4, &gx1, &gy1);
@@ -271,10 +271,10 @@ int main() {
         for (int yy = gy0 < gy1 ? gy0 : gy1; yy <= (gy0 < gy1 ? gy1 : gy0); ++yy)
             for (int xx = gx0; xx <= gx1; ++xx) {
                 px(gb, 0, xx, yy, a);
-                if (near3(a, 255, 255, 255, 3)) {
+                if (near3(a, ga, ga, ga, 4)) {
                     ++*hits;
                     px(gb, 2, xx, yy, m);
-                    *matOk = *matOk && near3(m, 153, 255, 0, 2);
+                    *matOk = *matOk && near3(m, gm, 255, 0, 2);
                 } else if (near3(a, 255, 0, 0, 3)) {
                     ++*paint;
                 }
@@ -282,11 +282,12 @@ int main() {
     };
     int gHits, gPaint;
     bool gMat;
-    glassShare(&gHits, &gPaint, &gMat);
+    glassShare(&gHits, &gPaint, &gMat, 77, 77);  // a window: tinted
     float share = gHits / (float)(gHits + gPaint > 0 ? gHits + gPaint : 1);
-    CHECK(gHits + gPaint > 200 && fabsf(share - 0.25f) < 0.08f, "glass: %.0f%% of its pixels drawn (opacity 25%%), the paint behind the rest: %d + %d",
+    // v93: tinted glass from outside: 0.3 + 0.4 of its opacity + 0.6 of its Fresnel (4 % head-on): about 42 %
+    CHECK(gHits + gPaint > 200 && share > 0.3f && share < 0.55f, "glass: %.0f%% of its pixels drawn (opacity 25%%, tinted: about 42%%), the paint behind the rest: %d + %d",
           share * 100, gHits, gPaint);
-    CHECK(gMat, "its pixels shiny and reflective (the glass material 0.6 1 0 0)");
+    CHECK(gMat, "its pixels reflective (v93: 0.3 1 0 0), dark (0.3 of its colour)");
     win(vp, 0.65f, -0.65f, -4, &x, &y);
     px(gb, 0, x, y, p);
     CHECK(near3(p, 6, 161, 11, 6), "a cutout below alpha 0.5 is a hole (the texture behind): %d %d %d", p[0], p[1], p[2]);
@@ -355,7 +356,7 @@ int main() {
         px(fwd, 0, x, y, p);
         win(vp, -0.65f, 0.65f, -4, &x, &y);
         px(fwd, 0, x, y, q);
-        CHECK(q[0] > 200 && q[1] > 30 && q[1] < 110 && abs(q[3] - p[3]) <= 2, "forward glass: a quarter white over the red paint, luma kept: %d %d %d %d (paint %d %d %d %d)",
+        CHECK(q[0] > 150 && q[1] >= p[1] && q[1] < 100 && abs(q[3] - p[3]) <= 2, "forward glass (v93: tinted): grey over the red paint, luma kept: %d %d %d %d (paint %d %d %d %d)",
               q[0], q[1], q[2], q[3], p[0], p[1], p[2], p[3]);
     }
     // a window that went (its deform group): drawn with its damaged material, or not at all
@@ -374,7 +375,7 @@ int main() {
         CHECK(sbgl::begin(f, false, vp, vp, vp, nullptr, 5 + k), "deferred again");
         sbgl::drawSlot(f, 0, 0, d, c);
         sbgl::end(f);
-        glassShare(&gHits, &gPaint, &gMat);
+        glassShare(&gHits, &gPaint, &gMat, 77, 77);
         win(vp, -0.65f, 0.65f, -4, &x, &y);
         px(gb, 0, x, y, p);
         printf("window gone, damaged material %d: %d triangles drawn, %d glass and %d paint pixels\n", sw.damaged, sbgl::gTris, gHits, gPaint);
@@ -409,7 +410,7 @@ int main() {
             sbgl::drawSlot(f, 0, 0, d, c, level);
             sbgl::end(f);
             CHECK(glGetError() == GL_NO_ERROR, "no GL error (lamp)");
-            glassShare(&gHits, &gPaint, &gMat);
+            glassShare(&gHits, &gPaint, &gMat, 89, 229);  // a lamp's lens: clear (0.35 of its colour, 0.9 reflective)
             unsigned char q[4];
             win(vp, -0.65f, 0.65f, -4, &x, &y);
             px(gb, 0, x, y, p);
@@ -419,7 +420,7 @@ int main() {
                       "a lit lamp: its lit colour (sRGB 1 0.5 0.25 read linear) on every pixel of the lens, emissive 0.8: %d %d %d, .w %d, %d glass %d paint pixels",
                       p[0], p[1], p[2], q[3], gHits, gPaint);
             else
-                CHECK(gHits + gPaint > 200 && fabsf(gHits / (float)(gHits + gPaint) - 0.25f) < 0.08f && gMat,
+                CHECK(gHits + gPaint > 200 && gHits / (float)(gHits + gPaint) > 0.05f && gHits / (float)(gHits + gPaint) < 0.2f && gMat,
                       "a dark lamp: the glass it was (%d glass, %d paint pixels)", gHits, gPaint);
         }
         d.mats = mats; d.nMat = 6; d.lamps = nullptr; d.nLamp = 0; d.lampOf = nullptr;

@@ -20,6 +20,9 @@
 #include "bmap_writer.h"
 
 static void testMap(const sb::Def& d, float settleTol);
+static void testPlace(const sb::Def& d);
+static void testPole(const sb::Def& d);
+static void testLook(const sb::Def& d);
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -481,6 +484,39 @@ static void testLamps(const sb::Def& d) {
     CHECK(!dark && headOn >= 2 && headEither == kinds[sb::LAMP_HEAD] && tailOn >= 2 && braking >= 2 && reversing == kinds[sb::LAMP_REVERSE] && hazard >= 2,
           "%s: lamps lit: none with nothing on, headlights %d on low beam, %d/%d on low or high, tail lamps %d (lights) %d (brake), reverse %d/%d, hazard %d", d.name,
           headOn, headEither, kinds[sb::LAMP_HEAD], tailOn, braking, reversing, kinds[sb::LAMP_REVERSE], hazard);
+    // v93: red stop / turn sections on a car with no rear indicator of its own (the D-Series) blink as amber
+    // indicators, apart from the brake lamps (sb::lampRoles); other cars keep BeamNG's lamps
+    {
+        int amber = 0, tailBrake = 0;
+        for (int l = 0; l < d.nLamp && d.lampRole; ++l) {
+            amber += d.lampRole[l] == sb::ROLE_AMBER_TURN;
+            tailBrake += d.lampRole[l] == sb::ROLE_TAIL_BRAKE;
+        }
+        if (amber) {
+            auto litRole = [&](int role, int kind) {
+                int k = 0;
+                for (int l = 0; l < d.nLamp; ++l) k += d.lampRole[l] == role && d.lamps[l].kind == kind && sb::lampLevel(d.lamps[l], el) > 0;
+                return k;
+            };
+            bool amberColour = true;
+            for (int l = 0; l < d.nLamp; ++l)
+                if (d.lampRole[l] == sb::ROLE_AMBER_TURN) amberColour = amberColour && d.lamps[l].colour[1] > 0.4f && d.lamps[l].colour[2] < 0.1f;
+            c.gear = 2;
+            c.brake = 0;
+            sb::electrics(c, 0, 1, true, el);  // the left indicator lit
+            const int blinkAmber = litRole(sb::ROLE_AMBER_TURN, sb::LAMP_SIGNAL), blinkTail = litRole(sb::ROLE_TAIL_BRAKE, sb::LAMP_TAIL);
+            c.brake = 1;
+            sb::electrics(c, 0, 0, false, el);
+            const int brakeAmber = litRole(sb::ROLE_AMBER_TURN, sb::LAMP_SIGNAL), brakeTail = litRole(sb::ROLE_TAIL_BRAKE, sb::LAMP_TAIL);
+            c.brake = 0;
+            CHECK(amberColour && blinkAmber >= 1 && blinkTail == 0 && brakeAmber == 0 && brakeTail >= 2,
+                  "%s: rear indicators amber (%d sections) apart from the brake lamps (%d): left indicator lights %d amber and %d brake "
+                  "lamps, the brake %d amber and %d brake lamps", d.name, amber, tailBrake, blinkAmber, blinkTail, brakeAmber, brakeTail);
+            printf("%s: red stop / turn sections split: %d amber indicators, %d red tail and brake lamps\n", d.name, amber, tailBrake);
+        } else {
+            printf("%s: rear indicators as BeamNG has them\n", d.name);
+        }
+    }
     if (d.nLampGroup && d.nLampTrig) {
         uint8_t gone[sb::kMaxLampGroups] = {};
         sb::lampGroups(c, gone);
@@ -1006,6 +1042,9 @@ static void testReal(const char* path, const char* ppm) {
     sb::carFree(k);
     testCollisions(d);
     testMap(d, 0.03f);
+    testPlace(d);
+    testPole(d);
+    testLook(d);
     sb::defFree(d);
 }
 
@@ -1211,7 +1250,298 @@ static float lowestRest(const sb::Def& d) {
     for (int k = 0; k < d.nWheels; ++k) lo = fminf(lo, d.nodes[d.wheels[k].n1].pos[1] - d.wheels[k].radius);
     return lo;
 }
+static float maxZ(const sb::Car& c);
+// v93: a thin pole (a square prism, side `w`, mesh triangles) at (px, pz) on the synthetic terrain.
+static std::vector<uint8_t> poleMapBytes(float px, float pz, float w) {
+    BmapSpec sp;
+    sp.n = 257;
+    sp.sq = 1;
+    sp.org[0] = -128;
+    sp.org[1] = -128;
+    sp.h.assign((size_t)sp.n * sp.n, 0.0f);
+    const float h = w * 0.5f, y0 = -0.5f, y1 = 3.0f;
+    const float cx[4] = {px - h, px + h, px + h, px - h}, cz[4] = {pz - h, pz - h, pz + h, pz + h};
+    for (int k = 0; k < 4; ++k) {
+        int j = (k + 1) % 4;
+        const float q[18] = {cx[k], y0, cz[k], cx[j], y0, cz[j], cx[j], y1, cz[j], cx[k], y0, cz[k], cx[j], y1, cz[j], cx[k], y1, cz[k]};
+        sp.tris.insert(sp.tris.end(), q, q + 18);
+    }
+    return writeBmap(sp);
+}
+
+// v93: the car coasting into a thin pole on its centre line (or `off` to the side) at kmh: whether the pole
+// went through it (the car's back passed the pole with the pole inside its width). *stop: how far the
+// car's front got past the pole's face.
+static double gPoleStepS;  // the pole runs' physics time (testPole: the skin contacts' cost)
+static bool poleRun(const sb::Def& d, float kmh, float poleW, float off, float* frontPast, int* piercedOut, float* deepOut) {
+    MapRun r;
+    if (!r.load(poleMapBytes(off, -12, poleW))) return false;
+    sb::Car c;
+    const float y0 = 0.05f - lowestRest(d);
+    float yaw = 0;
+    initCar(c, d, sb::v3(0, y0, 0), yaw);
+    if (c.fwd.z > 0) { sb::carFree(c); yaw = 3.14159265f; initCar(c, d, sb::v3(0, y0, 0), yaw); }
+    r.run(c, 1);
+    const sb::V3 f = sb::unit(c.fwd);
+    for (int i = 0; i < c.n; ++i) { c.vx[i] = f.x * kmh / 3.6f; c.vz[i] = f.z * kmh / 3.6f; }
+    for (int k = 0; k < c.d->nWheels; ++k) c.wOmega[k] = 0;
+    c.handbrake = false;
+    // the car's skin pierced: the pole's four upright edges crossing its collision triangles (a car that
+    // wraps round the pole keeps them outside); the worst frame of the run
+    float deep = 0;
+    auto pierce = [&]() {
+        int pierced = 0;
+        const float h = poleW * 0.5f;
+        for (int t = 0; t < c.d->nTris; ++t) {
+            const sb::TriDef& T = c.d->tris[t];
+            if (T.group != 0xFFFF && c.groupBroken && c.groupBroken[T.group]) continue;
+            const sb::V3 a = sb::nodeP(c, T.n[0]), e1 = sb::nodeP(c, T.n[1]) - a, e2 = sb::nodeP(c, T.n[2]) - a;
+            for (int k = 0; k < 4; ++k) {
+                const sb::V3 o = sb::v3(off + ((k & 1) ? h : -h), 0.05f, -12 + ((k & 2) ? h : -h)), dir = sb::v3(0, 1, 0);
+                const sb::V3 pv = sb::cross(dir, e2);
+                float det = sb::dot(e1, pv);
+                if (fabsf(det) < 1e-9f) continue;
+                const sb::V3 tv = o - a;
+                float u = sb::dot(tv, pv) / det;
+                if (u < 0 || u > 1) continue;
+                const sb::V3 qv = sb::cross(tv, e1);
+                float v = sb::dot(dir, qv) / det, s = sb::dot(e2, qv) / det;
+                if (v >= 0 && u + v <= 1 && s >= 0 && s <= 2.5f) {
+                    ++pierced;
+                    {   // how far inside the triangle the pole passes: its distance to the nearest edge
+                        const float ar2 = sb::len(sb::cross(e1, e2)), w0 = 1 - u - v;
+                        const float dIn = fminf(fminf(w0 * ar2 / fmaxf(1e-6f, sb::len(e2 - e1)), u * ar2 / fmaxf(1e-6f, sb::len(e2))), v * ar2 / fmaxf(1e-6f, sb::len(e1)));
+                        deep = fmaxf(deep, dIn);
+                    }
+                    if (getenv("SB_POLE_TRACE") && kmh >= 30 && poleW < 0.2f) {
+                        bool act = false;
+                        for (int q = 0; q < c.nTriMap; ++q) act = act || c.triMap[q] == t;
+                        const sb::V3 n = sb::unit(sb::cross(e1, e2));
+                        const sb::V3 b = a + e1, cc = a + e2;
+                        printf("  nodes (x,z rel. pole) %.2f %.2f / %.2f %.2f / %.2f %.2f y %.2f %.2f %.2f\n", a.x - off, a.z + 12, b.x - off, b.z + 12, cc.x - off, cc.z + 12, a.y, b.y, cc.y);
+                        printf("  pierced tri %d (edge %d) at y %.2f, edges %.2f %.2f %.2f, normal %.2f %.2f %.2f, active %d\n", t, k, 0.05f + s,
+                               sb::len(e1), sb::len(e2), sb::len(e2 - e1), n.x, n.y, n.z, act ? 1 : 0);
+                    }
+                }
+            }
+        }
+        return pierced;
+    };
+    // the skin behind the pole within its width (the middle 80 %): how far any part of a collision triangle
+    // got past the pole's near face there (a pole between the nodes: the skin went on past it)
+    float behind = 0;
+    auto skinBehind = [&]() {
+        const float h = poleW * 0.4f, face = -12 + poleW * 0.5f;
+        for (int t = 0; t < c.d->nTris; ++t) {
+            const sb::TriDef& T = c.d->tris[t];
+            if (T.group != 0xFFFF && c.groupBroken && c.groupBroken[T.group]) continue;
+            const sb::V3 a = sb::nodeP(c, T.n[0]), b = sb::nodeP(c, T.n[1]), e = sb::nodeP(c, T.n[2]);
+            if (fmaxf(fmaxf(a.x, b.x), e.x) < off - h || fminf(fminf(a.x, b.x), e.x) > off + h || fminf(fminf(a.z, b.z), e.z) > face) continue;
+            const int ns = 24;
+            for (int i = 0; i <= ns; ++i)
+                for (int j = 0; i + j <= ns; ++j) {
+                    const float u = (float)i / ns, v = (float)j / ns;
+                    const sb::V3 p = a + (b - a) * u + (e - a) * v;
+                    if (fabsf(p.x - off) < h && p.y > 0.1f && p.y < 2.5f && p.z < face && face - p.z > behind) {
+                        behind = face - p.z;
+                        if (getenv("SB_POLE_TRACE") && behind > 0.1f) {
+                            bool act = false;
+                            for (int q = 0; q < c.nTriMap; ++q) act = act || c.triMap[q] == t;
+                            printf("  behind %.2f: tri %d active %d flags %d %d %d edges %.2f %.2f %.2f at %.2f %.2f %.2f\n", behind, t, act ? 1 : 0, c.d->nodes[T.n[0]].flags, c.d->nodes[T.n[1]].flags, c.d->nodes[T.n[2]].flags, sb::len(b - a), sb::len(e - b), sb::len(a - e), p.x - off, p.y, p.z + 12);
+                        }
+                    }
+                }
+        }
+    };
+    int worst = 0;
+    float past = -1e30f;
+    for (float t = 0; t < 4.0f; t += 1.0f / 30) {
+        r.frame(c, 1.0f / 30);
+        float minZ = 1e30f;
+        for (int i = 0; i < c.n; ++i) minZ = fminf(minZ, sb::nodeP(c, i).z);
+        past = fmaxf(past, (-12 + poleW * 0.5f) - minZ);
+        if (past > -0.5f) skinBehind();
+        if (past > -0.5f) { int pc = pierce(); if (getenv("SB_POLE_TRACE") && pc) printf(" t %.2f: %d pierced, %d triangles near the map, front past %.2f\n", t, pc, c.nTriMap, past); worst = std::max(worst, pc); }
+    }
+    *frontPast = past;
+    bool through = maxZ(c) < -12 - poleW * 0.5f - 0.1f;
+    *piercedOut = worst;
+    *deepOut = behind;
+    gPoleStepS += r.stepS;
+    sb::carFree(c);
+    return through;
+}
+
+static void testPole(const sb::Def& d) {
+    const float speeds[3] = {10, 30, 60};
+    int through[2] = {0, 0};
+    float deepest[2] = {0, 0}, pastMax[2] = {0, 0};
+    double stepMs[2] = {0, 0};
+    long hits = 0;
+    for (int on = 0; on < 2; ++on) {
+        sb::skinOn() = on != 0;
+        const long h0 = sb::skinHits();
+        gPoleStepS = 0;
+        for (float w : {0.1f, 0.25f})
+            for (float kmh : speeds) {
+                float past = 0, deep = 0;
+                int p = 0;
+                bool t = poleRun(d, kmh, w, 0.0f, &past, &p, &deep);
+                through[on] += t;
+                deepest[on] = fmaxf(deepest[on], deep);
+                pastMax[on] = fmaxf(pastMax[on], past);
+                printf("%s: skin contacts %s: into a %.0f cm pole at %.0f km/h: %s, front %.2f m past its face, the skin %.1f cm past the pole within its width\n",
+                       d.name, on ? "on" : "off", w * 100, kmh, t ? "THROUGH" : "stopped", past, deep * 100);
+            }
+        if (on) hits = sb::skinHits() - h0;
+        stepMs[on] = gPoleStepS * 1000.0 / (6 * (1 + 4.0 * 30));
+    }
+    sb::skinOn() = true;
+    printf("%s: poles: front at most %.2f m past (%.2f without the skin contacts), the skin at most %.1f cm past the pole within its width (%.1f without); %ld points put back\n",
+           d.name, pastMax[1], pastMax[0], deepest[1] * 100, deepest[0] * 100, hits);
+    printf("%s: the pole runs' physics %.2f ms a frame with the skin contacts, %.2f without (this machine)\n", d.name, stepMs[1], stepMs[0]);
+    CHECK(through[0] + through[1] == 0, "%s: no pole goes through the car (%d / %d of 6 runs)", d.name, through[0], through[1]);
+    CHECK(deepest[1] < 0.08f && deepest[1] < deepest[0] * 0.5f, "%s: with the skin contacts the pole stays outside the skin, flat triangles cutting its corners at most 8 cm (%.1f cm; %.1f without)", d.name,
+          deepest[1] * 100, deepest[0] * 100);
+}
+
 static float maxZ(const sb::Car& c) { float m = -1e30f; for (int i = 0; i < c.n; ++i) m = fmaxf(m, sb::nodeP(c, i).z); return m; }
+
+// v93: the look sections. CAM1: the driver's eye inside the car's box, above its middle; LOK1: an ambient
+// occlusion byte for each render vertex, the roof's top lighter than the cabin's middle.
+static void testLook(const sb::Def& d) {
+    if (d.eyeCam < 0 && !d.ao) { printf("%s: no CAM1 / LOK1 (converted before v93)\n", d.name); return; }
+    sb::V3 lo = sb::v3(1e30f, 1e30f, 1e30f), hi = sb::v3(-1e30f, -1e30f, -1e30f);
+    for (int k = 0; k < d.nNodes; ++k) {
+        lo = sb::v3(fminf(lo.x, d.nodes[k].pos[0]), fminf(lo.y, d.nodes[k].pos[1]), fminf(lo.z, d.nodes[k].pos[2]));
+        hi = sb::v3(fmaxf(hi.x, d.nodes[k].pos[0]), fmaxf(hi.y, d.nodes[k].pos[1]), fmaxf(hi.z, d.nodes[k].pos[2]));
+    }
+    auto rest = [&](int i) { return sb::v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]); };
+    if (d.eyeCam >= 0) {
+        const sb::CamDef& C = d.cams[d.eyeCam];
+        sb::V3 a = rest(C.n[0]), e1 = rest(C.n[1]) - a, e2 = rest(C.n[2]) - a, cr = sb::cross(e1, e2);
+        float l = sb::len(cr);
+        sb::V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : sb::v3(0, 0, 0), eye = a + e1 * C.c[0] + e2 * C.c[1] + e3 * C.c[2];
+        printf("%s: the driver's eye at %.2f %.2f %.2f (CAM1 rest %.2f %.2f %.2f), fov %.0f\n", d.name, eye.x, eye.y, eye.z, C.pos[0], C.pos[1], C.pos[2], C.fov);
+        CHECK(sb::len(eye - sb::v3(C.pos[0], C.pos[1], C.pos[2])) < 0.01f && eye.x > lo.x && eye.x < hi.x && eye.z > lo.z && eye.z < hi.z &&
+                  eye.y > (lo.y + hi.y) * 0.5f && eye.y < hi.y + 0.2f,
+              "%s: CAM1 puts the driver's eye inside the car, above its middle", d.name);
+    }
+    if (d.ao) {
+        // each render vertex at rest, from its nodes as the renderer bends it (body vertices only)
+        double sum = 0, roof = 0, cabin = 0;
+        int nRoof = 0, nCabin = 0, nBody = 0;
+        for (int v = 0; v < d.nVert; ++v) {
+            const sb::MeshVert& mv = d.verts[v];
+            if (mv.n[0] >= d.nNodes || mv.n[1] >= d.nNodes || mv.n[2] >= d.nNodes) continue;  // a wheel's
+            sb::V3 a = rest(mv.n[0]), e1 = rest(mv.n[1]) - a, e2 = rest(mv.n[2]) - a, cr = sb::cross(e1, e2);
+            float l = sb::len(cr);
+            sb::V3 e3 = l > 1e-9f ? cr * (1.0f / sqrtf(l)) : sb::v3(0, 0, 0), p = a + e1 * mv.c[0] + e2 * mv.c[1] + e3 * mv.c[2];
+            const float ao = d.ao[v] / 255.0f;
+            sum += ao;
+            ++nBody;
+            const float fx = (p.x - lo.x) / (hi.x - lo.x), fy = (p.y - lo.y) / (hi.y - lo.y), fz = (p.z - lo.z) / (hi.z - lo.z);
+            if (fy > 0.93f) { roof += ao; ++nRoof; }
+            if (fx > 0.3f && fx < 0.7f && fy > 0.35f && fy < 0.6f && fz > 0.35f && fz < 0.65f) { cabin += ao; ++nCabin; }
+        }
+        const float mean = nBody ? (float)(sum / nBody) : 0, mr = nRoof ? (float)(roof / nRoof) : 0, mc = nCabin ? (float)(cabin / nCabin) : 1;
+        printf("%s: LOK1 ambient occlusion: %d vertices, body mean %.2f, its top %.2f (%d), the cabin's middle %.2f (%d)\n", d.name, d.nVert, mean, mr, nRoof,
+               mc, nCabin);
+        CHECK(mean > 0.15f && mean < 0.95f && nRoof > 20 && nCabin > 20 && mr > mc + 0.15f, "%s: LOK1: the top of the car open, the cabin's middle shaded (%.2f > %.2f)",
+              d.name, mr, mc);
+    }
+    if (d.matDetail) {
+        int with = 0;
+        for (int m = 0; m < d.nMat; ++m) with += d.matDetail[m] >= 0;
+        int bad = 0;
+        for (int t = 0; t < d.nDetail; ++t) bad += d.detail[t].format != (int)sb::kEtc2Rgba || d.detail[t].w < 4 || !d.detail[t].data[0];
+        printf("%s: LOK1 detail maps: %d textures for %d of %d materials\n", d.name, d.nDetail, with, d.nMat);
+        CHECK(d.nDetail > 0 && with >= d.nDetail && bad == 0, "%s: LOK1: the detail maps read back (%d, %d bad)", d.name, d.nDetail, bad);
+    }
+}
+
+// v93: the repair's place on a BeamNG map (softbody_glue.h findPlace: bmsb::blocked and sb::placeTries).
+// The car crashes into the synthetic map's wall (x 44..56 at z -20); a new car where the wreck's centre
+// is would cross the wall (what the voxel-only check let through: the car stuck in the wall); the ring
+// search puts it clear on the side away from the wall, where it settles and backs away.
+static void testPlace(const sb::Def& d) {
+    MapRun r;
+    if (!r.load(testMapBytes())) { CHECK(false, "the synthetic map reads back"); return; }
+    sb::MapStore st;
+    std::vector<sb::V3> P((size_t)d.nNodes);
+    sb::V3 rc = sb::v3(0, 0, 0);
+    float m = 0;
+    for (int k = 0; k < d.nNodes; ++k) {
+        rc = rc + sb::v3(d.nodes[k].pos[0], d.nodes[k].pos[1], d.nodes[k].pos[2]) * d.nodes[k].mass;
+        m += d.nodes[k].mass;
+    }
+    rc = rc * (1.0f / m);
+    const float y0 = 0.05f - lowestRest(d);  // fits' spawn height on flat ground (restY)
+    auto blockedAt = [&](float x, float z, float yaw, sb::V3* towards) {
+        const sb::Q q = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
+        for (int k = 0; k < d.nNodes; ++k) P[k] = sb::qrot(q, sb::v3(d.nodes[k].pos[0], d.nodes[k].pos[1], d.nodes[k].pos[2]));
+        return bmsb::blocked(r.m, st, r.scratch.data(), (int)r.scratch.size(), sb::v3(x, y0, z), P.data(), d.nNodes, d.beams, d.nBeams, nullptr,
+                             sb::qrot(q, rc), towards);
+    };
+    sb::Car c;
+    float yaw = 0;
+    initCar(c, d, sb::v3(50, y0, -4), yaw);
+    if (c.fwd.z > 0) { sb::carFree(c); yaw = 3.14159265f; initCar(c, d, sb::v3(50, y0, -4), yaw); }
+    CHECK(blockedAt(50, -4, yaw, nullptr) == 0, "%s: clear 16 m from the map's wall", d.name);
+    CHECK(blockedAt(50, -20, yaw, nullptr) > 0, "%s: across the wall: blocked (%d)", d.name, blockedAt(50, -20, yaw, nullptr));
+    CHECK(blockedAt(50, -4, yaw, nullptr) == 0 && blockedAt(-20, 0, yaw, nullptr) == 0, "%s: clear on open ground", d.name);
+    // a node half a metre under the terrain (the slope from z -40)
+    CHECK(blockedAt(0, -52, yaw, nullptr) > 0, "%s: sunk into the slope: blocked", d.name);
+    r.run(c, 1);
+    float t = 0, minZ = 1e30f;
+    for (; t < 6 && minZ > -19.5f; t += 1.0f / 30) {
+        c.throttle = 1;
+        c.handbrake = false;
+        r.frame(c, 1.0f / 30);
+        minZ = 1e30f;
+        for (int i = 0; i < c.n; ++i) minZ = fminf(minZ, sb::nodeP(c, i).z);
+    }
+    float hitKmh = fabsf(c.speed) * 3.6f;
+    c.throttle = 0;
+    c.brake = 1;
+    r.run(c, 2);
+    sb::V3 f = sb::unit(sb::v3(c.fwd.x, 0, c.fwd.z));
+    float wy = atan2f(-f.x, -f.z);
+    sb::V3 off = sb::qrot(sb::Q{0, sinf(wy * 0.5f), 0, cosf(wy * 0.5f)}, rc);
+    sb::V3 towards;
+    int here = blockedAt(c.origin.x - off.x, c.origin.z - off.z, wy, &towards);
+    printf("%s: into the map's wall at %.0f km/h after %.1f s; a new car where the wreck stands: %d blocked, towards %.2f %.2f %.2f\n", d.name, hitKmh, t,
+           here, towards.x, towards.y, towards.z);
+    CHECK(here > 0, "%s: a new car where the wreck stands would cross the wall (%d)", d.name, here);
+    CHECK(towards.z < 0, "%s: what blocks it is ahead, at the wall (%.2f)", d.name, towards.z);
+    sb::V3 tries[7 + 36];
+    int n = sb::placeTries(f, towards, tries, 7 + 36), got = -1;
+    CHECK(n == 43 && tries[7].z > 1.9f, "%s: the ring search starts away from the wall (%.2f %.2f)", d.name, tries[7].x, tries[7].z);
+    for (int k = 0; k < n && got < 0; ++k)
+        if (!blockedAt(c.origin.x - off.x + tries[k].x, c.origin.z - off.z + tries[k].z, wy, nullptr)) got = k;
+    CHECK(got >= 0, "%s: a clear place near the wreck (try %d)", d.name, got);
+    if (got < 0) { sb::carFree(c); return; }
+    const sb::V3 at = sb::v3(c.origin.x - off.x + tries[got].x, y0, c.origin.z - off.z + tries[got].z);
+    printf("%s: repaired at try %d (%.2f %.2f from where it stood)\n", d.name, got, tries[got].x, tries[got].z);
+    sb::Car n2;
+    initCar(n2, d, at, wy);
+    r.run(n2, 2);
+    int beyond = 0;
+    for (int i = 0; i < n2.n; ++i) {
+        sb::V3 p = sb::nodeP(n2, i);
+        if (p.x > 44 && p.x < 56 && p.y < 3 && p.z < -20.01f) ++beyond;
+    }
+    CHECK(!n2.dead && beyond == 0, "%s: the repaired car stands clear of the wall (%d nodes beyond it)", d.name, beyond);
+    float z0 = n2.origin.z;
+    n2.throttle = -1;
+    n2.handbrake = false;
+    r.run(n2, 3);
+    printf("%s: the repaired car backs away %.2f m\n", d.name, n2.origin.z - z0);
+    CHECK(n2.origin.z - z0 > 1.0f, "%s: and backs away from the wall (%.2f m)", d.name, n2.origin.z - z0);
+    sb::carFree(n2);
+    sb::carFree(c);
+    sb::release(st);
+}
 
 static void testCollisions(const sb::Def& d) {
     printf("collision triangles: %d\n", d.nTris);

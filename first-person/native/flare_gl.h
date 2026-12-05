@@ -11,6 +11,10 @@
 
 namespace flgl {
 const int kMax = 12;
+// The flare's quad in its own units: the halo (radius 1) and the core round the middle, the streak to x 3;
+// every term reaches 0 inside the quad (v93: the halo was cut at y 1, a faint box the user could see at
+// night)
+const float kQuadX = 3.0f, kQuadY = 1.7f;
 const char* kVs = R"(#version 300 es
 precision highp float;
 uniform highp sampler2D uDepth;
@@ -19,14 +23,23 @@ uniform vec3 uEye;
 uniform vec4 uView;     // framebuffer width, height (pixels), the projection's vertical scale, day / night gain
 uniform vec2 uDepthAB;  // a scene point's clip w from its window depth z: y / (z * 2 - 1 - x)
 uniform int uAll;       // the harness: lenses facing away drawn as if they faced the camera (occlusion alone)
+uniform float uBarrel;  // v93: the engine's barrel distortion this frame (its amount; < 0: the pass did not run)
 uniform vec4 uAt[12], uDir[12], uCol[12];  // lens xyz, radius (m); facing xyz; rgb, strength
 out vec2 vQ;
 out vec3 vCol;
 out float vHot;
+// native/barrel.h inverse() (keep the two alike): the screen point the barrel pass shows q at
+vec2 unbarrel(vec2 q, float a) {
+    float rq = length(q);
+    if (a <= 0.0 || rq < 1e-7) return q;
+    float k = 1.0 - 0.1 * a, r = rq / k;
+    for (int i = 0; i < 4; ++i) r -= (r * k + 0.05 * a * r * r * r - rq) / (k + 0.15 * a * r * r);
+    return q * (r / rq);
+}
 void main() {
     int i = gl_VertexID / 6, k = gl_VertexID - i * 6;
     vec2 c = vec2(k == 1 || k == 2 || k == 4 ? 1.0 : -1.0, k == 2 || k == 4 || k == 5 ? 1.0 : -1.0);
-    vQ = c * vec2(3.0, 1.0);
+    vQ = c * vec2(3.0, 1.7);
     vCol = vec3(0.0);
     vHot = 0.0;
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);  // outside the clip volume: nothing, unless shown below
@@ -52,7 +65,16 @@ void main() {
     // the lens's glare on screen: its radius at this distance, never under 3 pixels (a far headlight still
     // glares), never over 9 % of the height
     float r = clamp(uAt[i].w * uView.z / clip.w * 0.5 * uView.y, 3.0, 0.09 * uView.y) * (0.6 + 0.4 * look);
-    gl_Position = vec4(ndc + vQ * (r * 2.0 / uView.xy), 0.0, 1.0);
+    // v93: with the engine's barrel distortion on (the user's phone), where its pass shows the lamp, as large
+    // as it shows it there, darkened at the edges as it darkens the picture (native/barrel.h vignette())
+    vec2 p = ndc;
+    if (uBarrel >= 0.0) {
+        p = unbarrel(ndc, uBarrel);
+        float rp = length(p), rn = length(ndc);
+        r *= rn > 1e-5 ? rp / rn : 1.0 / (1.0 - 0.1 * uBarrel);
+        s *= 1.0 - clamp((rp * (0.9 + 0.05 * rp * rp) - 0.6) * 1.5, 0.0, 1.0) * 0.2;
+    }
+    gl_Position = vec4(p + vQ * (r * 2.0 / uView.xy), 0.0, 1.0);
     vCol = uCol[i].rgb * s;
     vHot = hot;
 }
@@ -70,12 +92,14 @@ void main() {
     float streak = exp(-abs(vQ.y) * 18.0) * ax * ax * (0.15 + 0.6 * vHot);
     float peak = max(vCol.r, max(vCol.g, vCol.b));
     vec3 c = vCol * (halo + streak) + mix(vCol, vec3(peak), 0.6) * core * (0.7 + 0.3 * vHot);
+    // nothing left at the quad's edges (v93): the halo fades out before y 1.7, everything before x 3
+    c *= (1.0 - smoothstep(1.2, 1.7, abs(vQ.y))) * (1.0 - smoothstep(2.4, 3.0, abs(vQ.x)));
     outColor = vec4(c, 0.0);
 }
 )";
 
 GLuint gProg, gVao;
-GLint gLoc[10];  // uDepth uVp uEye uView uDepthAB uAll uAt uDir uCol
+GLint gLoc[11];  // uDepth uVp uEye uView uDepthAB uAll uAt uDir uCol uBarrel
 bool gTried, gOk;
 bool gOff;      // the harness: "flare off" draws none (frames with and without)
 bool gAll;      // the harness: "flare all" (lenses facing away drawn: occlusion alone)
@@ -89,8 +113,41 @@ float gNdcAll[2 * kMax];  // the harness (v92): every flare on screen by gGbVp, 
 GLint gVpPic[4], gVpUi[4];  // the overlay: the viewport the flares were drawn through (the 3D picture's), the UI's
 bool gVpKnown;  // the 3D picture's viewport was seen this frame (else the UI's is used)
 unsigned gAt = ~0u;  // the frame last drawn
+// v93: the engine's barrel distortion pass (native/barrel.h): its program (known by its uniforms when it is
+// linked), the amount it drew with and the frame, the viewport it drew the picture to the screen with
+GLuint gBarrelProg;
+GLint gBarrelAmount = -1;
+float gBarrel = -1;  // the amount last drawn with (-1: never)
+unsigned gBarrelAt = ~0u;
+GLint gBarrelVp[4];
+bool gBarrelScreen;  // it drew to the screen (its viewport is the picture's)
 
-inline void forget() { gTried = gOk = false; gProg = gVao = 0; }
+inline void forget() { gTried = gOk = false; gProg = gVao = 0; gBarrelProg = 0; gBarrelAmount = -1; gBarrelAt = ~0u; }
+
+// Engine glLinkProgram: the barrel pass is the program with uAmount, uRandom and uPixelSize.
+inline void noteLink(GLuint p) {
+    if (!p) return;
+    const GLint a = glGetUniformLocation(p, "uAmount");
+    if (a >= 0 && glGetUniformLocation(p, "uRandom") >= 0 && glGetUniformLocation(p, "uPixelSize") >= 0) {
+        gBarrelProg = p;
+        gBarrelAmount = a;
+    } else if (p == gBarrelProg) {
+        gBarrelProg = 0;
+        gBarrelAmount = -1;
+    }
+}
+// Engine glDrawArrays with program cur: the barrel pass's amount this frame.
+inline void onDraw(GLuint cur, unsigned frame) {
+    if (!cur || cur != gBarrelProg || gBarrelAmount < 0) return;
+    float a = 0;
+    glGetUniformfv(cur, gBarrelAmount, &a);
+    gBarrel = fminf(1.0f, fmaxf(0.0f, a));
+    gBarrelAt = frame;
+    GLint fb = -1;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    gBarrelScreen = fb == 0;
+    if (gBarrelScreen) glGetIntegerv(GL_VIEWPORT, gBarrelVp);
+}
 
 inline bool ready() {
     if (gTried) return gOk && glIsProgram(gProg);
@@ -104,8 +161,8 @@ inline bool ready() {
         GLint ok = 0;
         glGetProgramiv(gProg, GL_LINK_STATUS, &ok);
         gOk = ok != 0;
-        static const char* names[9] = {"uDepth", "uVp", "uEye", "uView", "uDepthAB", "uAll", "uAt", "uDir", "uCol"};
-        for (int i = 0; i < 9 && gOk; ++i) gLoc[i] = glGetUniformLocation(gProg, names[i]);
+        static const char* names[10] = {"uDepth", "uVp", "uEye", "uView", "uDepthAB", "uAll", "uAt", "uDir", "uCol", "uBarrel"};
+        for (int i = 0; i < 10 && gOk; ++i) gLoc[i] = glGetUniformLocation(gProg, names[i]);
         glGenVertexArrays(1, &gVao);
     }
     if (vs) glDeleteShader(vs);
@@ -185,8 +242,11 @@ inline void draw(unsigned frame, const float* env, const GLint* picVp) {
     gForced = gAll ? n - gFacing : 0;
     GLint view[4], prog = 0, active = 0, vao = 0, t0 = 0, src[2], dst[2], eq[2];
     glGetIntegerv(GL_VIEWPORT, view);
-    const GLint* pv = picVp ? picVp : view;
-    gVpKnown = picVp != nullptr;
+    // the picture's viewport: the barrel pass's when it drew the picture to the screen this frame (v93; the
+    // tonemap pass then draws into its texture), else the tonemap pass's, else the UI's
+    const bool barrel = gBarrelAt == frame;
+    const GLint* pv = barrel && gBarrelScreen ? gBarrelVp : picVp ? picVp : view;
+    gVpKnown = pv != view;
     for (int k = 0; k < 4; ++k) gVpPic[k] = pv[k], gVpUi[k] = view[k];
     glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
@@ -210,6 +270,7 @@ inline void draw(unsigned frame, const float* env, const GLint* picVp) {
     glUniform4fv(gLoc[3], 1, viewU);
     glUniform2f(gLoc[4], a, b);
     glUniform1i(gLoc[5], gAll ? 1 : 0);
+    glUniform1f(gLoc[9], barrel ? gBarrel : -1.0f);
     glUniform4fv(gLoc[6], n, at);
     glUniform4fv(gLoc[7], n, dir);
     glUniform4fv(gLoc[8], n, col);

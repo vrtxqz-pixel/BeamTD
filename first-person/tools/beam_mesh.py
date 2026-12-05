@@ -287,6 +287,18 @@ class Materials:
                                     self.mats[k] = m
         self.tex = {}
 
+    def locate(self, rel, here=None):
+        """The file texture() would read for rel (v93: the detail maps read its DDS header), or None."""
+        if not rel or not isinstance(rel, str) or rel.startswith('@'):
+            return None
+        base = rel.lstrip('/')
+        stem, _ = os.path.splitext(base)
+        for r in ([here] if here else []) + self.roots:
+            for c in [os.path.join(r, base)] + [os.path.join(r, stem + ext) for ext in ('.dds', '.DDS', '.png', '.jpg')]:
+                if os.path.exists(c):
+                    return c
+        return None
+
     def texture(self, rel, cap=512, here=None):
         if not rel or not isinstance(rel, str) or rel.startswith('@'):  # '@...': made by the game at run time
             return None

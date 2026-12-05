@@ -695,6 +695,21 @@ def build_vehicle(db, main_name, config, log=None):
             if i is not None:
                 v.ref[k[:-1]] = i
 
+    # camerasInternal (v93): BeamNG's inside cameras (the "dash" one is the driver's eye), each held by
+    # up to six nodes of the cab
+    v.cameras = []
+    for row in process_table(main.get('camerasInternal', [])):
+        row = resolve_value(row, variables)
+        kind = row.get('type')
+        try:
+            pos = [float(row.get('x')), float(row.get('y')), float(row.get('z'))]
+        except (TypeError, ValueError):
+            continue
+        ids = [ni(row.get('id%d:' % k)) for k in range(1, 7)]
+        ids = [i for i in ids if i is not None]
+        if isinstance(kind, str) and len(set(ids)) >= 3:
+            v.cameras.append({'type': kind, 'pos': pos, 'fov': num(row.get('fov'), 65.0), 'nodes': ids})
+
     # rails (dict of named node polylines) and slide nodes held on them: the steering rack slides
     # between the Covet's subframe nodes this way, and nothing else keeps it from swinging
     rails = main.get('rails') if isinstance(main.get('rails'), dict) else {}
