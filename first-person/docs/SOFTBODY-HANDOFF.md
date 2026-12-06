@@ -30,7 +30,24 @@
   plane into the hinge); turning, a side hit or the car's spin swing it. The Covet's hinge line leans, so its door
   falls shut by itself; the Pessima's and D-Series' hang open. A door's angle measured about its crushed hinge and
   pillar read 112 degrees where its strap said 62: the test reads the strap beam's length instead.
-- Tests: TESTS_V97
+- Drawing: the crease smoothing (sb_smooth.h) leaves out the beams joining a door to the body (a door is its own
+  panel): an open door had been drawn bent back towards its frame, and the Pessima's 90 km/h wreck (front doors
+  open) failed test_softbody's "rounder" check (8.1 -> 7.6 degrees); now 8.2 -> 7.4. test_particles made robust:
+  its pool check failed about one run in three on 2 busy vCPUs (the caller, which works too, finished all 50
+  rounds first); it now runs more rounds, yielding, until a pool thread takes a slice.
+- Tests: the full suite 465 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves
+  classes.dex aside; v96: 462), 30 min on 2 vCPUs; new in it: rh_softbody's doors run (3 checks: every door latched
+  at spawn, both given and swung out by `sb unlatch 0 6`, the windows whole) and test_softbody's door checks, on all
+  three v97 cars (the Pessima and D-Series at the log's end): no door opens driving hard, from a 15 km/h knock on the
+  driver's door, a 3 m drop or a 50 km/h wall crash; 50 km/h into the driver's door opens the Covet's and the
+  D-Series' latch, 80 km/h into a wall the Pessima's two front doors (out to 71 degrees); flung open at 6, 12 and
+  24 m/s a door stops at its strap (71-80 degrees), never goes inside its frame, stays on its hinges, its window whole
+  at 6 m/s. A first run (`make-test-run1.txt`) failed three, all fixed: test_particles' pool check (flaky on 2 busy
+  vCPUs, also standalone), the doors run's windows (`sb unlatch` then pushed every door node out alike, wrenching
+  the door against its hinge) and the Pessima's crease "rounder" check (above). All four ABIs built; the APK's
+  libraries are those builds byte for byte. The solver's desktop cost is unchanged within run-to-run noise (the
+  Covet's 6 s at full throttle: v96 155.0 ms per simulated second, v97's two runs 154.9 and 159.5). In the engine
+  (evidence): the Pessima's four doors unlatched and swung out, the front ones wide, windows whole.
 - Next: the user's phone test of v96 and v97 (the drops, the doors), and the FPS overlay's numbers typed out.
 - Nothing of v97 is phone-tested. The 60-70 FPS goal on the Adreno 740 at 2400 x 1080 is not measured.
 

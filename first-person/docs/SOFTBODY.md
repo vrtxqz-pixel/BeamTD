@@ -432,6 +432,10 @@ The user's ask after v95: "I also want the doors can be opened when crash just l
   once the beam has given so far that its hardened beamDeform passes beamStrength, whatever share of it
   the damage setting holds; below Low a latch also lets go once bent `kLatchGive` (25 %) out of true.
   At Low a latch keeps BeamNG's own point only.
+- **Drawing:** the crease smoothing (v79, `native/sb_smooth.h`) leaves out the beams joining a door's nodes to
+  the body's, so a door is smoothed as its own panel: one swung open was drawn bent back towards its frame (up
+  to 12 cm), and the Pessima's 90 km/h wreck, its front doors open, rounded only 8.1 to 7.6 degrees; now 8.2 to
+  7.4 (v96: 8.1 to 7.3). Cars converted before v97 have no door nodes and draw as before.
 - **What happens** (Normal; `test_softbody`'s door checks on all three cars): hard driving, a 15 km/h
   knock on the driver's door, a 3 m drop and a 50 km/h wall crash open no door. Into the driver's door
   the Covet's latch gives from 40 km/h (the door stays pushed in, as in a real side hit), the D-Series'
