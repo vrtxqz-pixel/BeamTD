@@ -5,11 +5,15 @@ car (SB_CAR) parked on Grid Map facing its open ground, and Pepper Valley's gas 
   - the same rain with the ground pinned dry, then wet, then with puddles ("rain pin"): the open ground darker when
     wet, the puddles brighter at a glance (they mirror the grey sky), the ground under the parked car and under
     Pepper Valley's canopy left dry (dry under cover);
-  - the streaks alone (frames apart differ where they fall), the drops on the lens alone ("rain drops 40": each a
-    blurred upside-down view, made from the barrel pass's input on Grid Map with the barrel on, from a copy of the
-    frame on Pepper Valley with it off);
+  - the streaks alone (frames apart differ where they fall), the drops on the lens alone ("rain drops 40": v96 after
+    raindrop-fx, made from the barrel pass's input on Grid Map with the barrel on, from a copy of the frame on
+    Pepper Valley with it off);
   - the chase view in full rain (the look to set against the user's reference picture);
   - the inside view: no drops on the lens (the eye covered, 2) and nothing of the rain over the cab;
+  - v96: driving for real, the lens meets the air of the car's speed; on foot, 40 drops and 160 tiny droplets: still,
+    the drops slide down leaving trails and the tiny ones stay; only the drops change the picture, the rest as sharp
+    as without them (no blurred background); the air head-on ("rain air"): at 18 km/h they hold and shake, at
+    90 km/h they spread out off the screen; at 17:30 under the overcast the streaks only lighten (v95: black);
   - under the canopy: the eye covered (1), no new drops; in the open, new drops come with the rain;
   - Fog 100 % on Pepper Valley: the fog hides everything by about 143 m and the map draws about what a 150 m draw
     distance draws, and the GPU no more than in clear weather;
@@ -120,7 +124,8 @@ def get(res, frame, start):
 def stat(s):
     """'rain stat' as numbers"""
     v = {}
-    for k in ('rain', 'fog', 'wet', 'puddles', 'overcast', 'fogamt', 'cap', 'cover', 'streaks', 'drops', 'drawn', 'why', 'sky', 'covered', 'pic', 'voxwet'):
+    for k in ('rain', 'fog', 'wet', 'puddles', 'overcast', 'fogamt', 'cap', 'cover', 'streaks', 'drops', 'drawn', 'why', 'sky', 'covered', 'pic', 'voxwet',
+              'big', 'tiny', 'moving', 'ymean', 'rad', 'wob', 'air', 'lat', 'map', 'merges', 'trails', 'down', 'up', 'out', 'in'):
         m = re.search(r'(?:^| )%s (-?[\d.]+)' % k, s)
         if m:
             v[k] = float(m.group(1))
@@ -187,6 +192,26 @@ for name, ((x, z), head, pitch) in VIEWS.items():
               (f + 91, 'rain show 1 1'), (f + 92, 'rain pin off'), (f + 94, 'shot %s-all' % name)]
     STAT[name] = (f + 72, f + 78, f + 84, f + 89)
     f += 100
+# v96: the drops on the lens, on foot over the open ground (wet, no puddles: the ground still between frames):
+# 40 drops and 160 tiny droplets put on the lens, still: the big ones slide down leaving trails, the tiny ones stay;
+# the drops shown and hidden a frame apart (only they change, the rest as sharp as without them); then the air
+# head-on: at 18 km/h they hold and shake, at 90 km/h they spread out off the screen. (On foot: the harness has no
+# way out of the car, so before the chase view.)
+(ox, oz), ohead, opitch = VIEWS['open']
+steps += [(f, 'tp %.2f 2 %.2f' % (ox, oz)), (f + 1, 'sky view %.1f %d' % (ohead, opitch)), (f + 2, 'rain set 100 30 now'),
+          (f + 3, 'rain pin 100 0'), (f + 4, 'rain show 0 1'), (f + 30, 'rain drops 40 160'), (f + 31, 'rain stat'),
+          (f + 91, 'rain stat'), (f + 92, 'shot drops-still'), (f + 93, 'rain show 0 0'), (f + 94, 'shot drops-off'), (f + 95, 'rain show 0 1'),
+          (f + 96, 'rain drops 40 0'), (f + 97, 'rain air 5'), (f + 98, 'rain stat'), (f + 128, 'rain stat'),
+          (f + 129, 'rain air 25'), (f + 135, 'shot drops-blown'), (f + 144, 'rain stat'), (f + 189, 'rain stat'),
+          (f + 190, 'rain air off'), (f + 191, 'rain drops 0'), (f + 192, 'rain pin off')]
+DROPS = dict(seed=f + 31, still=f + 91, held0=f + 98, held=f + 128, blown=f + 144, gone=f + 189)
+f += 200
+# v96: the streaks late in the day under the overcast (a custom sky at 17:30, the exposure brightening a dim sky):
+# shown and hidden a frame apart, they only ever lighten what is behind them (v95's came out darker: black); two
+# frames without them for the noise
+steps += [(f, 'sky on 17.5 0 45 1'), (f + 1, 'sky view %.1f 2' % ohead), (f + 2, 'rain show 1 0'), (f + 40, 'shot late-streaks'),
+          (f + 41, 'rain show 0 0'), (f + 42, 'shot late-none'), (f + 44, 'shot late-none2'), (f + 45, 'rain show 1 1'), (f + 46, 'sky off')]
+f += 60
 # the chase view in full rain: the drops come with the rain (the look to set against the reference picture)
 steps += [(f, 'sb enter'), (f + 1, 'sb cam 0'), (f + 2, 'rain set 100 30 now'), (f + 3, 'rain show 1 1'), (f + 4, 'rain drops 0'),
           (f + 60, 'rain stat'), (f + 61, 'shot chase-rain')]
@@ -204,6 +229,12 @@ steps += [(f, 'rain set 100 30 now'), (f + 1, 'rain show 1 1'), (f + 10, 'rain d
           (f + 57, 'rain set 0 0 now'), (f + 58, 'rain show 1 1'), (f + 59, 'rain drops 0'), (f + 80, 'gpu finish'), (f + 100, 'gpu programs'), (f + 101, 'gpu'),
           (f + 102, 'rain stat'), (f + 103, 'sb exit')]
 COST = (f + 32, f + 56, f + 100, f + 33, f + 101, f + 34)
+f += 110
+# v96: driving for real (the chase view, still in the car): the lens meets the air of the car's own speed
+steps += [(f, 'sb cam 0'), (f + 2, 'rain set 100 30 now'), (f + 3, 'rain show 1 1'), (f + 4, 'rain drops 0'),
+          (f + 5, 'rain air off'), (f + 6, 'sb drive 1 0 0'), (f + 96, 'rain stat'), (f + 97, 'sb stat 0'), (f + 98, 'shot drive-rain'),
+          (f + 99, 'sb drive 0 0 1')]
+DRIVE = (f + 96, f + 97)
 rc, log, res, pics, allshots = run('grid', level_assets(modfolder, 'grid'), steps, 1)
 check(rc == 0 and get(res, 2, 'bmap load').startswith('loaded'), 'Grid Map loads (rc %d): %s' % (rc, get(res, 2, 'bmap load')[:60]))
 check('slot 0' in get(res, 20, 'sb spawn'), 'the car parks facing the open ground: %s' % get(res, 20, 'sb spawn')[:80])
@@ -225,6 +256,33 @@ check(sc.get('covered') == 0 and sc.get('drops', 0) >= 10 and sc.get('drawn') ==
 si = stat(get(res, INSIDE, 'rain stat'))
 print('inside: %s' % get(res, INSIDE, 'rain stat'))
 check(si.get('covered') == 2 and si.get('drops') == 0 and si.get('drawn') == 0, 'the inside view: the eye covered (2), the 40 drops put on the lens gone at once')
+# v96: driving for real; the drops still, then in the air
+sd = stat(get(res, DRIVE[0], 'rain stat'))
+m = re.search(r'speed ([\d.]+) km/h', get(res, DRIVE[1], 'sb stat'))
+kmh = float(m.group(1)) if m else 0
+print('driving: %s; %.1f km/h' % (get(res, DRIVE[0], 'rain stat'), kmh))
+check(kmh > 20 and sd.get('air', 0) > 0.15 * kmh / 3.6 and sd.get('drawn', 0) == sd.get('drops', -1) > 0,
+      'driving (%.0f km/h): the lens meets the air of its speed (%.1f m/s head-on, the chase camera looking down), %d drops drawn' % (
+          kmh, sd.get('air', 0), sd.get('drawn', 0)))
+D = {k: stat(get(res, fr, 'rain stat')) for k, fr in DROPS.items()}
+for k in ('seed', 'still', 'held0', 'held', 'blown', 'gone'):
+    print('drops %s: %s' % (k, get(res, DROPS[k], 'rain stat')))
+check(D['seed'].get('big', 0) >= 38 and D['seed'].get('tiny', 0) >= 150, 'drops put on the lens: %d drops, %d tiny droplets' % (
+    D['seed'].get('big', 0), D['seed'].get('tiny', 0)))
+def dd(a, b, k):  # how far the drops ran (k: down, up, out, in) between two stats
+    return b.get(k, 0) - a.get(k, 0)
+check(dd(D['seed'], D['still'], 'down') > 0.05 and dd(D['seed'], D['still'], 'up') <= 0.1 * dd(D['seed'], D['still'], 'down') and
+      D['still'].get('trails', 0) > D['seed'].get('trails', 0) and D['still'].get('tiny', 0) >= 140,
+      'still: in 2 s the drops slide down (%.3f of the height down, %.3f up in all), leaving trails (%d), the tiny ones stay (%d)' % (
+          dd(D['seed'], D['still'], 'down'), dd(D['seed'], D['still'], 'up'), D['still'].get('trails', 0) - D['seed'].get('trails', 0),
+          D['still'].get('tiny', 0)))
+held_out, blown_out, blown_in = dd(D['held0'], D['held'], 'out'), dd(D['held'], D['blown'], 'out'), dd(D['held'], D['blown'], 'in')
+check(D['held'].get('wob', 0) > 0.02 and D['held'].get('big', 0) >= 30,
+      '18 km/h head-on: they hold (%d on the lens after 1 s, %.3f of the height outward in all) and shake (%.3f of a radius)' % (
+          D['held'].get('big', 0), held_out, D['held'].get('wob', 0)))
+check(blown_out > 3 * held_out and blown_out > 3 * blown_in and D['gone'].get('big', 99) <= 16,
+      '90 km/h: they spread out (%.3f of the height outward, %.3f in, in 0.5 s) and off the screen (%d of 40 left after 2 s)' % (
+          blown_out, blown_in, D['gone'].get('big', 99)))
 
 if Image and allshots:
     P = {k: img(v) for k, v in pics.items()}
@@ -249,9 +307,33 @@ if Image and allshots:
     print('open: streaks: %.2f %% of the sky changed between frames (without them %.2f %%), %.2f %% of the near ground against none' % (
         100 * st, 100 * st_none, 100 * st_ground))
     check(st > 0.003 and st > 3 * st_none and st < 0.3, 'open: the streaks fall, thin and visible (%.2f %% of the sky moves between frames)' % (100 * st))
-    dr = changed(P['open-drops'], P['open-puddles'])
-    print('open: the drops change %.1f %% of the picture' % (100 * dr))
-    check(0.01 < dr < 0.5, 'open: the drops on the lens show (%.1f %% of the picture)' % (100 * dr))
+    # v96: the drops alone, shown and hidden a frame apart over still wet ground: what they change, and the rest's
+    # sharpness (the mean step between neighbouring pixels) as it was: no blurred background
+    a, b = P['drops-still'], P['drops-off']
+    diff = np.abs(a - b).max(axis=2)
+    dr = float((diff >= 6).mean())
+    rest = diff < 2
+    def sharp(x):
+        y = x.mean(axis=2)
+        return np.abs(np.diff(y, axis=1))[:, :][rest[:, 1:] & rest[:, :-1]].mean()
+    sa, sb = sharp(a), sharp(b)
+    print('drops: they change %.2f %% of the picture; the rest\'s sharpness %.3f with them, %.3f without' % (100 * dr, sa, sb))
+    check(0.002 < dr < 0.2, 'the drops on the lens show (%.2f %% of the picture), crisp' % (100 * dr))
+    check(abs(sa - sb) <= 0.02 * sb, 'the rest of the picture as sharp as without them: no blurred background (%.3f, %.3f)' % (sa, sb))
+    # v96: late in the day under the overcast: of the pixels the streaks change, how many go darker (the sky below
+    # the HUD's tool bar), against two frames without them
+    a, b, c2 = (P[k].mean(axis=2) for k in ('late-streaks', 'late-none', 'late-none2'))
+    top = (slice(int(a.shape[0] * 0.13), int(a.shape[0] * 0.40)), slice(int(a.shape[1] * 0.1), int(a.shape[1] * 0.9)))
+    def darker_share(x, y):
+        d = (x - y)[top]
+        moved = np.abs(d) >= 6  # past the sky's own flicker between frames (2-4 levels)
+        return float((d[moved] < 0).mean()) if moved.any() else 0.0, float(moved.mean()), float(d[moved].mean()) if moved.any() else 0.0
+    dk, mv, mean_d = darker_share(a, b)
+    dk0, mv0, _ = darker_share(c2, b)
+    print('17:30: the sky %.1f; the streaks change %.2f %% of it by 6+ (%.1f %% of those darker, mean %+.1f); without them %.2f %% (%.1f %% darker)' % (
+        b[top].mean(), 100 * mv, 100 * dk, mean_d, 100 * mv0, 100 * dk0))
+    check(mv > 0.001 and mv > 3 * mv0 and dk * mv <= mv0 + 0.0005,
+          'late in the day the streaks only lighten what is behind them (%.1f %% of their pixels darker, mean %+.1f): no black rain' % (100 * dk, mean_d))
     # 'car': the ground under the parked car's sill against the open ground in front of it: a car's roof is too low
     # to count as cover (weather.h wxOpen), so it leaves no dry patch: the ground under it as wet as round it
     UNDER, OPEN = (0.40, 0.62, 0.60, 0.68), (0.30, 0.85, 0.70, 0.98)
@@ -269,7 +351,8 @@ if Image and allshots:
     print('inside: %.3f %% of the cab changed by the rain, %.3f %% between two frames without it' % (100 * cab, 100 * null))
     check(cab <= null + 0.002, 'the inside view: no streaks, splashes or drops over the cab (%.3f %%, noise %.3f %%)' % (100 * cab, 100 * null))
     sheet([[k + '-' + s for s in ('dry', 'raindry', 'wet', 'puddles', 'streaks1', 'drops', 'all')] for k in VIEWS] +
-          [['chase-rain', 'inside-rain', 'inside-none']], pics, os.path.join(out, 'sheet-grid.png'))
+          [['chase-rain', 'inside-rain', 'inside-none'], ['drops-still', 'drops-blown', 'drive-rain'], ['late-streaks', 'late-none', 'drops-off']],
+          pics, os.path.join(out, 'sheet-grid.png'))
 c_all, c_streaks, c_dry = (gpu_cost(res, k) for k in COST[:3])
 for what, cst in (('all of the rain', c_all), ('the streaks alone', c_streaks), ('dry', c_dry)):
     print('GPU (finished at each switch, Mesa) %s: %s' % (what, cst and 'rain %.2f ms of %.2f ms' % cst))
