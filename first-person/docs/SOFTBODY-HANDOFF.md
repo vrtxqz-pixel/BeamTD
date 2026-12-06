@@ -1,6 +1,6 @@
 # BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95, v96, v97 and v98 below)
 
-## v98: doors that open wide, the Civetta Bolide and the ETK K-Series, no spin-out (draft release FIRSTPERSON_BETA98, draft PR stacked on #25)
+## v98: doors that open wide, the Civetta Bolide and the ETK K-Series, no spin-out (draft release FIRSTPERSON_BETA98, draft PR #26 stacked on #25)
 - The user's v97 phone test (2026-12-06): FPS "good" (no numbers typed); the doors open "not enough" (BeamNG-like:
   unlatch in a hard hit and swing on the hinges); the car spins out; the steering wheel turns the wrong way; no
   brake lights; and a sport car from BeamNG's data: the Civetta Bolide (`super`, `350.pc`). A WIP session (commit
