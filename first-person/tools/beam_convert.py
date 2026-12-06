@@ -55,10 +55,16 @@ def euler_xyz(deg):
 # ---- physics ----------------------------------------------------------------------------------
 DOOR_LATCH, DOOR_HINGE, DOOR_STOP = 1, 2, 4  # BeamDef::flags (native/softbody.h kBeamDoorLatch, kBeamDoorHinge, kBeamDoorStop)
 DOOR_STOP_DEG = 70.0                          # how far a door opens on its check strap (door_stops)
-# the strap's stiffness and damping past its stop (N/m, N s/m; split over its beams). v98: 200000 and 500 sprang a
-# door flung open (with doorPop, every unlatched door) straight back shut; with one strap at the latch node alone
-# a door stopped by it bent its window frame and broke the glass (now spread over three, door_stops)
-STRAP_K, STRAP_C, STRAP_REF_KG = 60000.0, 800.0, 22.15  # for a door of STRAP_REF_KG at its strap (door_stops m_eff; the Covet's)
+# the straps' stiffness and damping past their stop. v98: sized per strap (N/m, N s/m for the Covet's door, scaled
+# by each door's inertia at its strap), 200000 and 500 sprang a door flung open straight back shut, 60000 and 800 let
+# a Pessima door flung at 12 m/s swing on to 81 degrees, and 120000 and 2000 stopped a door turned out at 6 m/s in a
+# 60 Hz game frame so hard that it bent the Covet's window frame past its glass's trigger; softer, a narrow door (the
+# Pessima's rear: as fast at its edge, it turns faster) went on past 78. Now the door's straps together hold it as a
+# spring of STRAP_W / far rad/s (far: its far edge from the hinge line), damped at STRAP_ZETA: a door as fast at its
+# edge stops in as many degrees on every car (73-74 at 6 m/s, 75-78 at 12), its window whole at 6 m/s; FENDER_DEG out a
+# stop FENDER_W / far quick stands in for the fender (at 24 m/s: 76-80 degrees; a Pessima rolled over at 100 km/h: 80)
+STRAP_W, STRAP_ZETA = 52.7, 0.61
+FENDER_DEG, FENDER_W = 78.0, 105.4  # the hard stop past it (door_stops)
 
 
 def door_beams(v):
@@ -95,11 +101,29 @@ def door_beams(v):
     return flags, rep, doors
 
 
+def hinge_line(v, dr):
+    """v98: a door's hinge line (native/softbody.h hingeLine picks the same): the two nodes its sprung hinge beams
+    turn it about, on the side (body or door) with fewer distinct ends, most used first, then the lower index.
+    BeamNG hangs the Covet's door from two body nodes; the Pessima's front doors, the D-Series' and the K-Series'
+    by two door nodes (d1, d7), each held in a cage of six or seven body nodes, where v97's two most used body
+    ends made a line across the floor."""
+    uses = ({}, {})  # body ends, door ends
+    for bi in dr['hinge_beams']:
+        b = v.beams[bi]
+        if b['beamSpring'] <= 0:
+            continue
+        door, body = (b['n'][0], b['n'][1]) if b['n'][0] in dr['nodes'] else (b['n'][1], b['n'][0])
+        uses[0][body] = uses[0].get(body, 0) + 1
+        uses[1][door] = uses[1].get(door, 0) + 1
+    side = 1 if 2 <= len(uses[1]) < len(uses[0]) else 0
+    return sorted(uses[side], key=lambda i: (-uses[side][i], i))[:2]
+
+
 def door_stops(v, doors, rep):
     """v97: a check strap for each door with a latch and hinges: bounded beams, slack until the door stands
     open DOOR_STOP_DEG (as real doors' straps stop them; BeamNG 0.22's doors swing on until their fender meets
     them by self-collision, which this physics leaves out), from the latch beam's door end farthest from the
-    hinge axis (the two body nodes the door's sprung hinge beams join most) to that beam's body end. In the
+    hinge axis (hinge_line) to that beam's body end. In the
     door's hinge groups (one each), so it goes when the door tears off. Returns the beams to append."""
     P = np.array([n['pos'] for n in v.nodes], dtype=np.float64)
     out = []
@@ -107,14 +131,7 @@ def door_stops(v, doors, rep):
         dr = doors[name]
         if not dr['latch_beams'] or not dr['hinge_beams']:
             continue
-        uses = {}
-        for bi in dr['hinge_beams']:
-            b = v.beams[bi]
-            if b['beamSpring'] <= 0:
-                continue
-            o = b['n'][1] if b['n'][0] in dr['nodes'] else b['n'][0]
-            uses[o] = uses.get(o, 0) + 1
-        axis = sorted(uses, key=lambda i: (-uses[i], i))[:2]
+        axis = hinge_line(v, dr)
         if len(axis) < 2:
             continue
         a0 = P[axis[0]]
@@ -142,33 +159,44 @@ def door_stops(v, doors, rep):
         # stopped by the latch node alone, a door flung open bent its window frame and broke the glass
         far = max(off_axis(i) for i in dr['nodes'])
         mass = sum(float(v.nodes[i]['weight']) for i in dr['nodes'])
-        # its inertia as the strap feels it at the stop (moment of inertia about the hinge line over the square of how
-        # fast the strap lengthens per radian there): the strap is stiffened with it, so a heavy door on a short strap
-        # (the D-Series': 0.37 -> 0.84 m over 70 deg, the Covet's 0.59 -> 1.87) stops in as few degrees as the Covet's
+        # its moment of inertia about the hinge line (m_eff: as the main strap feels it, for the report)
         inertia = sum(float(v.nodes[i]['weight']) * off_axis(i) ** 2 for i in dr['nodes'])
-        rate = (np.linalg.norm(rot(P[dn], sign * (DOOR_STOP_DEG + 0.5)) - P[bn]) -
-                np.linalg.norm(rot(P[dn], sign * (DOOR_STOP_DEG - 0.5)) - P[bn])) / math.radians(1.0)
-        m_eff = inertia / max(float(rate) ** 2, 1e-6)
-        stiff = m_eff / STRAP_REF_KG
+
+        def rate_of(e, deg=DOOR_STOP_DEG):  # how fast a strap from door node e lengthens per radian at deg
+            return float(np.linalg.norm(rot(P[e], sign * (deg + 0.5)) - P[bn]) -
+                         np.linalg.norm(rot(P[e], sign * (deg - 0.5)) - P[bn])) / math.radians(1.0)
+        m_eff = inertia / max(rate_of(dn) ** 2, 1e-6)
         edge = [i for i in sorted(dr['nodes']) if off_axis(i) > 0.75 * far and i != dn]
         ends = sorted({max(edge, key=lambda i: (P[i][2], -i)), min(edge, key=lambda i: (P[i][2], i))}) if edge else []
         ends = [i for i in ends if abs(P[i][2] - P[dn][2]) > 0.15] + [dn]
+        ends = [e for e in ends if np.linalg.norm(P[e] - P[bn]) >= 1e-3 and
+                np.linalg.norm(rot(P[e], sign * DOOR_STOP_DEG) - P[bn]) > np.linalg.norm(P[e] - P[bn]) * 1.05]
+        # v98: the straps together hold the door as inertia * (STRAP_W / far)^2 about its hinge line (N m/rad; damping
+        # 2 * STRAP_ZETA * inertia * STRAP_W / far): a door flung as fast at its far edge stops in as many degrees, at one damping
+        # ratio, whatever its weight, width and strap geometry (each beam's share by how fast it lengthens there)
+        rr = len(dr['hinge_groups']) * sum(rate_of(e) ** 2 for e in ends)
+        if rr < 1e-9:
+            continue
+        # and, FENDER_DEG out, a stop FENDER_W / far rad/s stiff (where BeamNG's door meets its fender: no
+        # self-collision here): on its soft strap alone a Pessima rolled over at 100 km/h hung its doors at 87 degrees
+        rr_f = len(dr['hinge_groups']) * sum(rate_of(e, FENDER_DEG) ** 2 for e in ends)
+        stages = [(DOOR_STOP_DEG, inertia * (STRAP_W / far) ** 2 / rr, 2.0 * STRAP_ZETA * inertia * STRAP_W / far / rr)]
+        if rr_f > 1e-9:
+            stages.append((FENDER_DEG, inertia * (FENDER_W / far) ** 2 / rr_f, 2.0 * STRAP_ZETA * inertia * FENDER_W / far / rr_f))
         made = 0
         for hinge in sorted(dr['hinge_groups']):  # one in each hinge group: the door keeps its strap until it tears off
             for e in ends:
                 l0 = float(np.linalg.norm(P[e] - P[bn]))
-                l1 = float(np.linalg.norm(rot(P[e], sign * DOOR_STOP_DEG) - P[bn]))
-                if l0 < 1e-3 or l1 <= l0 * 1.05:
-                    continue
-                share = len(dr['hinge_groups']) * len(ends)
-                out.append({'n': (e, bn), 'type': jb.BEAM_BOUNDED, 'beamSpring': 0.0, 'beamDamp': 0.0, 'beamDeform': F32_MAX,
-                            'beamStrength': F32_MAX, 'beamLongBound': l1 / l0 - 1.0, 'beamShortBound': 1.0,
-                            'beamLimitSpring': STRAP_K * stiff / share, 'beamLimitDamp': STRAP_C * stiff / share,
-                            'beamLimitDampRebound': STRAP_C * stiff / share, 'breakGroup': [hinge], 'deformGroup': '',
-                            'deformationTriggerRatio': 0.0, 'part': 'door_stop', 'flags': DOOR_STOP})
-                made += 1
+                for deg, k_beam, c_beam in stages:  # both stages join the same nodes (doorsOf takes the last)
+                    l1 = float(np.linalg.norm(rot(P[e], sign * deg) - P[bn]))
+                    out.append({'n': (e, bn), 'type': jb.BEAM_BOUNDED, 'beamSpring': 0.0, 'beamDamp': 0.0, 'beamDeform': F32_MAX,
+                                'beamStrength': F32_MAX, 'beamLongBound': l1 / l0 - 1.0, 'beamShortBound': 1.0,
+                                'beamLimitSpring': k_beam, 'beamLimitDamp': c_beam,
+                                'beamLimitDampRebound': c_beam, 'breakGroup': [hinge], 'deformGroup': '',
+                                'deformationTriggerRatio': 0.0, 'part': 'door_stop', 'flags': DOOR_STOP})
+                    made += 1
         rep[name].update({'stop_deg': DOOR_STOP_DEG, 'stop_m': [round(L0, 3), round(L1, 3)], 'axis': [v.nodes[i]['id'] for i in axis],
-                          'stop_nodes': [v.nodes[dn]['id'], v.nodes[bn]['id']], 'strap_beams': made, 'mass_kg': round(mass, 1), 'strap_kg': round(m_eff, 2)})
+                          'stop_nodes': [v.nodes[dn]['id'], v.nodes[bn]['id']], 'strap_beams': made, 'mass_kg': round(mass, 1), 'strap_kg': round(m_eff, 2), 'far_m': round(far, 3)})
         # its support beams (push only, door to body: what keeps it out of its frame) no longer break once
         # stretched (BeamNG's past 7 times their length, its self-collision keeping the door out after; here
         # nothing would, and a door swung wide came back through the frame): they go with the hinges instead
@@ -647,20 +675,27 @@ def main():
         W = mesh.world
         axes = W[:3, :3] / np.maximum(np.linalg.norm(W[:3, :3], axis=0, keepdims=True), 1e-12)  # the node's axes (columns)
         bx, by, _ = (math.radians(a) for a in p.get('baseRotation', (0.0, 0.0, 0.0)))
+        mtris, mnrms = mesh.tris, mesh.nrms
         if np.allclose(axes, np.eye(3), atol=1e-4) and (abs(bx) > 1e-6 or abs(by) > 1e-6):
-            # v98: a mesh modelled in place (the ETK K-Series' steering wheel: its node unrotated, so it turned about
-            # the vertical, the wrong way to the eye) is turned in baseRotation's frame (x then y; its z turn only
-            # spins that frame about its own z), as the meshes whose node carries it (the Covet's: x -71)
+            # v98: a mesh whose node is unrotated turns in baseRotation's frame (x then y; its z turn only spins that
+            # frame about its own z), as the meshes whose node carries that turn (the Covet's: x -71). The ETK
+            # K-Series' steering wheel is also modelled lying flat there (its pedals and driveshaft in place): it is
+            # stood up by that turn about its node, or it was drawn lying down, turning about the vertical
             Rx = np.array([[1, 0, 0], [0, math.cos(bx), -math.sin(bx)], [0, math.sin(bx), math.cos(bx)]])
             Ry = np.array([[math.cos(by), 0, math.sin(by)], [0, 1, 0], [-math.sin(by), 0, math.cos(by)]])
             axes = Rx @ Ry
+            if p['func'] == 'steering':
+                at = W[:3, 3] * mesh.unit
+                mtris = (mesh.tris.reshape(-1, 3) - at) @ axes.T + at
+                mnrms = mesh.nrms.reshape(-1, 3) @ axes.T
+        tris = to_engine(np.asarray(mtris).reshape(-1, 3)).reshape(-1, 3, 3)
         pivot = to_engine(W[:3, 3] * mesh.unit)
         rot = np.array(p['rotation'], dtype=float)
         deg = float(np.linalg.norm(rot))
         axis = to_engine(axes @ (rot / deg)) if deg > 1e-9 else np.array([0.0, 1.0, 0.0])
         trans = to_engine(axes @ np.array(p['translation'], dtype=float))
         k = len(prop_rows)
-        nrms = to_engine(mesh.nrms.reshape(-1, 3)).reshape(-1, 3, 3)
+        nrms = to_engine(np.asarray(mnrms).reshape(-1, 3)).reshape(-1, 3, 3)
         builder.add((br.PROP, k), None, tris, nrms, mesh.uvs, list(mesh.mat))
         prop_rows.append((PROP_FUNCS.get(p['func'], 0), p['nodes'], np.linalg.solve(F0, pivot - a0), axis / (np.linalg.norm(axis) or 1.0), trans,
                           deg, p['min'], p['max'], p['offset'], p['multiplier']))

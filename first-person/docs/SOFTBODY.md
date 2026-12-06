@@ -450,6 +450,64 @@ The user's ask after v95: "I also want the doors can be opened when crash just l
   its far edge at that speed; `sb::doorsOf` finds the doors from the flags);
   `sb stat` ends with `doors <open>/<latches>`; `rh_softbody.py`'s doors run.
 
+## v98: doors that open wide, the Civetta Bolide and the ETK K-Series, no spin-out
+
+The user's v97 phone test: the doors open "not enough"; the car spins out; and a sport car from BeamNG's data
+(they chose the Civetta Bolide, `super` with `350.pc`).
+
+- **The hinge line** (`sb::hingeLine`, `tools/beam_convert.py` `hinge_line`, the test's `findDoors`): BeamNG hangs a
+  door either from two body nodes (the Covet's, the Bolide's) or by two door nodes, `d1` and `d7`, each held in a
+  cage of six or seven body nodes (the Pessima's front doors, the D-Series', the K-Series'). v97 took the two body
+  nodes the hinge beams join most, which for a cage is a line across the floor: those doors' straps, the turn
+  that pops them open and the tests' angles were about the wrong axis (an unlatched D-Series door swung 6 degrees
+  in full-lock turns, a K-Series door flung open stopped at 42). Now the side with fewer distinct nodes holds the
+  line: the D-Series' and K-Series' doors swing out to their straps and stay there.
+- **Opening:** a door whose latch lets go gets a 1 rad/s turn outward about its hinge line (`doorPop`, its seal
+  pushing it ajar), and the support beams it squeezes as it opens go with its latch (one sprang the Covet's door
+  shut from 47 degrees). Its check strap is three bounded beams (the latch node and the door's far edge, top and
+  bottom). Together they hold the door about its hinge line as a spring of `STRAP_W / far` rad/s (52.7 m/s over
+  how far its far edge is from the hinge line) damped at `STRAP_ZETA` 0.61, each beam's share by how fast it
+  lengthens at the stop: a door flung as fast at its edge stops in as many degrees whatever its weight, width and
+  strap geometry (73-74 degrees at 6 m/s, 75-78 at 12 on all five cars), its window whole at 6 m/s, also turned out
+  in a 60 Hz game frame (`sb unlatch`), where the WIP's stiffer 120000 / 2000 strap bent the Covet's window frame past
+  its glass's trigger. At 78 degrees a second, twice as quick stop on the same nodes stands in for the fender that
+  stops BeamNG's door (no self-collision here): a door flung at 24 m/s stops at 76-80 degrees, and a Pessima rolled
+  over at 100 km/h hangs its doors at 80 (87 on the strap alone).
+- **When a latch lets go** (`substep`, below Low): as v97, at BeamNG's point or once bent `kLatchGive` (now 10 %)
+  out of true; and, new, once the body at the door's opening has been bent out of shape (`DoorWatch::frame`: the
+  body's beams with both ends within 25 cm of a door node; their rest lengths moved `kFrameBent` 15 cm in all) and
+  the door is pulled 4 % off its striker. A latch's stretch alone could not tell a crash from a drop (the Bolide's
+  2.5 cm latch beam stretches further landing a 3 m drop than in an 80 km/h wall crash); the opening's bending
+  does: 3 m drops 3-7 cm, 15 km/h knocks 5, 50 km/h into a wall 1-25, 64 km/h 11-79, 80 km/h 16-219.
+- **What happens** (Normal; `test_softbody`'s door checks, all five cars): hard driving, a 15 km/h knock, a 3 m
+  drop and a 50 km/h wall crash open no door. Into a wall the Covet's and the Bolide's front doors come open from
+  64 km/h, the Pessima's from 80, the D-Series' at 64 and 100; into the driver's door the struck latch gives from
+  30 km/h (the Covet, D-Series and K-Series; the Bolide from 50, the Pessima from 64). An open door swings with
+  the car (full lock at 40 km/h: out to its strap) and stays on its hinges.
+- **The Civetta Bolide** (`super`, `350.pc`, mid-engined, 344 Nm to the rear wheels): its pop-up headlights are
+  hydros on the light switch (`HydroDef::input` 2, `Car::lights`, moved at their rate; up with the lights, folded
+  without); its rear differential is BeamNG's limited-slip one (`DIF1`: 80 Nm preload, 0.10 lock); two vertices
+  without a normal take their triangle's.
+- **No spin-out** (`sb::tractionThrottle`, the touch GAS being full or nothing): the launch assist eases the
+  throttle the driven tyres cannot take (their peak grip against the engine through the gear, and a slow
+  correction from their slip), and, new, the grip circle: the drive left to the driven tyres shrinks with their
+  sideways slip (`Car::wSide`, all of it at 0.35 m/s, substep's tyre). The Bolide floored in a 60 km/h bend at a
+  third of lock had spun round (coasting it held); now its tail stays within 3.4 degrees, every car's within 7.3
+  (`testSpin`). Only the input changes; the cars are BeamNG's.
+- **The ETK K-Series** (`etkc`, `kc6t_M.pc`): its steering wheel is modelled lying flat at its hub with an unrotated
+  node (the other cars' wheels are modelled in place, their nodes carrying the tilt), so it is stood up by its
+  `baseRotation` about the hub and turns about that column (it had been drawn lying down and turning about the
+  vertical, then orbiting its hub); its tail lamps' `brakelights` is the brake, its dashboard's `lowbeam` a
+  telltale, and a headlight material shining down on its number plate glows without a beam.
+- **Brake lamps:** lit while BRAKE is held, also stopped, until it backs up (`gBrakeLamp`; BRAKE reverses once
+  stopped).
+- **Thin poles** (`mapTriContacts`, 3): a flat triangle sliding edge first onto a pole's corner edge was seen by
+  neither of the skin contacts (a point across a face, an edge across a triangle): the Bolide's low hood went 18 cm
+  into a 25 cm pole at 60 km/h. Where a steep mesh edge's point through a triangle has come inside it across a side
+  since the last pass (at most 2 cm), the triangle is put back out there: 3 cm (the Covet's 7 -> 2). Into a 10 cm
+  pole at 60 km/h the Bolide's wedge nose still wraps it, a panel pinned in front of the pole and one past its side
+  joined by a flat triangle through it: 14 cm (16 before), the one pole check over its 8 cm.
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the
