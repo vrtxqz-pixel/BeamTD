@@ -55,6 +55,10 @@ def euler_xyz(deg):
 # ---- physics ----------------------------------------------------------------------------------
 DOOR_LATCH, DOOR_HINGE, DOOR_STOP = 1, 2, 4  # BeamDef::flags (native/softbody.h kBeamDoorLatch, kBeamDoorHinge, kBeamDoorStop)
 DOOR_STOP_DEG = 70.0                          # how far a door opens on its check strap (door_stops)
+# the strap's stiffness and damping past its stop (N/m, N s/m; split over its beams). v98: 200000 and 500 sprang a
+# door flung open (with doorPop, every unlatched door) straight back shut; with one strap at the latch node alone
+# a door stopped by it bent its window frame and broke the glass (now spread over three, door_stops)
+STRAP_K, STRAP_C, STRAP_REF_KG = 60000.0, 800.0, 22.15  # for a door of STRAP_REF_KG at its strap (door_stops m_eff; the Covet's)
 
 
 def door_beams(v):
@@ -134,24 +138,63 @@ def door_stops(v, doors, rep):
         L1 = float(np.linalg.norm(rot(P[dn], sign * DOOR_STOP_DEG) - P[bn]))
         if L0 < 1e-3 or L1 <= L0 * 1.5:
             continue
+        # v98: the door's far edge at its top and bottom held too (main strap last: native doorsOf takes the last);
+        # stopped by the latch node alone, a door flung open bent its window frame and broke the glass
+        far = max(off_axis(i) for i in dr['nodes'])
+        mass = sum(float(v.nodes[i]['weight']) for i in dr['nodes'])
+        # its inertia as the strap feels it at the stop (moment of inertia about the hinge line over the square of how
+        # fast the strap lengthens per radian there): the strap is stiffened with it, so a heavy door on a short strap
+        # (the D-Series': 0.37 -> 0.84 m over 70 deg, the Covet's 0.59 -> 1.87) stops in as few degrees as the Covet's
+        inertia = sum(float(v.nodes[i]['weight']) * off_axis(i) ** 2 for i in dr['nodes'])
+        rate = (np.linalg.norm(rot(P[dn], sign * (DOOR_STOP_DEG + 0.5)) - P[bn]) -
+                np.linalg.norm(rot(P[dn], sign * (DOOR_STOP_DEG - 0.5)) - P[bn])) / math.radians(1.0)
+        m_eff = inertia / max(float(rate) ** 2, 1e-6)
+        stiff = m_eff / STRAP_REF_KG
+        edge = [i for i in sorted(dr['nodes']) if off_axis(i) > 0.75 * far and i != dn]
+        ends = sorted({max(edge, key=lambda i: (P[i][2], -i)), min(edge, key=lambda i: (P[i][2], i))}) if edge else []
+        ends = [i for i in ends if abs(P[i][2] - P[dn][2]) > 0.15] + [dn]
+        made = 0
         for hinge in sorted(dr['hinge_groups']):  # one in each hinge group: the door keeps its strap until it tears off
-            out.append({'n': (dn, bn), 'type': jb.BEAM_BOUNDED, 'beamSpring': 0.0, 'beamDamp': 0.0, 'beamDeform': F32_MAX,
-                        'beamStrength': F32_MAX, 'beamLongBound': L1 / L0 - 1.0, 'beamShortBound': 1.0,
-                        'beamLimitSpring': 200000.0 / len(dr['hinge_groups']), 'beamLimitDamp': 500.0 / len(dr['hinge_groups']),
-                        'beamLimitDampRebound': 500.0 / len(dr['hinge_groups']), 'breakGroup': [hinge], 'deformGroup': '',
-                        'deformationTriggerRatio': 0.0, 'part': 'door_stop', 'flags': DOOR_STOP})
+            for e in ends:
+                l0 = float(np.linalg.norm(P[e] - P[bn]))
+                l1 = float(np.linalg.norm(rot(P[e], sign * DOOR_STOP_DEG) - P[bn]))
+                if l0 < 1e-3 or l1 <= l0 * 1.05:
+                    continue
+                share = len(dr['hinge_groups']) * len(ends)
+                out.append({'n': (e, bn), 'type': jb.BEAM_BOUNDED, 'beamSpring': 0.0, 'beamDamp': 0.0, 'beamDeform': F32_MAX,
+                            'beamStrength': F32_MAX, 'beamLongBound': l1 / l0 - 1.0, 'beamShortBound': 1.0,
+                            'beamLimitSpring': STRAP_K * stiff / share, 'beamLimitDamp': STRAP_C * stiff / share,
+                            'beamLimitDampRebound': STRAP_C * stiff / share, 'breakGroup': [hinge], 'deformGroup': '',
+                            'deformationTriggerRatio': 0.0, 'part': 'door_stop', 'flags': DOOR_STOP})
+                made += 1
         rep[name].update({'stop_deg': DOOR_STOP_DEG, 'stop_m': [round(L0, 3), round(L1, 3)], 'axis': [v.nodes[i]['id'] for i in axis],
-                          'stop_nodes': [v.nodes[dn]['id'], v.nodes[bn]['id']]})
+                          'stop_nodes': [v.nodes[dn]['id'], v.nodes[bn]['id']], 'strap_beams': made, 'mass_kg': round(mass, 1), 'strap_kg': round(m_eff, 2)})
         # its support beams (push only, door to body: what keeps it out of its frame) no longer break once
         # stretched (BeamNG's past 7 times their length, its self-collision keeping the door out after; here
         # nothing would, and a door swung wide came back through the frame): they go with the hinges instead
-        frame = 0
+        frame = opening = 0
+        latch_of = {}
+        for bi in dr['latch_beams']:
+            latch_of.setdefault(tuple(v.beams[bi]['n']), v.beams[bi]['breakGroup'][0])
+        strap_latch = latch_of.get((dn, bn)) or latch_of.get((bn, dn)) or sorted(dr['latch_groups'])[0]
         for b in v.beams:
             if b['type'] == jb.BEAM_SUPPORT and (b['n'][0] in dr['nodes']) != (b['n'][1] in dr['nodes']):
                 b['beamLongBound'] = F32_MAX
+                # v98: one squeezed as the door swings open (the Covet's beside its hinges: 5 % at 20 deg, at 401 kN/m)
+                # sprang an unlatched door back shut from 47 deg; it goes with the latch instead (it never held the
+                # door out of its frame, which squeezes it the other way)
+                d_n, b_n = (b['n'][0], b['n'][1]) if b['n'][0] in dr['nodes'] else (b['n'][1], b['n'][0])
+                L = float(np.linalg.norm(P[d_n] - P[b_n]))
+                squeeze = min(float(np.linalg.norm(rot(P[d_n], sign * deg) - P[b_n])) for deg in range(5, 75, 5)) / max(L, 1e-6)
+                if squeeze < 0.98:
+                    b['breakGroup'] = [strap_latch]
+                    rep[name].setdefault('opening_dg', []).append(b.get('deformGroup') or '')
+                    opening += 1
+                    continue
                 b['breakGroup'] = [sorted(dr['hinge_groups'])[0]]
                 frame += 1
         rep[name]['frame_supports'] = frame
+        rep[name]['opening_supports'] = opening
     return out
 
 
@@ -212,6 +255,38 @@ def drive_ratios(v):
                 ratio *= float(r)
             cur = devs.get(cur.get('inputName'))
         out[wheel] = ratio if ok else 0.0
+    return out
+
+
+DIFF_OPEN, DIFF_LSD, DIFF_LOCKED = 0, 1, 2
+
+
+def differentials(v):
+    """v98: each differential that splits torque between two wheels: (its name, the two wheel names, type, preload
+    Nm, lock coefficient). Its wheels are those whose device chain first meets it; BeamNG's diffType "lsd" (lsdPreload,
+    lsdLockCoef), "locked" / "welded" (one shaft), anything else open."""
+    devs = {p['name']: p for p in v.powertrain}
+    kids = {}
+    for p in v.powertrain:
+        wheel = p.get('connectedWheel')
+        if not wheel:
+            continue
+        cur, seen = devs.get(p.get('inputName')), set()
+        while cur is not None and cur['name'] not in seen and 'differential' not in str(cur.get('type', '')).lower():
+            seen.add(cur['name'])
+            cur = devs.get(cur.get('inputName'))
+        if cur is not None and 'differential' in str(cur.get('type', '')).lower():
+            kids.setdefault(cur['name'], []).append(wheel)
+    out = []
+    for name, wheels in sorted(kids.items()):
+        if len(wheels) != 2:
+            continue
+        sec = v.sections.get(name, {}) if isinstance(v.sections.get(name), dict) else {}
+        opt = dict(devs[name])
+        opt.update(sec)
+        kind = str(opt.get('diffType', 'open')).lower()
+        t = DIFF_LSD if kind == 'lsd' else DIFF_LOCKED if kind in ('locked', 'welded') else DIFF_OPEN
+        out.append((name, sorted(wheels), t, jb.num(opt.get('lsdPreload'), 0.0), jb.num(opt.get('lsdLockCoef'), 0.0)))
     return out
 
 
@@ -571,6 +646,14 @@ def main():
         F0 = np.stack([e1, e2, cr / math.sqrt(ln)], axis=1)
         W = mesh.world
         axes = W[:3, :3] / np.maximum(np.linalg.norm(W[:3, :3], axis=0, keepdims=True), 1e-12)  # the node's axes (columns)
+        bx, by, _ = (math.radians(a) for a in p.get('baseRotation', (0.0, 0.0, 0.0)))
+        if np.allclose(axes, np.eye(3), atol=1e-4) and (abs(bx) > 1e-6 or abs(by) > 1e-6):
+            # v98: a mesh modelled in place (the ETK K-Series' steering wheel: its node unrotated, so it turned about
+            # the vertical, the wrong way to the eye) is turned in baseRotation's frame (x then y; its z turn only
+            # spins that frame about its own z), as the meshes whose node carries it (the Covet's: x -71)
+            Rx = np.array([[1, 0, 0], [0, math.cos(bx), -math.sin(bx)], [0, math.sin(bx), math.cos(bx)]])
+            Ry = np.array([[math.cos(by), 0, math.sin(by)], [0, 1, 0], [-math.sin(by), 0, math.cos(by)]])
+            axes = Rx @ Ry
         pivot = to_engine(W[:3, 3] * mesh.unit)
         rot = np.array(p['rotation'], dtype=float)
         deg = float(np.linalg.norm(rot))
@@ -617,6 +700,13 @@ def main():
     nrm_err = np.degrees(np.arccos(np.clip((n_rec * rmesh['nrm']).sum(1), -1, 1)))
     step('bound: position error max %.5f m (%d over 1 cm), normal error max %.2f deg' % (
         bind_err.max(initial=0), int((bind_err > 0.01).sum()), nrm_err.max(initial=0)))
+    for vi in np.nonzero(nrm_err > 10)[0][:8]:  # v98: what a normal the nodes cannot carry is bound to
+        nd = rmesh['nodes'][vi]
+        allp = np.concatenate([npos, pseudo])
+        e1, e2 = allp[nd[1]] - allp[nd[0]], allp[nd[2]] - allp[nd[0]]
+        step('  normal off %.0f deg: vertex %d at %s, material %d, nodes %s, frame area %.2e m2, mesh normal %s, rebuilt %s' % (
+            nrm_err[vi], vi, np.round(rmesh['pos'][vi], 3).tolist(), int(rmesh['mat'][vi]) if 'mat' in rmesh and len(rmesh['mat']) == len(rmesh['pos']) else -1,
+            [int(x) for x in nd], np.linalg.norm(np.cross(e1, e2)) / 2, np.round(rmesh['nrm'][vi], 3).tolist(), np.round(n_rec[vi], 3).tolist()))
 
     # ---- materials: the stages baked into one ETC2 texture each, sized by how much of the car they cover
     plain = (0.02, 0.2, 0.0, 0.0)
@@ -662,6 +752,14 @@ def main():
         e = lamp_keys[lname]
         terms = br.lamp_terms(e.get('simpleFunction'))
         kind = br.lamp_kind(lname, terms)
+        tr = np.concatenate([t for t, _, _ in lamp_parts[key]])
+        nv = np.concatenate([n for _, n, _ in lamp_parts[key]])
+        w = 0.5 * np.linalg.norm(np.cross(tr[:, 1] - tr[:, 0], tr[:, 2] - tr[:, 0]), axis=1) + 1e-9
+        out_n = (nv.mean(axis=1) * w[:, None]).sum(axis=0)
+        if kind == br.LAMP_HEAD and out_n[2] > -0.5 * (np.linalg.norm(out_n) or 1.0):
+            # v98: headlight material not facing forward (the K-Series' shining down on its number plate) glows, casts no
+            # beam; every headlight of the four cars faces forward (z -0.9 or less)
+            kind = br.LAMP_OTHER
         mid = builder.mat_ids[key]
         two = mats_out[mid][1] & br.FLAG_TWO_SIDED
         cut = kind == br.LAMP_DASH and e.get('off') in HIDDEN_MATS  # a telltale BeamNG hides when off: its icon's shape
@@ -680,10 +778,6 @@ def main():
             mat_rep.append({'name': e['on'] + ' (lit)', 'texture': list(textures[ti][:2]) if ti >= 0 else None, 'flags': flags, 'area_m2': 0.0})
         intense = e.get('on_intense')
         strengths = (0.7, 1.0) if isinstance(intense, str) and br.lamp_usable({'on': intense}) else (1.0, 1.0)
-        tr = np.concatenate([t for t, _, _ in lamp_parts[key]])
-        nv = np.concatenate([n for _, n, _ in lamp_parts[key]])
-        w = 0.5 * np.linalg.norm(np.cross(tr[:, 1] - tr[:, 0], tr[:, 2] - tr[:, 0]), axis=1) + 1e-9
-        out_n = (nv.mean(axis=1) * w[:, None]).sum(axis=0)
         lamp_sets.setdefault(lamp_parts[key][0][2], []).append(len(lamp_pts))
         lamp_pts.append((tr.mean(axis=1) * w[:, None]).sum(axis=0) / w.sum())
         lamp_nrm.append(out_n / (np.linalg.norm(out_n) or 1.0))
@@ -758,8 +852,9 @@ def main():
                            f(b.get('beamDampRebound', b['beamDamp'])), f(b.get('beamLimitDampRebound', b.get('beamLimitDamp', 1.0))),
                            f(dl), f(b.get('deformLimitExpansion', dl)))
     for h in v.hydros:
-        # input byte: 0 steering; 1 anything else (the D-Series' tailgate struts), which the game holds at rest
-        steering = 0 if h['input'] in ('steering', 'steering_input') else 1
+        # input byte: 0 steering; 2 (v98) the lights (the Civetta Bolide's pop-up headlights); 1 anything else (the
+        # D-Series' tailgate struts), which the game holds at rest
+        steering = 0 if h['input'] in ('steering', 'steering_input') else 2 if h['input'] in ('lowhighbeam', 'lights') else 1
         out += struct.pack('<HHHBB11f', h['n'][0], h['n'][1], gid(h['breakGroup']), steering, 0, f(h['factor']), f(h['inLimit']),
                            f(h['outLimit']), f(h['inRate']), f(h['outRate']), f(h['autoCenterRate']), f(h['beamSpring']),
                            f(h['beamDamp']), f(h['beamDeform']), f(h['beamStrength']), f(h['beamPrecompression']))
@@ -856,6 +951,15 @@ def main():
             body += PROP.pack(fn, *[int(x) for x in nd], *[float(x) for x in pc], *[float(x) for x in axis], *[float(x) for x in trans],
                               deg, float(lo), float(hi), float(offset), float(mult))
         out += b'PRP1' + struct.pack('<I', len(body)) + body
+    # DIF1 (v98): the differentials that are not open (native/softbody.h DiffDef); none: no section, the car as before
+    wheel_index = {w['name']: i for i, w in enumerate(v.wheels)}
+    diffs = [(wheel_index[a], wheel_index[b], t, pre, lock) for _, (a, b), t, pre, lock in differentials(v)
+             if t != DIFF_OPEN and a in wheel_index and b in wheel_index][:8]
+    if diffs:
+        body = struct.pack('<I', len(diffs)) + b''.join(struct.pack('<4B2f', a, b, t, 0, pre, lock) for a, b, t, pre, lock in diffs)
+        out += b'DIF1' + struct.pack('<I', len(body)) + body
+    step('differentials: %s' % (', '.join('%s %s %s' % (n, '/'.join(w), ('open', 'limited-slip %.0f Nm + %.2f' % (pre, lock), 'locked')[t])
+                                          for n, w, t, pre, lock in differentials(v)) or 'none'))
     kind_of = {mid: material_look(mname.split('@')[0], baked.get(mname.split('@')[0], (0, 0, 0))[1], paint)[0] for mname, mid in builder.mat_ids.items()}
     ao_kind = {}
     for kind in sorted(set(kind_of.values())):

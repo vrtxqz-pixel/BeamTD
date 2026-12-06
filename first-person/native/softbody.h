@@ -95,7 +95,7 @@ struct BeamDef {
 // beam slack until the door stands about 70 degrees open); 0 in older files
 enum { kBeamDoorLatch = 1, kBeamDoorHinge = 2, kBeamDoorStop = 4 };
 struct HydroDef {
-    uint16_t a, b, group; uint8_t input, pad;  // input 0: steering; else (a tailgate's struts) held at rest length
+    uint16_t a, b, group; uint8_t input, pad;  // input 0: steering; 2 (v98): the lights (lowhighbeam); else (a tailgate's struts) held at rest length
     float factor, inLim, outLim, inRate, outRate, centerRate, k, c, deform, strength, precomp;
 };
 struct TorsDef { uint16_t n[4]; uint16_t group, pad; float k, c, deform, strength; };
@@ -114,6 +114,11 @@ static_assert(sizeof(SlideDef) == 32, "sbc layout");
 
 struct WheelShape { int32_t dims[3]; float centre[3]; const uint8_t* vox; };
 const int kMaxWheels = 16, kMaxTorque = 64, kMaxGears = 16;
+// v98 (DIF1): a differential between two wheels; type 0 open, 1 limited-slip (BeamNG's lsdPreload Nm + lsdLockCoef x
+// the torque into it, passed from the faster wheel to the slower), 2 locked
+struct DiffDef { uint8_t a, b, type, pad; float preload, lock; };
+static_assert(sizeof(DiffDef) == 12, "sbc layout");
+const int kMaxDiffs = 8;
 
 // ---- the look (version 2: the MSH1 section, tools/beam_render.py) ----
 // A vertex: three nodes and coefficients, p = n0 + c0 e1 + c1 e2 + c2 e3 (e1 = n1 - n0, e2 = n2 - n0,
@@ -251,6 +256,8 @@ struct Def {
     int nDetail = 0;
     const PropDef* props = nullptr;    // PRP1 (v94): the props, or null
     int nProps = 0;
+    const DiffDef* diffs = nullptr;    // DIF1 (v98): the differentials that are not open, or null
+    int nDiffs = 0;
     float steerLock = 450;             // the steering wheel's turn at full lock, degrees
 };
 
@@ -780,6 +787,20 @@ inline bool defLoad(Def& d, const uint8_t* data, size_t n, char* err, size_t err
                 d.nDetail = (int)nd;
             }
             if (r.bad || r.at > end) return fail("truncated look section");
+        } else if (!memcmp(h, "DIF1", 4)) {
+            // DIF1 (v98): count, then the differentials (DiffDef)
+            uint32_t nf = 0;
+            r.get(&nf);
+            if (r.bad || nf > (uint32_t)kMaxDiffs || 4 + sizeof(DiffDef) * (size_t)nf > size) return fail("bad differentials");
+            d.diffs = (const DiffDef*)r.take(sizeof(DiffDef) * (size_t)nf);
+            if (r.bad) return fail("truncated differentials");
+            for (uint32_t i = 0; i < nf; ++i) {
+                const DiffDef& D = d.diffs[i];
+                if (D.a >= d.nWheels || D.b >= d.nWheels || D.a == D.b || D.type > 2 || !(D.preload >= 0 && D.preload < 1e5f) ||
+                    !(D.lock >= 0 && D.lock < 100))
+                    return fail("differential out of range");
+            }
+            d.nDiffs = (int)nf;
         } else if (!memcmp(h, "PRP1", 4)) {
             // PRP1 (v94): count, the steering wheel's lock, the props; a vertex's slot past the count is a bad file
             uint32_t np = 0;
@@ -1173,8 +1194,14 @@ const float kOutSpeed = 3.0f;  // m/s, the fastest a node inside the level is le
 // about 0.38 m and cracks its windshield; Low keeps BeamNG's values; High is softer still.
 const float kDamageLow = 1.0f, kDamageNormal = 0.4f, kDamageHigh = 0.2f;
 // v97: below Low, how far out of true a door's latch beam may be bent (its rest length over its length at spawn,
-// stretched or squeezed) before it lets go (substep)
-const float kLatchGive = 1.25f;
+// stretched or squeezed) before it lets go (substep). v98 (the user: doors open "not enough"): 1.25 -> 1.10
+// (knocks and 3 m drops bend a latch 1.02 at most, side hits from 30 km/h 1.11 and more)
+const float kLatchGive = 1.10f;
+// v98: below Low, how far a door's latch beam may be pulled out (its length over its length at spawn, bent or
+// not) before it lets go, checked every substep: the Covet's latches are never bent in a frontal crash, only
+// pulled (13-15 % at 80-100 km/h, sampled once a frame). 1.07 let a 3 m drop's landing open a Covet door; 1.09
+// does not and opens its doors from 64 km/h into a wall (1.11: from 80)
+const float kLatchPull = 1.09f;
 
 // What a hit breaks (the radius the caller carves, 0 none). The car itself must be moving into it: a
 // crushed node ringing at the speed cap on a parked wreck dug the car through the floor and into
@@ -1235,6 +1262,9 @@ struct Car {
     float steerState = 0;    // hydro command after its rate limit
     float steerRate = 8;     // that limit, input units a second (stepBegin), applied every substep
     float wheelShown = 0;    // v95: the steering wheel as drawn (PRP1), turned at a driver's pace (stepBegin)
+    float lights = 0;        // v98: the light switch (0 off, 1 low or high beam), set by the caller every frame
+    float lightsState = 0;   // v98: what the hydros that follow it (HydroDef::input 2) see, moved at their rate (substep)
+    float launchEase = 1;    // v98: the touch throttle's share the launch assist lets through (tractionThrottle)
     // time
     float acc = 0;           // substep accumulator
     float timeScale = 1;     // < 1 when the frame budget made it run slow
@@ -1545,10 +1575,82 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
     return true;
 }
 
+// v98 (the user, of v97's doors: "not enough"): a door whose latch lets go is pushed ajar by its compressed
+// seal, then swings on with the car's motion. Its nodes (NodeDef flag 8, joined to the latch's door ends) get
+// this spin about its hinge line (the two body nodes its sprung hinge beams join most), outward. Without it a
+// frontal crash, whose pull is along the closed door, swung an unlatched Covet door 15 degrees and back to 4.
+const float kDoorPop = 1.0f;  // rad/s
+inline void doorPop(Car& c, uint16_t g) {
+    const Def& d = *c.d;
+    int8_t* on = (int8_t*)calloc(d.nNodes, 1);
+    if (!on) return;
+    for (int i = 0; i < d.nBeams; ++i) {
+        const BeamDef& b = d.beams[i];
+        if (b.group != g || !(b.flags & kBeamDoorLatch)) continue;
+        if (d.nodes[b.a].flags & 8) on[b.a] = 1;
+        if (d.nodes[b.b].flags & 8) on[b.b] = 1;
+    }
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (int i = 0; i < d.nBeams; ++i) {
+            const BeamDef& b = d.beams[i];
+            if (on[b.a] == on[b.b] || !(d.nodes[b.a].flags & 8) || !(d.nodes[b.b].flags & 8)) continue;
+            on[b.a] = on[b.b] = 1;
+            grew = true;
+        }
+    }
+    int ends[32], uses[32], nEnds = 0;
+    for (int i = 0; i < d.nBeams; ++i) {
+        const BeamDef& b = d.beams[i];
+        if (!(b.flags & kBeamDoorHinge) || b.k <= 0 || c.broken[i] || on[b.a] == on[b.b]) continue;
+        const int e = on[b.a] ? b.b : b.a;
+        int k = 0;
+        while (k < nEnds && ends[k] != e) ++k;
+        if (k == nEnds && nEnds < 32) { ends[nEnds] = e; uses[nEnds++] = 0; }
+        if (k < nEnds) ++uses[k];
+    }
+    int ax[2] = {-1, -1};
+    for (int a = 0; a < 2; ++a) {
+        int best = -1;
+        for (int k = 0; k < nEnds; ++k)
+            if (ends[k] != ax[0] && (best < 0 || uses[k] > uses[best])) best = k;
+        ax[a] = best >= 0 ? ends[best] : -1;
+    }
+    if (ax[0] >= 0 && ax[1] >= 0) {
+        const V3 p0 = v3(c.x[ax[0]], c.y[ax[0]], c.z[ax[0]]);
+        V3 k = v3(c.x[ax[1]], c.y[ax[1]], c.z[ax[1]]) - p0;
+        const float kl = len(k);
+        V3 cm = v3(0, 0, 0), dm = v3(0, 0, 0);
+        float ms = 0, dms = 0;
+        for (int i = 0; i < d.nNodes; ++i) {
+            const V3 p = v3(c.x[i], c.y[i], c.z[i]) * c.mass[i];
+            cm = cm + p; ms += c.mass[i];
+            if (on[i]) { dm = dm + p; dms += c.mass[i]; }
+        }
+        if (kl > 0.05f && dms > 0 && ms > 0) {
+            k = k * (1.0f / kl);
+            V3 out = dm * (1.0f / dms) - cm * (1.0f / ms);
+            out = out - k * dot(k, out);
+            float s = 0;
+            for (int i = 0; i < d.nNodes; ++i)
+                if (on[i]) s += dot(cross(k, v3(c.x[i], c.y[i], c.z[i]) - p0), out);
+            const float w = s >= 0 ? kDoorPop : -kDoorPop;
+            for (int i = 0; i < d.nNodes; ++i) {
+                if (!on[i]) continue;
+                const V3 v = cross(k, v3(c.x[i], c.y[i], c.z[i]) - p0) * w;
+                c.vx[i] += v.x; c.vy[i] += v.y; c.vz[i] += v.z;
+            }
+        }
+    }
+    free(on);
+}
+
 inline void breakGroup(Car& c, uint16_t g) {
     if (g == kNoGroup || g >= c.nGroups || c.groupBroken[g]) return;
     c.groupBroken[g] = 1;
     const Def& d = *c.d;
+    for (int i = 0; i < d.nBeams; ++i)
+        if (d.beams[i].group == g && (d.beams[i].flags & kBeamDoorLatch)) { doorPop(c, g); break; }
     for (int i = 0; i < d.nBeams; ++i)
         if (d.beams[i].group == g && !c.broken[i]) { c.broken[i] = 1; ++c.beamsBroken; }
     for (int i = 0; i < d.nHydros; ++i)
@@ -2019,7 +2121,7 @@ inline void substep(Car& c, const World& world, float dt) {
         float Fs = b.k * ext;  // the spring part decides breaking; with the damper's, yielding
         if (b.type != B_BOUNDED) {
             float af = fabsf(Fs);
-            if (af > b.strength) {
+            if (af > b.strength || ((b.flags & kBeamDoorLatch) && c.deformScale < 1.0f && L > c.L0s[i] * kLatchPull)) {
                 c.broken[i] = 1;
                 ++c.beamsBroken;
                 breakGroup(c, b.group);
@@ -2074,10 +2176,20 @@ inline void substep(Car& c, const World& world, float dt) {
     // substep as hydros.lua does (a frame's change at once is a length step that tears the rack off)
     float smx = c.steerRate * dt;
     c.steerState += clampf(c.steer - c.steerState, -smx, smx);
+    bool lightsMoved = false;
     for (int i = 0; i < d.nHydros; ++i) {
         if (c.hBroken[i]) continue;
         const HydroDef& h = d.hydros[i];
         float cmd = h.input ? 0.0f : c.steerState * h.factor;
+        if (h.input == 2) {
+            // v98: a hydro on the lights (the Bolide's pop-up headlights): its length ratio moved at its rate, as steering's
+            if (!lightsMoved) {
+                const float r = fmaxf(c.lights > c.lightsState ? h.outRate : h.inRate, 0.0f) / fmaxf(fabsf(h.outLim - 1.0f), 1e-3f) * dt;
+                c.lightsState += clampf(c.lights - c.lightsState, -r, r);
+                lightsMoved = true;
+            }
+            cmd = c.lightsState * h.factor;
+        }
         float ratio = cmd >= 0 ? 1.0f + cmd * (h.outLim - 1.0f) : 1.0f + cmd * (1.0f - h.inLim);
         float L0 = c.hL0[i] * ratio;
         int a = h.a, e = h.b;
@@ -2183,6 +2295,21 @@ inline void substep(Car& c, const World& world, float dt) {
             wheelTorque = te * gr * 0.9f / nDriven;
         }
     }
+    // v98: limited-slip and locked differentials (DIF1): torque from the faster wheel of the pair to the slower, up to
+    // BeamNG's preload + lock coefficient x the torque into the differential, never past what evens them out this
+    // substep. Open ones (every car before the Civetta Bolide) are not in the file.
+    float diffT[kMaxWheels] = {};
+    for (int k = 0; k < d.nDiffs; ++k) {
+        const DiffDef& D = d.diffs[k];
+        const WheelDef &wa = d.wheels[D.a], &wb = d.wheels[D.b];
+        const float Ia = fmaxf(0.5f * wa.mass * wa.radius * wa.radius, 0.05f), Ib = fmaxf(0.5f * wb.mass * wb.radius * wb.radius, 0.05f);
+        const float dw = c.wSign[D.a] * c.wOmega[D.a] - c.wSign[D.b] * c.wOmega[D.b];  // a's roll ahead of b's
+        const float even = fabsf(dw) * Ia * Ib / ((Ia + Ib) * dt);
+        const float into = fabsf(wheelTorque) * (wa.ratio + wb.ratio);
+        const float T = fminf(D.type == 2 ? 1e9f : D.preload + D.lock * into, even) * (dw > 0 ? 1.0f : -1.0f);
+        diffT[D.a] -= c.wSign[D.a] * T;
+        diffT[D.b] += c.wSign[D.b] * T;
+    }
     // wheels: tyre against the ground, spin, brakes
     for (int i = 0; i < d.nWheels; ++i) {
         const WheelDef& wd = d.wheels[i];
@@ -2249,7 +2376,7 @@ inline void substep(Car& c, const World& world, float dt) {
             c.fx[e] += f.x; c.fy[e] += f.y; c.fz[e] += f.z;
         }
         c.wPrevRim[i] = rim;
-        float torque = wd.powered ? c.wSign[i] * wheelTorque * wd.ratio : 0.0f;
+        float torque = (wd.powered ? c.wSign[i] * wheelTorque * wd.ratio : 0.0f) + diffT[i];
         float brakeT = wd.brake * c.brake + (c.handbrake ? fmaxf(wd.park, wd.brake * 0.5f) : 0.0f);
         float Flong = 0;
         c.wContact[i] = best > 0;
@@ -2478,8 +2605,36 @@ inline bool stepBegin(Car& c, float dt, bool* input) {
         else if (rpmRoad < d.maxRpm * 0.38f && c.gear > 2) { --c.gear; c.shiftT = 0.3f; }
     }
     // sleeping: parked, nobody driving and everything still
-    *input = c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake;
+    *input = c.throttle != 0 || c.brake > 0 || c.steer != 0 || !c.handbrake || c.lights != c.lightsState;  // v98: pop-ups moving
     return !c.asleep || *input;
+}
+
+// v98: the launch assist for the touch GAS (full or nothing): eases the throttle as a driver would when the engine
+// would spin the driven wheels far past their grip (BeamNG's Civetta Bolide: 344 Nm on the rear tyres held them at the
+// rev limiter and the car spun round at 60 km/h). The throttle the tyres can take (their peak grip, as substep's tyre
+// gives it, x radius against the engine's torque through the gear), and a slow correction from their slip. Only the
+// input changes; the car is BeamNG's. Called once a frame with the last step's wheels; reverse and coasting pass
+// straight through.
+const float kLaunchSlip = 1.5f;  // m/s of driven-wheel slip past which the correction eases off (grip peaks at 0.35)
+inline float tractionThrottle(Car& c, float throttle, float dt) {
+    if (throttle <= 0 || !c.d || c.gear < 2) { c.launchEase = 1; return throttle; }
+    const Def& d = *c.d;
+    float slip = 0, grip = 0, need = 0;
+    int nDriven = 0;
+    for (int i = 0; i < d.nWheels; ++i) nDriven += d.wheels[i].powered ? 1 : 0;
+    float peak = 0;  // the engine's most torque: within a frame its revs can climb to it from where they are
+    for (int k = 0; k < d.nTorque; ++k) peak = fmaxf(peak, d.torque[k][1]);
+    const float te = peak * d.gears[c.gear] * 0.9f / (nDriven ? nDriven : 1);
+    for (int i = 0; i < d.nWheels; ++i) {
+        const WheelDef& wd = d.wheels[i];
+        if (!wd.powered || !c.wContact[i]) continue;
+        slip = fmaxf(slip, c.wSlip[i]);
+        grip += wd.fric * (1.15f - 0.25f * clampf(c.wLoad[i] / 6000.0f, 0, 1)) * c.wLoad[i] * wd.radius;  // substep's mu x load
+        need += te * wd.ratio;
+    }
+    const float cap = need > 0 ? clampf(grip / need, 0.2f, 1.0f) : 1.0f;
+    c.launchEase = clampf(c.launchEase + (slip > kLaunchSlip ? -1.0f : 0.5f) * dt, 0.6f, 1.0f);
+    return throttle * cap * c.launchEase;
 }
 
 // The driving HUD's + / - (a sequential shifter): the gearbox stays manual from then on and goes one

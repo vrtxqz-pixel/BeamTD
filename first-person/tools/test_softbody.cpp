@@ -25,6 +25,7 @@ static void testPole(const sb::Def& d);
 static void testSnag(const sb::Def& d);
 static void testLook(const sb::Def& d);
 static void testProps(const sb::Def& d);
+static void testPopups(const sb::Def& d);
 static void testWet(const sb::Def& d);
 static void testDoors(const sb::Def& d);
 
@@ -845,6 +846,7 @@ static void testReal(const char* path, const char* ppm) {
     std::vector<double> hv, rv;
     FILE* strace = getenv("SB_SOUND_TRACE") ? fopen(getenv("SB_SOUND_TRACE"), "w") : nullptr;  // t, physics rpm, heard rpm
     for (int fr = 0; fr < 180; ++fr) {
+        c.throttle = sb::tractionThrottle(c, 1.0f, 1.0f / 30);  // v98: the touch GAS as the game passes it on
         sb::step(c, tw.w, 1.0f / 30);
         sb::visuals(c);
         float before = heard;
@@ -1051,6 +1053,7 @@ static void testReal(const char* path, const char* ppm) {
     testSnag(d);
     testLook(d);
     testProps(d);
+    testPopups(d);
     testWet(d);
     testDoors(d);
     sb::defFree(d);
@@ -1563,6 +1566,69 @@ static void testWet(const sb::Def& d) {
     CHECK(state03 > 0.95f, "%s: the front wheels reach full lock in 0.3 s as before (%.2f)", d.name, state03);
     CHECK(at03 <= sb::kWheelTurn * 0.37f + 1.0f, "%s: the wheel drawn turns at most %.0f deg a second (%.0f deg after 0.3 s)", d.name, sb::kWheelTurn, at03);
     CHECK(fabsf(at18 - c.steerState * d.steerLock) < 1.0f, "%s: and reaches the lock the front wheels hold (%.0f deg of %.0f)", d.name, at18, c.steerState * d.steerLock);
+    sb::carFree(c);
+    // v98 (the user, of v97: the steering wheel "turns the wrong way"): rolling with the steering on, the rim's top
+    // goes the way the car turns
+    int steerProp = -1;
+    for (int k = 0; k < d.nProps; ++k)
+        if (d.props[k].func == sb::PF_STEERING && steerProp < 0) steerProp = k;
+    if (steerProp >= 0) {
+        sb::Car t;
+        initCar(t, d, sb::v3(0, 0.05f, 0), 0);
+        run(t, tw.w, 1);
+        t.handbrake = false;
+        t.throttle = 0.4f;
+        run(t, tw.w, 2.0f);
+        const sb::V3 f0 = t.fwd;
+        t.steer = 1;
+        run(t, tw.w, 1.5f);
+        const float yawRight = -sb::cross(f0, t.fwd).y;  // y up: a turn to the right is clockwise from above
+        float M0[9], o0[3], M1[9], o1[3], N[9];
+        const sb::PropDef& S = d.props[steerProp];
+        sb::propPose(d, S, sb::propValue(S, 0.0f), M0, o0, N);
+        sb::propPose(d, S, sb::propValue(S, copysignf(30.0f, sb::propElectric(d, t, sb::PF_STEERING, true, 0))), M1, o1, N);  // its sign, 30 deg
+        int top = -1;
+        float topY = -1e30f;
+        for (int v = 0; v < d.nVert; ++v)
+            if (d.verts[v].prop == steerProp + 1) {
+                const sb::V3 p = propVertex(d, d.verts[v], M0, o0);
+                if (p.y > topY) topY = p.y, top = v;
+            }
+        const float rimRight = propVertex(d, d.verts[top], M1, o1).x - propVertex(d, d.verts[top], M0, o0).x;  // +x: the car's right
+        printf("%s: steer +1 rolling: the car turns %s (%.3f), the rim's top moves %s (%.3f m)\n", d.name, yawRight > 0 ? "right" : "left", yawRight,
+               rimRight > 0 ? "right" : "left", rimRight);
+        CHECK(fabsf(yawRight) > 0.05f && yawRight * rimRight > 0, "%s: the steering wheel turns the way the car does", d.name);
+        sb::carFree(t);
+    }
+}
+
+// v98: hydros on the lights (the Civetta Bolide's pop-up headlights) rise with the switch on a parked car and
+// fold again with it off
+static void testPopups(const sb::Def& d) {
+    int n = 0;
+    for (int i = 0; i < d.nHydros; ++i) n += d.hydros[i].input == 2;
+    if (!n) { printf("%s: no hydros on the lights\n", d.name); return; }
+    TestWorld tw;
+    tw.build(0);
+    sb::Car c;
+    initCar(c, d, sb::v3(0, 0.05f, 0), 0);
+    run(c, tw.w, 1.5f);
+    auto moved = [&]() {  // the most any of them is off its rest length, as a share of it
+        float m = 0;
+        for (int i = 0; i < d.nHydros; ++i)
+            if (d.hydros[i].input == 2)
+                m = fmaxf(m, fabsf(sb::len(sb::nodeP(c, d.hydros[i].b) - sb::nodeP(c, d.hydros[i].a)) / c.hL0[i] - 1.0f));
+        return m;
+    };
+    const float off0 = moved();
+    c.lights = 1;
+    run(c, tw.w, 2.0f);
+    const float on = moved();
+    c.lights = 0;
+    run(c, tw.w, 2.5f);
+    const float off1 = moved();
+    printf("%s: %d hydros on the lights: off %.3f, switched on %.3f, off again %.3f (length change over rest)\n", d.name, n, off0, on, off1);
+    CHECK(off0 < 0.02f && on > 0.1f && off1 < 0.03f, "%s: the pop-up headlights rise with the lights on a parked car and fold with them off", d.name);
     sb::carFree(c);
 }
 
@@ -2354,8 +2420,8 @@ static void testDoors(const sb::Def& d) {
             r2.take(c, doors);
         }
         sb::carFree(c);
-        printf("doors driving hard (60 km/h, a full stop, full lock both ways): %d unlatched, %s; dropped from 3 m: %d unlatched\n", r.unlatched,
-               doorList(doors, r).c_str(), r2.unlatched);
+        printf("doors driving hard (60 km/h, a full stop, full lock both ways): %d unlatched, %s; dropped from 3 m: %d unlatched (%s)\n", r.unlatched,
+               doorList(doors, r).c_str(), r2.unlatched, doorList(doors, r2).c_str());
         CHECK(r.unlatched == 0 && !r.dead && widest(r) < 3.0f, "driving hard opens no door: %d unlatched, widest %.1f deg", r.unlatched, widest(r));
         CHECK(r2.unlatched == 0 && !r2.dead, "a 3 m drop onto its wheels opens no door: %d unlatched", r2.unlatched);
     }
@@ -2409,13 +2475,28 @@ static void testDoors(const sb::Def& d) {
             c.vx[n] += outward.x * flung * offAxis(n) / edge;
             c.vz[n] += outward.z * flung * offAxis(n) / edge;
         }
+        if (getenv("SB_G0")) flat.w.gravity = 0;
         for (int fr = 0; fr < 960 && !c.dead; ++fr) {
             sb::step(c, flat.w, 1.0f / 240);
             if (fr % 8 == 7) sb::visuals(c);
             r.take(c, doors);
+            if (getenv("SB_DOORTRACE") && fr % 24 == 0) printf("  t %.2f deg %.1f\n", fr / 240.0f, r.now[left]);
+            if (getenv("SB_DOORTRACE"))
+                for (int g = 0; g < d.nDg; ++g)
+                    if (strstr(d.dg[g].name, "door") && c.dgOn[g] == 1) { printf("  glass %s went at t %.3f, deg %.1f\n", d.dg[g].name, fr / 240.0f, r.now[left]); c.dgOn[g] = 2; }
         }
+        flat.w.gravity = 9.81f;
         int doorGlass = 0;
         for (int g = 0; g < d.nDg; ++g) doorGlass += strstr(d.dg[g].name, "door") && c.dgOn[g];
+        if (getenv("SB_DOORTRACE"))
+            for (int t = 0; t < d.nDgTrig; ++t) {
+                const sb::DgTrigger& tr = d.dgTrig[t];
+                if (!strstr(d.dg[tr.group].name, "door")) continue;
+                const float r0 = c.dgRest[t];
+                if (c.broken[tr.beam] || (r0 > 0 && fabsf(c.L0[tr.beam] - r0) > fmaxf(tr.ratio, 1e-4f) * r0))
+                    printf("  trigger beam %d (%d-%d type %d flags %d group %d) %s: broken %d, L0 %.4f rest %.4f ratio %.4f\n", tr.beam, d.beams[tr.beam].a, d.beams[tr.beam].b,
+                           d.beams[tr.beam].type, d.beams[tr.beam].flags, d.beams[tr.beam].group, d.dg[tr.group].name, c.broken[tr.beam], c.L0[tr.beam], r0, tr.ratio);
+            }
         printf("doors: the driver's door flung open at %.0f m/s: widest %.1f deg, back to %.1f deg at its most inward, then %.1f, hinge groups gone %d, door windows broken %d\n",
                flung, r.open[left], r.least[left], r.now[left], r.hingesGone, doorGlass);
         if (flung == 6.0f) CHECK(r.open[left] > 15.0f && doorGlass == 0, "a door flung at 6 m/s swings open, its window whole: %.1f deg, %d door windows broken", r.open[left], doorGlass);

@@ -81,6 +81,8 @@ LAMP_LIGHT = {LAMP_HEAD: (1.0, 0.95, 0.82), LAMP_TAIL: (1.0, 0.05, 0.02), LAMP_R
               LAMP_SIGNAL: (1.0, 0.5, 0.06)}
 LAMP_FLAT = {LAMP_HEAD: (1.0, 0.97, 0.9), LAMP_TAIL: (1.0, 0.08, 0.04), LAMP_REVERSE: (1.0, 1.0, 1.0),
              LAMP_SIGNAL: (1.0, 0.6, 0.1), LAMP_DASH: (0.3, 1.0, 0.4), LAMP_OTHER: (1.0, 0.9, 0.75)}
+# v98: other names for those electrics (the ETK K-Series' tail lamps and third brake lamp: "brakelights")
+ELECTRIC_ALIASES = {'brakelights': 'brake'}
 
 
 def lamp_terms(fn):
@@ -96,6 +98,7 @@ def lamp_terms(fn):
             f = float(f)
         except (TypeError, ValueError):
             continue
+        k = ELECTRIC_ALIASES.get(k, k)
         if k in ELECTRICS and f != 0:
             out.append((ELECTRICS.index(k), f))
     return out[:4]
@@ -105,7 +108,8 @@ def lamp_kind(name, terms):
     """What a lamp is for, from its glowMap key and electrics: the light it casts (LAMP_LIGHT)."""
     low = name.lower()
     names = {ELECTRICS[i] for i, _ in terms}
-    if low in TELLTALES or 'gauge' in low or any(n.startswith('auto_') for n in names) or names == {'parkingbrake'}:
+    # v98: the K-Series' dashboard low-beam telltale is keyed "lowbeam" (no gauge in its name)
+    if low in TELLTALES or low == 'lowbeam' or 'gauge' in low or any(n.startswith('auto_') for n in names) or names == {'parkingbrake'}:
         return LAMP_DASH
     if any(k in low for k in ('chmsl', 'parking', 'fog', 'marker', 'running')):
         return LAMP_OTHER
@@ -307,6 +311,12 @@ class Builder:
         ids = np.array([self.material(m) for m in mats], dtype=np.int64)
         # winding facing the normals (mirrored flexbodies and Collada nodes flip it)
         fn = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+        zero = np.linalg.norm(nrms, axis=2) < 1e-6
+        if zero.any():  # v98: a vertex without a normal (two in the Civetta Bolide's meshes) takes its triangle's
+            nrms = nrms.copy()
+            fl = np.linalg.norm(fn, axis=1, keepdims=True)
+            unit = np.where(fl > 1e-12, fn / np.maximum(fl, 1e-12), np.array([0.0, 0.0, 1.0]))  # no area (the Bolide's two): up, draws nothing
+            nrms[zero] = np.repeat(unit[:, None, :], 3, axis=1)[zero]
         flip = (fn * nrms.sum(1)).sum(1) < 0
         tris, nrms, uvs = tris.copy(), nrms.copy(), uvs.copy()
         for arr in (tris, nrms, uvs):
