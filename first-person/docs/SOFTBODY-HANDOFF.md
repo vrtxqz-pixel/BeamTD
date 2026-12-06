@@ -1,6 +1,6 @@
 # BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95 and v96 below)
 
-## v96: drops on the screen after raindrop-fx, streaks that are never black (draft release FIRSTPERSON_BETA96, draft PR stacked on #23)
+## v96: drops on the screen after raindrop-fx, streaks that are never black (draft release FIRSTPERSON_BETA96; its draft PR, stacked on #23, still to open)
 - The user's v95 phone test: "FPS feels smooth (i cant send screenshots sorry), but the rain particle are somehow
   black when driving. And can you change the rain drop on screen to this: https://github.com/SardineFish/raindrop-fx
   but remove the blurry background, when the car stops the rain falls down, but when the car speeds up, the rain
@@ -33,7 +33,15 @@
   map, merges, trails and how far the drops ran down, up, outward, inward. The HUD's build label (the FPS
   overlay) says v96 (it still said v93).
 - `tools/test_lensdrops.cpp` (new, in the suite, 22 checks) and `tools/harness/rh_rain.py` (37 checks, 7 new).
-  SUITE_RESULTS_96
+  Tests: the full suite 462 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves
+  classes.dex aside; v95: 433), 28 min on 2 vCPUs; test_softbody on all three v94 cars (the Pessima and D-Series
+  at the log's end). The black streaks before and after (a probe, Grid Map at 800 x 360 in full rain): at 17:30
+  every pixel v95's streaks touched went darker (-16.9 levels on average), v96's lighten them (+13.9); at noon
+  both lighten; at 19:00 (dark, no lamps) v96's do not show. Desktop software GPU: the rain 3.3 ms of a 143 ms
+  frame. Log and probes: the skill ZIP's `logs/first-person/v96/`.
+- Next: the user's ask after v95 (2026-12-06), "I also want the doors can be opened when crash just like beamng
+  does": doors that come unlatched in a hard enough hit and swing on their hinges, as BeamNG's do. Not started.
+  Open v96's draft PR (stacked on #23) first.
 - Nothing of v96 is phone-tested. The user says v95's FPS "feels smooth" (no numbers); the 60-70 FPS goal on
   the Adreno 740 at 2400 x 1080 is not measured.
 
