@@ -1,4 +1,50 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95, v96 and v97 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95, v96, v97 and v98 below)
+
+## v98: doors that open wide, the Civetta Bolide and the ETK K-Series, no spin-out (draft release FIRSTPERSON_BETA98, draft PR #26 stacked on #25)
+- The user's v97 phone test (2026-12-06): FPS "good" (no numbers typed); the doors open "not enough" (BeamNG-like:
+  unlatch in a hard hit and swing on the hinges); the car spins out; the steering wheel turns the wrong way; no
+  brake lights; and a sport car from BeamNG's data: the Civetta Bolide (`super`, `350.pc`). A WIP session (commit
+  a73299b, release FIRSTPERSON_BETA98_WIP) added the unlatch pop, three-point straps, the Bolide's pop-up hydros and
+  limited-slip differential, the launch assist, brake lamps on BRAKE and a first K-Series steering wheel fix; this
+  session finished it (docs/SOFTBODY.md "v98").
+- Found and fixed: the hinge line. The Pessima's front doors, the D-Series' and the K-Series' hang on two door nodes
+  each held in a cage of body nodes; v97 took the two body nodes used most, a line across the floor, so those doors'
+  straps, their pop and the tests' door angles were about the wrong axis (an unlatched D-Series door swung 6 degrees,
+  a flung K-Series door stopped at 42). `sb::hingeLine` / `hinge_line`: the side with fewer distinct nodes.
+- The latch rule: the WIP's "pulled 9 %" could not tell a crash from a drop (the Bolide's 2.5 cm latch beam stretches
+  22 % landing a 3 m drop, 11 % at 80 km/h into a wall; probes in the skin ZIP's `logs/first-person/v98/probe/`).
+  Now below Low a latch also lets go once the body at the door's opening has bent 15 cm in all (`DoorWatch`,
+  `kFrameBent`) and the door is pulled 4 % off its striker; with v97's `kLatchGive` (now 10 %) and BeamNG's point.
+- Straps: the WIP's per-strap stiffness (then 120000 N/m and 2000 N s/m for 22.15 kg at the strap) stopped a door so
+  hard that `sb unlatch 0 6` in the harness broke the Covet's right door window (rh_softbody's one FAIL; the desktop
+  replays it at a 1/60 s frame), and a narrow door (the Pessima's rear) turned on past 78 degrees once softened. Now
+  `door_stops` sizes the three beams together: the door held as a spring of `STRAP_W / far` rad/s (52.7 m/s over its
+  far edge's distance from the hinge line) at damping ratio `STRAP_ZETA` 0.61, and from 78 degrees (`FENDER_DEG`) a
+  second stop on the same nodes twice as quick (`FENDER_W`: BeamNG's fender; on the soft strap alone a Pessima rolled
+  over at 100 km/h hung its doors at 87 degrees, the check's 85). All five cars: 73-74 degrees at 6 m/s, 75-78 at 12,
+  76-80 at 24; windows whole at 6 m/s on the desktop and turned out at 6 m/s in a 60 Hz frame (`logs/first-person/v98/`
+  `straps-*.txt`).
+- Spin-out: the Bolide floored in a 60 km/h bend at a third of lock spun round even with the launch assist (coasting
+  it held); `tractionThrottle` now also leaves the driven tyres only what their sideways slip leaves of the grip
+  circle (`Car::wSide`); `testSpin` on every car (the tail within 7.3 degrees).
+- The K-Series' steering wheel is modelled lying flat at its hub with an unrotated node: stood up by its
+  baseRotation in the converter (the WIP only tilted its axis, and it orbited its hub).
+- Thin poles: a third skin contact (a flat triangle sliding edge first onto a pole's corner): the Bolide into a 25 cm
+  pole at 60 km/h 18 cm -> 3, the Covet's 7 -> 2. Left: into a 10 cm pole at 60 km/h the Bolide's wedge nose wraps the
+  pole (a panel pinned in front of it, one past its side, a flat triangle between): 14 cm against the check's 8 cm,
+  the one check that fails (test_softbody on super.sbc); the pole still stops the car in every run.
+- Cars (`tools/beam_convert.py`, `--audio`): the Covet, Pessima, D-Series, Bolide (`--config 350.pc`) and K-Series
+  (`--config kc6t_M.pc`), all re-converted; the APK bundles the five.
+- Tests: the full suite 466 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves classes.dex aside; v97: 465), 33 min on 2 vCPUs, rh_softbody's doors run with both windows whole (skin ZIP `logs/first-person/v98/make-test.txt`). test_softbody on each of the five cars: all pass but the Bolide's 10 cm pole check above
+  (skin ZIP `logs/first-person/v98/test-softbody-*.txt`). Door results: a 3 m drop, hard driving, a 15 km/h knock and a
+  50 km/h wall crash open no door on any car; 80 km/h into a wall opens two doors on the Covet, Pessima (its front
+  ones), Bolide (75-76 degrees) and K-Series, the D-Series' stay shut; flung doors as in "Straps".
+- APK `Breakdown-zylxdev-FirstPerson-v98.apk` (271,256,687 bytes, sha256 `c820dcd4...7a7b06`, v97's certificate, v1 + v2,
+  zipalign): against v97 the Bolide and K-Series added, the three cars, `cars.txt`, `hud.lua` and the four native
+  libraries changed. Packaged as v97: `make apk-assets BUNDLED_MODS=<the v88 maps' .tdmod> HAND_PNG=<crosshair-hand.png>
+  SOFTBODY_CARS="hatch.sbc pessima.sbc pickup.sbc super.sbc etkc.sbc"`, then `tools/package_apk.py base88.apk build
+  build/apk_assets <out.apk>`.
+- Nothing of v98 is phone-tested. The 60-70 FPS goal on the Adreno 740 at 2400 x 1080 is not measured.
 
 ## v97: doors that come open in a crash, as BeamNG's (draft release FIRSTPERSON_BETA97, draft PR #25 stacked on #24)
 - The user's ask after v95 (2026-12-06): "I also want the doors can be opened when crash just like beamng does",
@@ -515,10 +561,11 @@ other, and the player walked through them; then "the steering speed too slow". P
   `tools/v42_from_build.py <v71 or later APK> /tmp/apk/x` and `tools/base_from_build.py <same APK>
   base.apk` (the base `package_apk.py` takes instead of the v4.2 APK).
 - `signing/` from the skill ZIP -> `first-person/.signing/` (git-ignored; never commit it).
-- Cars: `7z x gamedata.7z.001 gamedata/content/vehicles/{hatch,pessima,pickup,common}.zip` (solid
+- Cars: `7z x gamedata.7z.001 gamedata/content/vehicles/{hatch,pessima,pickup,super,etkc,common}.zip` (solid
   archive, a few minutes), unzip each into its own folder, then
   `python3 tools/beam_convert.py --root <car folder> --root <common folder> --vehicle hatch -o hatch.sbc
-  --report hatch.json` (15-30 s a car). `.sbc` files never go into git or the skill ZIP.
+  --report hatch.json` (15-30 s a car; v98: the Bolide `--vehicle super --config 350.pc`, the K-Series
+  `--vehicle etkc --config kc6t_M.pc`). `.sbc` files never go into git or the skill ZIP.
 - Sounds (v76): also extract `gamedata/gameengine.zip` (BeamNG's FMOD banks) and add `--audio
   gameengine.zip` (about 25-35 s a car); needs apt `ffmpeg libvorbis0a libogg0` and pip `fsb5`.
   Captured mixes (`sb audio ... file.wav`) hold BeamNG's audio: keep them out of git and the ZIP.
@@ -533,7 +580,7 @@ other, and the player walked through them; then "the steering speed too slow". P
   RH_SHADOW_MODE, so GSR never ran and all three shadow runs were On. Since v75 both scripts set the
   registry too (RH_SET), and both pass.
 - Package: `make apk-assets BUNDLED_MODS=<russian-town-winter.tdmod from the previous APK>
-  HAND_PNG=<skill user-data/crosshair-hand.png> SOFTBODY_CARS="hatch.sbc pessima.sbc pickup.sbc"`,
+  HAND_PNG=<skill user-data/crosshair-hand.png> SOFTBODY_CARS="hatch.sbc pessima.sbc pickup.sbc super.sbc etkc.sbc"` (v98: five cars),
   then `python3 tools/package_apk.py base.apk build build/apk_assets <out.apk>`; check with
   `apksigner verify --print-certs` and `zipalign -c -p 4`.
 - The tool runner stops a background command at its time limit: start long harness runs with

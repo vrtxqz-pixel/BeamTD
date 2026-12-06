@@ -39,7 +39,11 @@ kinds = [
     ('pessima_shifter_d', T('auto_d'), br.LAMP_DASH),
     ('gavril_lamp_rear_L', T({'brake': 0.49, 'signal_L': 0.49}), br.LAMP_TAIL),
     ('gavril_lamp_front', T({'lowbeam': 0.49}), br.LAMP_HEAD),
+    # v98: the ETK K-Series' tail and third brake lamps key the brake as "brakelights"; its dash telltale is "lowbeam"
+    ('etkc_taillight_L', T({'brakelights': 0.49, 'lowhighbeam': 0.49}), br.LAMP_TAIL),
+    ('lowbeam', T('lowbeam'), br.LAMP_DASH),
 ]
+check(T({'brakelights': 1}) == [(E('brake'), 1.0)], 'v98: "brakelights" is the brake')
 bad = [(n, br.lamp_kind(n, t), k) for n, t, k in kinds if br.lamp_kind(n, t) != k]
 check(not bad, 'each lamp\'s kind from its name and electrics (headlight, tail, reverse, signal, other, dash): %s' % (bad or 'all %d' % len(kinds)))
 check(br.lamp_usable({'on': 'hatch_lights_on'}) and not br.lamp_usable({'on': 'invis'}) and not br.lamp_usable({'off': 'x'}),

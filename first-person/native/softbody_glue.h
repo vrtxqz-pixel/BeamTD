@@ -77,6 +77,7 @@ double gMsgAt = -1;
 int gNear = -1;
 // controls while driving (driveFrame), and the harness's autopilot ("sb drive")
 float gThrottle, gSteer, gBrake;
+bool gBrakeLamp;  // v98: the BRAKE button held while not yet backing up (the user, of v97: no brake lights)
 bool gStop;
 double gInputAt = -1;
 bool gAuto;
@@ -714,6 +715,7 @@ inline void lampsFrame() {
             s.lampBeams = s.testLights;
         } else if (i == gSbDrive) {
             sb::electrics(c, gLights, gSignal, blink, el);
+            if (gBrakeLamp) el[sb::E_BRAKE] = 1.0f;
             s.lampBeams = gLights;
         }
         sb::lampGroups(c, s.lampGone);
@@ -951,10 +953,12 @@ inline void frame(void* phys, void* sc, float dt) {
         if (gAuto && i == gAutoCar) {
             c.throttle = gAutoT; c.steer = steerFilter(i, gAutoS, fdt); c.brake = gAutoB; c.handbrake = false;
         } else if (s.driven && now - gInputAt < 0.3) {
-            c.throttle = carHealth(c) > 0 && !gSbEngineOff ? gThrottle : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
+            c.throttle = carHealth(c) > 0 && !gSbEngineOff ? sb::tractionThrottle(c, gThrottle, fdt) : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
         } else {
             c.throttle = 0; c.steer = steerFilter(i, 0, fdt); c.brake = s.driven ? 1.0f : 0.0f; c.handbrake = true;
         }
+        // v98: the light switch, for hydros that follow it (the Civetta Bolide's pop-up headlights), as lampsFrame lights the lamps
+        c.lights = s.lampTest ? (s.testLights > 0 ? 1.0f : 0.0f) : s.driven && gLights > 0 ? 1.0f : 0.0f;
         sb::bounds(c, &lo[i], &hi[i]);
         float m = 0.3f + sb::len(c.vel) * fdt;
         lo[i] = lo[i] - sb::v3(m, m, m);
@@ -1571,7 +1575,7 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
         *tap = false;
         gSbDrive = gNear;
         drv::gSeat = 0;
-        gThrottle = gSteer = gBrake = 0;
+        gThrottle = gSteer = gBrake = 0; gBrakeLamp = false;
         gSbEngineOff = false;
         gFireHeld = gFirePending = false;
         learnCamSigns(cam);
@@ -1628,6 +1632,8 @@ inline bool driveFrame(void* cam, float lx, float ly, bool up, bool down, bool f
     if (accUp && c.speed < -1.0f) { gThrottle = 0; gBrake = 1; }
     gStop = accFast;
     if (accFast) gBrake = 1;
+    // BeamNG lights them while the brake is pressed, also stopped; only backing up (BRAKE as reverse) does not
+    gBrakeLamp = gBrake > 0 || (accDown && c.speed > -0.5f);
     gSteer = accStr;
     gInputAt = now;
     return true;

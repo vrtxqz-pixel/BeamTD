@@ -725,6 +725,7 @@ def build_vehicle(db, main_name, config, log=None):
             d = row.get(key)
             return [float(d.get(a, 0) or 0) for a in 'xyz'] if isinstance(d, dict) else [0.0, 0.0, 0.0]
         v.props.append({'func': func, 'mesh': mesh, 'nodes': ids, 'rotation': vec('rotation'), 'translation': vec('translation'),
+                        'baseRotation': vec('baseRotation'),
                         'min': num(row.get('min'), 0.0), 'max': num(row.get('max'), 0.0), 'offset': num(row.get('offset'), 0.0),
                         'multiplier': num(row.get('multiplier'), 1.0)})
     # the steering wheel's turn at full lock, degrees (hydros.lua: electrics.steering = -input x steeringWheelLock)
