@@ -399,6 +399,57 @@ layout's logic.
     The gauges' backlight (a dash lamp BeamNG lights with the headlights) is also lit while the engine runs.
     `test_softbody` checks the wheel's turn and the needle; `rh_inside.py` checks them in the engine.
 
+## v97: doors that come open in a crash
+
+The user's ask after v95: "I also want the doors can be opened when crash just like beamng does".
+
+- **How BeamNG holds a door.** A break group of latch beams joins the door's back edge to the body: the
+  Covet's `doorlatch_R` (six beams, beamDeform 13 kN, beamStrength 26 kN), the Pessima's `doorlatch_FL`
+  (four), the D-Series' `doorlatch_FL` in its body file (nine, 8.4 / 18.2 kN) and `doorlatch_a_RL` /
+  `_b_RL` on the crew cab's rear doors. Two hinge groups (`doorhinge_a_*`, `doorhinge_b_*`) join the
+  door's front edge to two body nodes, the hinge line (the Covet's `f1rr` and `f6rr`); push-only support
+  beams keep the door out of its frame. When one latch beam breaks the group goes and the door swings.
+- **Why no door opened.** A beam breaks when its spring force passes beamStrength, and once it has given
+  it holds only the damage setting's share (Normal 0.4, v80) of its beamDeform, hardened as it gives (by
+  its rest length over its length at spawn). A Covet latch had to be stretched to 5 times its length
+  (BeamNG: 2), and this physics bends door frames less than BeamNG's: measured with unbreakable latches,
+  a 50 km/h side hit bends the struck Covet latch 1.5 times, the D-Series' 1.3; the Covet's are never bent
+  in a frontal crash up to 100 km/h (only stretched elastically), the Pessima's front ones 1.3 at
+  80 km/h; knocks at 15 km/h and 3 m drops 1.02 at most.
+- **The converter** (`tools/beam_convert.py` `door_beams`, `door_stops`): a beam of a break group named
+  door...latch... or door...hinge... that joins a door's node (its part's node group, `hatch_door_R`) to
+  the body is flagged (`BeamDef::flags` 1 latch, 2 hinge); the doors' nodes get `NodeDef::flags` 8. Each
+  door gets a check strap in each hinge group (flag 4): a bounded beam from the latch beam's door end
+  farthest from the hinge line to its body end, slack until the door stands 70 degrees open, so it
+  holds until the door tears off (BeamNG 0.22's doors swing on until their fender meets them by
+  self-collision, which this physics leaves out). The door's support beams no longer break once
+  stretched (BeamNG's break past 7 times their length, its self-collision keeping the door out of its
+  frame after; here they do that) and go with the hinges instead. The report lists each door. Against
+  v94's Covet nothing else changes: the flags, the support beams' bound and group (break group ids renumbered
+  where a support now meets its hinge group first) and four straps appended (the beams' indices, which the
+  deform and lamp triggers use, stay).
+- **The solver** (`native/softbody.h` `substep`): a door's latch and hinge beams break as BeamNG's do,
+  once the beam has given so far that its hardened beamDeform passes beamStrength, whatever share of it
+  the damage setting holds; below Low a latch also lets go once bent `kLatchGive` (25 %) out of true.
+  At Low a latch keeps BeamNG's own point only.
+- **Drawing:** the crease smoothing (v79, `native/sb_smooth.h`) leaves out the beams joining a door's nodes to
+  the body's, so a door is smoothed as its own panel: one swung open was drawn bent back towards its frame (up
+  to 12 cm), and the Pessima's 90 km/h wreck, its front doors open, rounded only 8.1 to 7.6 degrees; now 8.2 to
+  7.4 (v96: 8.1 to 7.3). Cars converted before v97 have no door nodes and draw as before.
+- **What happens** (Normal; `test_softbody`'s door checks on all three cars): hard driving, a 15 km/h
+  knock on the driver's door, a 3 m drop and a 50 km/h wall crash open no door. Into the driver's door
+  the Covet's latch gives from 40 km/h (the door stays pushed in, as in a real side hit), the D-Series'
+  from 50 km/h (it springs out to its strap); into a wall the Pessima's front doors come open from about
+  80 km/h and swing out to their straps. A door flung open stops at its strap (71-75 degrees), swings
+  back no further than its frame and stays on its hinges; the Covet's hinge line leans, so an open
+  Covet door falls shut by itself, the Pessima's and D-Series' hang open. The door's mesh, glass and
+  collision triangles are BeamNG's, bound to its nodes: they swing with it, and its windows crack and
+  shatter as before (a door flung open at 12 m/s or more breaks its window against its strap, by the
+  glass's own trigger ratios; at 6 m/s it stays whole).
+- **Harness:** `sb unlatch [i] [m/s]` (car i's latches given way, each door turned outward about its hinge line,
+  its far edge at that speed; `sb::doorsOf` finds the doors from the flags);
+  `sb stat` ends with `doors <open>/<latches>`; `rh_softbody.py`'s doors run.
+
 ## Converting a car
 
 1. Extract the BeamNG data (the release's `gamedata.7z.001`–`.005`) with 7-Zip, then extract the
@@ -507,3 +558,8 @@ speed and the car's health (from how far its beams have bent); at 0 the engine i
   (bounded, the car stays together).
 - Converted and tested (desktop and engine harness, default configuration each): the Ibishu Covet
   (`hatch`), the Ibishu Pessima (`pessima`) and the Gavril D-Series (`pickup`).
+- Doors (v97): no self-collision, so a check strap at 70 degrees stops an open door where BeamNG's fender
+  would. The Covet's doors do not come open in frontal wall crashes (up to 100 km/h its latches are only
+  stretched, never bent: this physics hardly distorts its door frames there); side hits open them. They
+  cannot be opened or shut by hand (BeamNG 0.22 had no such doors either). The D-Series' crew cab rear
+  doors (not the default configuration) are converted with their latches but not tested.

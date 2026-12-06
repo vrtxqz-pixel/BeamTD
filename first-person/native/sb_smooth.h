@@ -77,7 +77,11 @@ inline bool graphBuild(Graph& g, const sb::Def& d) {
     g.hub = (uint8_t*)calloc((size_t)n, 1);
     if (!g.start || !g.nbr || !g.beam || !g.spawnL0 || !g.hub) { graphFree(g); return false; }
     auto rest = [&](int i) { return sb::v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]); };
-    auto used = [&](const sb::BeamDef& b) { return (b.k > 0 || b.type == sb::B_BOUNDED) && b.a != b.b && b.a < n && b.b < n; };
+    // v97: not the beams joining a door's nodes to the body's (NodeDef flag 8: hinges, latch, supports, straps): a door
+    // is smoothed as its own panel, so one swung open is not drawn bent back towards its frame
+    auto used = [&](const sb::BeamDef& b) {
+        return (b.k > 0 || b.type == sb::B_BOUNDED) && b.a != b.b && b.a < n && b.b < n && !((d.nodes[b.a].flags ^ d.nodes[b.b].flags) & 8);
+    };
     for (int i = 0; i < d.nBeams; ++i) {
         const sb::BeamDef& b = d.beams[i];
         g.spawnL0[i] = sb::len(rest(b.b) - rest(b.a)) * (b.precomp > 0 ? b.precomp : 1.0f);

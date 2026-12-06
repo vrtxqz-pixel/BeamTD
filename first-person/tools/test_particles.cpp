@@ -5,6 +5,7 @@
 // Build: c++ -std=c++17 tools/test_particles.cpp -lpthread
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
 #include <string.h>
 #include <vector>
 
@@ -83,6 +84,13 @@ int main() {
     CHECK(memcmp(before, systems, sizeof before) == 0, "the engine's headers must not be modified");
     int helpers = 0;
     for (int w = 1; w <= par::kWorkers; ++w) helpers += job.byWorker[w] > 0;
+    // v97: on two busy vCPUs the caller, which works too, could finish all 50 rounds before a pool thread woke
+    // (correct, but the check failed about one run in three): more rounds, yielding, until a pool thread takes one
+    for (int extra = 0; extra < 2000 && helpers == 0; ++extra) {
+        sched_yield();
+        par::run(pool, n, task, &job);
+        for (int w = 1; w <= par::kWorkers; ++w) helpers += job.byWorker[w] > 0;
+    }
     printf("slices run by caller %d, by pool threads", job.byWorker[0]);
     for (int w = 1; w <= par::kWorkers; ++w) printf(" %d", job.byWorker[w]);
     printf("\n");

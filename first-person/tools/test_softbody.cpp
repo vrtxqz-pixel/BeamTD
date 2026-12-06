@@ -26,6 +26,7 @@ static void testSnag(const sb::Def& d);
 static void testLook(const sb::Def& d);
 static void testProps(const sb::Def& d);
 static void testWet(const sb::Def& d);
+static void testDoors(const sb::Def& d);
 
 static int gFail = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); ++gFail; } } while (0)
@@ -1051,6 +1052,7 @@ static void testReal(const char* path, const char* ppm) {
     testLook(d);
     testProps(d);
     testWet(d);
+    testDoors(d);
     sb::defFree(d);
 }
 
@@ -2135,7 +2137,334 @@ static void snagProbe(const char* path, const char* spec) {
     sb::defFree(d);
 }
 
+// ---- v97: doors that come open in a crash (the user's ask after v95: "I also want the doors can be opened
+// when crash just like beamng does") ---------------------------------------------------------------------
+// A door as the converter marks it: its nodes (NodeDef flag 8, one set joined by beams between them), its
+// latch's break group (the latch beam its strap was made from), its hinge groups and the two body nodes its
+// sprung hinge beams join most (the hinge line), and its strap's two ends, by which its opening is measured:
+// their distance now read as the angle that would open it in the car as spawned (a crushed body moves the hinge
+// and the pillar, so an angle about them says little), negative when the door's end has gone 5 cm or more
+// inside the body's.
+struct Door {
+    int latch = -1;
+    std::vector<int> nodes, hingeGroups;
+    int axis[2] = {-1, -1};
+    int doorNode = -1, bodyNode = -1;
+    float side = 1, lateral0 = 0;  // the door's side (+1 right), the door end's offset outward from the body end at spawn
+    float chord[181] = {};        // the measured beam's length with the door turned 0..180 degrees outward at spawn
+};
+static float doorOpen(const sb::Car& c, const Door& dr) {
+    const sb::V3 dv = sb::nodeP(c, dr.doorNode) - sb::nodeP(c, dr.bodyNode);
+    const float L = sb::len(dv);
+    float deg = 0;
+    if (L > dr.chord[0]) {
+        int k = 1;
+        while (k < 180 && dr.chord[k] < L) ++k;
+        const float lo = dr.chord[k - 1], hi = dr.chord[k];
+        deg = (k - 1) + (hi > lo ? fminf((L - lo) / (hi - lo), 1.0f) : 0.0f);
+    }
+    return sb::dot(dv, c.right) * dr.side < dr.lateral0 - 0.05f ? -deg : deg;
+}
+static std::vector<Door> findDoors(const sb::Def& d) {
+    auto rest = [&](int i) { return sb::v3(d.nodes[i].pos[0], d.nodes[i].pos[1], d.nodes[i].pos[2]); };
+    // the doors' nodes (NodeDef flag 8), one door to each set joined by beams between them
+    std::vector<int> comp(d.nNodes, -1);
+    int nComp = 0;
+    for (int s = 0; s < d.nNodes; ++s) {
+        if (!(d.nodes[s].flags & 8) || comp[s] >= 0) continue;
+        comp[s] = nComp;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (int i = 0; i < d.nBeams; ++i) {
+                const sb::BeamDef& b = d.beams[i];
+                if (!(d.nodes[b.a].flags & 8) || !(d.nodes[b.b].flags & 8) || (comp[b.a] == nComp) == (comp[b.b] == nComp)) continue;
+                if (comp[b.a] < 0) comp[b.a] = nComp, grew = true;
+                if (comp[b.b] < 0) comp[b.b] = nComp, grew = true;
+            }
+        }
+        ++nComp;
+    }
+    std::vector<Door> doors;
+    for (int k = 0; k < nComp; ++k) {
+        Door dr;
+        for (int n = 0; n < d.nNodes; ++n)
+            if (comp[n] == k) dr.nodes.push_back(n);
+        auto on = [&](int n) { return comp[n] == k; };
+        std::unordered_map<int, int> uses;
+        for (int i = 0; i < d.nBeams; ++i) {
+            const sb::BeamDef& b = d.beams[i];
+            if (on(b.a) == on(b.b)) continue;
+            if ((b.flags & sb::kBeamDoorStop) && on(b.a)) { dr.doorNode = b.a; dr.bodyNode = b.b; }
+            if ((b.flags & sb::kBeamDoorHinge) && b.k > 0) {
+                ++uses[on(b.a) ? b.b : b.a];
+                if (std::find(dr.hingeGroups.begin(), dr.hingeGroups.end(), (int)b.group) == dr.hingeGroups.end()) dr.hingeGroups.push_back(b.group);
+            }
+        }
+        for (int i = 0; i < d.nBeams; ++i)  // the latch beam the strap was made from (tools/beam_convert.py door_stops)
+            if ((d.beams[i].flags & sb::kBeamDoorLatch) && d.beams[i].a + d.beams[i].b == dr.doorNode + dr.bodyNode &&
+                (d.beams[i].a == dr.doorNode || d.beams[i].b == dr.doorNode))
+                dr.latch = d.beams[i].group;
+        for (int a = 0; a < 2; ++a) {
+            int bu = 0;
+            for (const auto& u : uses)
+                if (u.first != dr.axis[0] && (u.second > bu || (u.second == bu && u.first < dr.axis[a]))) { dr.axis[a] = u.first; bu = u.second; }
+        }
+        if (dr.latch < 0 || dr.doorNode < 0 || dr.axis[0] < 0 || dr.axis[1] < 0) continue;
+        const sb::V3 a0 = rest(dr.axis[0]), ax = sb::unit(rest(dr.axis[1]) - a0);
+        sb::V3 mid = sb::v3(0, 0, 0);
+        for (int n : dr.nodes) mid = mid + rest(n);
+        mid = mid * (1.0f / dr.nodes.size());
+        dr.side = mid.x < 0 ? -1.0f : 1.0f;
+        dr.lateral0 = (rest(dr.doorNode).x - rest(dr.bodyNode).x) * dr.side;
+        auto turn = [&](sb::V3 p, float deg) {  // p about the axis (Rodrigues)
+            const float t = deg / 57.29578f;
+            const sb::V3 r = p - a0;
+            return a0 + r * cosf(t) + sb::cross(ax, r) * sinf(t) + ax * (sb::dot(ax, r) * (1 - cosf(t)));
+        };
+        const float out = fabsf(turn(mid, 10).x) > fabsf(turn(mid, -10).x) ? 1.0f : -1.0f;
+        for (int a = 0; a <= 180; ++a) dr.chord[a] = sb::len(turn(rest(dr.doorNode), out * a) - rest(dr.bodyNode));
+        doors.push_back(dr);
+    }
+    return doors;
+}
+// The doors' state through a run: unlatched, hinge groups gone, each door's widest opening (degrees).
+struct DoorRun {
+    int unlatched = 0, hingesGone = 0;
+    float open[8] = {}, now[8] = {}, least[8] = {};
+    float latchPeak[8] = {};  // each door's latch beam nearest BeamNG's break: its hardened beamDeform over beamStrength
+    float forcePeak[8] = {};  // and the most spring force any of them carried, over beamStrength
+    float stretch[8][2] = {};  // the widest stretch and squeeze of any of its latch beams (L / spawn rest - 1)
+    bool dead = false;
+    void take(const sb::Car& c, const std::vector<Door>& doors) {
+        unlatched = hingesGone = 0;
+        const sb::Def& d = *c.d;
+        for (size_t k = 0; k < doors.size() && k < 8; ++k) {
+            unlatched += c.groupBroken[doors[k].latch] ? 1 : 0;
+            for (int g : doors[k].hingeGroups) hingesGone += c.groupBroken[g] ? 1 : 0;
+            now[k] = doorOpen(c, doors[k]);
+            open[k] = fmaxf(open[k], now[k]);
+            least[k] = fminf(least[k], now[k]);
+            for (int i = 0; i < d.nBeams; ++i) {
+                const sb::BeamDef& b = d.beams[i];
+                if (b.group != doors[k].latch || !(b.flags & sb::kBeamDoorLatch) || c.broken[i]) continue;
+                latchPeak[k] = fmaxf(latchPeak[k], b.deform * fmaxf(c.rr[i], c.rri[i]) / b.strength);
+                forcePeak[k] = fmaxf(forcePeak[k], fabsf(b.k * (sb::len(sb::nodeP(c, b.b) - sb::nodeP(c, b.a)) - c.L0[i])) / b.strength);
+                const float L = sb::len(sb::nodeP(c, b.b) - sb::nodeP(c, b.a)) / c.L0s[i] - 1.0f;
+                stretch[k][0] = fmaxf(stretch[k][0], L);
+                stretch[k][1] = fminf(stretch[k][1], L);
+            }
+        }
+        dead = dead || c.dead;
+    }
+};
+static void sendOff(sb::Car& c, const sb::Def& d, sb::V3 v) {
+    for (int i = 0; i < c.n; ++i) { c.vx[i] += v.x; c.vz[i] += v.z; }
+    const float s = sb::len(v);
+    for (int i = 0; i < d.nWheels; ++i) c.wOmega[i] = c.wSign[i] * s / d.wheels[i].radius;
+    c.handbrake = false;
+}
+static std::string doorList(const std::vector<Door>& doors, const DoorRun& r) {
+    std::string s;
+    char buf[160];
+    for (size_t k = 0; k < doors.size() && k < 8; ++k) {
+        snprintf(buf, sizeof buf, "%s%.0f deg (now %.0f; latch %.2f F %.2f, %+.2f/%+.2f)", k ? ", " : "", r.open[k], r.now[k], r.latchPeak[k],
+                 r.forcePeak[k], r.stretch[k][0], r.stretch[k][1]);
+        s += buf;
+    }
+    return s;
+}
+// Car B at kmh into car A's side, square on, its centre line through the middle of A's door `which`.
+static DoorRun sideImpact(const sb::Def& d, const std::vector<Door>& doors, int which, float kmh, DoorRun* bRun = nullptr) {
+    TestWorld flat;
+    flat.build(0);
+    const float base = -lowestRest(d) + 0.05f;
+    sb::V3 mid = sb::v3(0, 0, 0);
+    for (int n : doors[which].nodes) mid = mid + sb::v3(d.nodes[n].pos[0], d.nodes[n].pos[1], d.nodes[n].pos[2]);
+    mid = mid * (1.0f / doors[which].nodes.size());
+    const float side = mid.x < 0 ? -1.0f : 1.0f;  // B comes from the door's side
+    sb::Car a, b;
+    DoorRun r, rb;
+    if (!initCar(a, d, sb::v3(0, base, 0), 0) || !initCar(b, d, sb::v3(side * 7.0f, base, mid.z), side < 0 ? -1.5707963f : 1.5707963f)) {
+        r.dead = true;
+        return r;
+    }
+    sb::Car* cars[2] = {&a, &b};
+    const sb::World* worlds[2] = {&flat.w, &flat.w};
+    for (int fr = 0; fr < 60; ++fr) sb::stepTogether(cars, worlds, 2, 1.0f / 30);
+    a.handbrake = true;
+    sendOff(b, d, sb::v3(-side * kmh / 3.6f, 0, 0));
+    for (int fr = 0; fr < 1200 && !a.dead && !b.dead; ++fr) {  // 5 s, the doors looked at every 1/240 s
+        sb::stepTogether(cars, worlds, 2, 1.0f / 240);
+        r.take(a, doors);
+        rb.take(b, doors);
+    }
+    if (bRun) *bRun = rb;
+    sb::carFree(a);
+    sb::carFree(b);
+    return r;
+}
+
+static void testDoors(const sb::Def& d) {
+    std::vector<Door> doors = findDoors(d);
+    int flagged[8] = {};
+    for (int i = 0; i < d.nBeams; ++i) ++flagged[d.beams[i].flags & 7];
+    printf("doors: %d found (%d latch, %d hinge, %d strap beams flagged)", (int)doors.size(), flagged[1], flagged[2], flagged[4]);
+    for (const Door& dr : doors)
+        printf("; %d nodes, latch group %d, hinge groups %d, axis %d-%d, strap %d-%d (%.2f m shut, %.2f at 70 deg)", (int)dr.nodes.size(), dr.latch,
+               (int)dr.hingeGroups.size(), dr.axis[0], dr.axis[1], dr.doorNode, dr.bodyNode, dr.chord[0], dr.chord[70]);
+    printf("\n");
+    if (!flagged[1]) {
+        printf("doors: no latch flags in this file (converted before v97): skipped\n");
+        return;
+    }
+    const bool all = getenv("SB_DOORS") != nullptr;  // the door checks alone: more speeds, printed
+    CHECK(doors.size() >= 2 && doors.size() <= 8, "the car's doors are found from their flags: %d", (int)doors.size());
+    for (const Door& dr : doors)
+        CHECK(dr.nodes.size() >= 6 && dr.hingeGroups.size() == 2 && dr.chord[70] > dr.chord[0] * 1.5f,
+              "a door: its own nodes (%d), two hinge groups (%d) and a strap that tightens as it opens (%.2f m shut, %.2f at 70 deg)",
+              (int)dr.nodes.size(), (int)dr.hingeGroups.size(), dr.chord[0], dr.chord[70]);
+    if (doors.empty()) return;
+    const float base = -lowestRest(d) + 0.05f;
+    TestWorld flat;
+    flat.build(0);
+    int left = 0;  // the driver's door (the Covet's left), the one farthest to the left
+    for (size_t k = 0; k < doors.size(); ++k)
+        if (d.nodes[doors[k].doorNode].pos[0] < d.nodes[doors[left].doorNode].pos[0]) left = (int)k;
+    auto widest = [&](const DoorRun& r) { float w = 0; for (size_t k = 0; k < doors.size() && k < 8; ++k) w = fmaxf(w, r.open[k]); return w; };
+    auto inmost = [&](const DoorRun& r) { float w = 0; for (size_t k = 0; k < doors.size() && k < 8; ++k) w = fminf(w, r.least[k]); return w; };
+    // 1. hard driving, no crash: 60 km/h, a full stop, then full lock both ways at 40 km/h; and a 3 m drop
+    {
+        sb::Car c;
+        DoorRun r;
+        initCar(c, d, sb::v3(0, base, 0), 0);
+        run(c, flat.w, 2);
+        sendOff(c, d, sb::v3(0, 0, -60 / 3.6f));
+        for (int fr = 0; fr < 300 && !c.dead; ++fr) {
+            if (fr == 30) c.brake = 1;
+            if (fr == 120) { c.brake = 0; sendOff(c, d, c.fwd * (40 / 3.6f)); c.throttle = 0.6f; c.steer = 1; }
+            if (fr == 210) c.steer = -1;
+            sb::step(c, flat.w, 1.0f / 30);
+            r.take(c, doors);
+        }
+        sb::carFree(c);
+        DoorRun r2;
+        initCar(c, d, sb::v3(0, base + 3.0f, 0), 0);
+        for (int fr = 0; fr < 120 && !c.dead; ++fr) {
+            sb::step(c, flat.w, 1.0f / 30);
+            r2.take(c, doors);
+        }
+        sb::carFree(c);
+        printf("doors driving hard (60 km/h, a full stop, full lock both ways): %d unlatched, %s; dropped from 3 m: %d unlatched\n", r.unlatched,
+               doorList(doors, r).c_str(), r2.unlatched);
+        CHECK(r.unlatched == 0 && !r.dead && widest(r) < 3.0f, "driving hard opens no door: %d unlatched, widest %.1f deg", r.unlatched, widest(r));
+        CHECK(r2.unlatched == 0 && !r2.dead, "a 3 m drop onto its wheels opens no door: %d unlatched", r2.unlatched);
+    }
+    // 2. into the driver's door at 15 km/h (a knock: every door stays latched) and at 50 km/h
+    DoorRun side50;
+    for (float kmh : {15.0f, 30.0f, 40.0f, 50.0f, 64.0f}) {
+        if (!all && kmh != 15 && kmh != 50) continue;
+        DoorRun rb;
+        DoorRun r = sideImpact(d, doors, left, kmh, &rb);
+        printf("doors: %.0f km/h into the driver's door: %d unlatched (the driver's %s), hinge groups gone %d, %s; the other car's: %d unlatched\n", kmh,
+               r.unlatched, r.open[left] > 3 || r.unlatched ? "latch given" : "latched", r.hingesGone, doorList(doors, r).c_str(), rb.unlatched);
+        CHECK(!r.dead && !rb.dead, "%.0f km/h into a door: both cars hold together", kmh);
+        if (kmh == 15) CHECK(r.unlatched == 0 && rb.unlatched == 0, "a 15 km/h knock on the driver's door leaves every door latched: %d unlatched", r.unlatched);
+        if (kmh == 50) side50 = r;
+    }
+    // 3. the driver's door unlatched, full lock both ways at 40 km/h: it moves on its hinges (the Covet's
+    // hinge line leans, so it falls shut by itself; the Pessima's swings out to its strap)
+    {
+        sb::Car c;
+        DoorRun r;
+        initCar(c, d, sb::v3(0, base, 0), 0);
+        run(c, flat.w, 2);
+        sb::breakGroup(c, (uint16_t)doors[left].latch);
+        sendOff(c, d, sb::v3(0, 0, -40 / 3.6f));
+        c.throttle = 0.4f;
+        for (int fr = 0; fr < 150 && !c.dead; ++fr) {
+            if (fr == 15) c.steer = 1;
+            if (fr == 80) c.steer = -1;
+            sb::step(c, flat.w, 1.0f / 30);
+            r.take(c, doors);
+        }
+        printf("doors: the driver's door unlatched, full lock both ways at 40 km/h: widest %.1f deg, then %.1f deg\n", r.open[left], r.now[left]);
+        CHECK(r.open[left] > 2.0f && r.open[left] < 78.0f && r.least[left] > -3.0f && r.hingesGone == 0,
+              "an unlatched door moves on its hinges, within its strap and its frame: %.1f to %.1f deg", r.least[left], r.open[left]);
+        sb::carFree(c);
+    }
+    // 4. the driver's door unlatched and flung open (its nodes thrown outward as it turns): the strap stops it
+    // at about 70 degrees, it swings back no further than its frame, and it stays on its hinges
+    for (float flung : {3.0f, 6.0f, 12.0f, 24.0f}) {
+        if (!all && flung == 3.0f) continue;
+        sb::Car c;
+        DoorRun r;
+        initCar(c, d, sb::v3(0, base, 0), 0);
+        run(c, flat.w, 2);
+        sb::breakGroup(c, (uint16_t)doors[left].latch);
+        const Door& dr = doors[left];
+        const sb::V3 outward = c.right * dr.side, a0 = sb::nodeP(c, dr.axis[0]), ax = sb::unit(sb::nodeP(c, dr.axis[1]) - a0);
+        auto offAxis = [&](int n) { const sb::V3 q = sb::nodeP(c, n) - a0; return sb::len(q - ax * sb::dot(q, ax)); };
+        const float edge = offAxis(dr.doorNode);
+        for (int n : dr.nodes) {  // as fast as its distance from the hinge line allows
+            c.vx[n] += outward.x * flung * offAxis(n) / edge;
+            c.vz[n] += outward.z * flung * offAxis(n) / edge;
+        }
+        for (int fr = 0; fr < 960 && !c.dead; ++fr) {
+            sb::step(c, flat.w, 1.0f / 240);
+            if (fr % 8 == 7) sb::visuals(c);
+            r.take(c, doors);
+        }
+        int doorGlass = 0;
+        for (int g = 0; g < d.nDg; ++g) doorGlass += strstr(d.dg[g].name, "door") && c.dgOn[g];
+        printf("doors: the driver's door flung open at %.0f m/s: widest %.1f deg, back to %.1f deg at its most inward, then %.1f, hinge groups gone %d, door windows broken %d\n",
+               flung, r.open[left], r.least[left], r.now[left], r.hingesGone, doorGlass);
+        if (flung == 6.0f) CHECK(r.open[left] > 15.0f && doorGlass == 0, "a door flung at 6 m/s swings open, its window whole: %.1f deg, %d door windows broken", r.open[left], doorGlass);
+        if (flung <= 12.0f) CHECK(r.open[left] < 78.0f, "its strap stops a door flung at %.0f m/s: %.1f deg (strap at 70)", flung, r.open[left]);
+        CHECK(!r.dead && r.least[left] > -3.0f && r.hingesGone == 0 && r.open[left] < 85.0f,
+              "flung at %.0f m/s it stays on its hinges and out of its frame: %.1f to %.1f deg, hinge groups gone %d", flung, r.least[left], r.open[left], r.hingesGone);
+        sb::carFree(c);
+    }
+    // 5. into a wall: square at 50 km/h every door stays shut; at 80 (and 100) a door may come open
+    DoorRun wall80;
+    for (float kmh : {50.0f, 64.0f, 80.0f, 100.0f, -64.0f}) {
+        if (!all && (kmh == 64 || kmh < 0)) continue;
+        const bool offset = kmh < 0;
+        kmh = fabsf(kmh);
+        TestWorld tw;
+        tw.build(25);
+        sb::Car c;
+        DoorRun r;
+        initCar(c, d, sb::v3(offset ? -6.0f + 0.9f : 0.0f, base, -15), 0);
+        run(c, tw.w, 2);
+        sendOff(c, d, sb::v3(0, 0, -kmh / 3.6f));
+        for (int fr = 0; fr < 1440 && !c.dead; ++fr) {
+            sb::step(c, tw.w, 1.0f / 240);
+            r.take(c, doors);
+        }
+        printf("doors: %.0f km/h into a wall%s: %d unlatched, hinge groups gone %d, %s (the car's up %.2f)\n", kmh, offset ? " (40 percent offset)" : "",
+               r.unlatched, r.hingesGone, doorList(doors, r).c_str(), c.up.y);
+        if (kmh == 50 && !offset) CHECK(r.unlatched == 0 && !r.dead, "a 50 km/h wall crash leaves every door shut: %d unlatched", r.unlatched);
+        if (kmh == 80 && !offset) wall80 = r;
+        CHECK(!r.dead && r.hingesGone == 0 && widest(r) < 78.0f, "%.0f km/h into a wall: the doors stay on their hinges, within their straps: widest %.1f deg",
+              kmh, widest(r));
+        if (c.up.y > 0.5f) CHECK(inmost(r) > -3.0f, "%.0f km/h into a wall: no door goes inside its frame: %.1f deg", kmh, inmost(r));
+        sb::carFree(c);
+    }
+    CHECK(side50.unlatched + wall80.unlatched > 0, "a hard hit opens a door: %d at 50 km/h into the driver's door, %d at 80 km/h into a wall",
+          side50.unlatched, wall80.unlatched);
+}
+
 int main(int argc, char** argv) {
+    if (getenv("SB_DOORS") && argc > 1) {  // v97: the door checks alone (tuning)
+        std::vector<uint8_t> data;
+        sb::Def d;
+        if (!loadCar(argv[1], d, data)) return 1;
+        testDoors(d);
+        sb::defFree(d);
+        if (gFail) { printf("%d check(s) failed\n", gFail); return 1; }
+        printf("softbody doors: all checks passed\n");
+        return 0;
+    }
     if (getenv("SB_SNAG") && argc > 1) {
         snagProbe(argv[1], getenv("SB_SNAG"));
         return 0;

@@ -85,11 +85,15 @@ inline Q qfromCols(V3 c0, V3 c1, V3 c2) {
 // ---- the file (tools/beam_convert.py writes it; little-endian, packed as below) ---------------
 enum { B_NORMAL = 0, B_ANISOTROPIC = 1, B_BOUNDED = 2, B_PRESSURED = 3, B_LBEAM = 4, B_HYDRO = 6, B_SUPPORT = 7 };
 const uint16_t kNoGroup = 0xFFFF;
-struct NodeDef { float pos[3]; float mass, fric; uint8_t flags, pad[3]; };  // flags 1 collision
+struct NodeDef { float pos[3]; float mass, fric; uint8_t flags, pad[3]; };  // flags 1 collision, 2 self collision, 4 fixed, 8 a door's (v97)
 struct BeamDef {
     uint16_t a, b; uint8_t type, flags; uint16_t group;
     float k, c, deform, strength, precomp, longB, shortB, limK, limC, cReb, limCReb, defLim, defLimExp;
 };
+// BeamDef::flags (v97, tools/beam_convert.py door_beams): a door's latch and its hinges, which give way
+// where BeamNG's would whatever the damage setting (substep), and its check strap (door_stops: a bounded
+// beam slack until the door stands about 70 degrees open); 0 in older files
+enum { kBeamDoorLatch = 1, kBeamDoorHinge = 2, kBeamDoorStop = 4 };
 struct HydroDef {
     uint16_t a, b, group; uint8_t input, pad;  // input 0: steering; else (a tailgate's struts) held at rest length
     float factor, inLim, outLim, inRate, outRate, centerRate, k, c, deform, strength, precomp;
@@ -1168,6 +1172,9 @@ const float kOutSpeed = 3.0f;  // m/s, the fastest a node inside the level is le
 // wall at 50 km/h where a real compact car's crushes about 0.4. Normal is set so that crash crushes it
 // about 0.38 m and cracks its windshield; Low keeps BeamNG's values; High is softer still.
 const float kDamageLow = 1.0f, kDamageNormal = 0.4f, kDamageHigh = 0.2f;
+// v97: below Low, how far out of true a door's latch beam may be bent (its rest length over its length at spawn,
+// stretched or squeezed) before it lets go (substep)
+const float kLatchGive = 1.25f;
 
 // What a hit breaks (the radius the caller carves, 0 none). The car itself must be moving into it: a
 // crushed node ringing at the speed cap on a parked wreck dug the car through the floor and into
@@ -1548,6 +1555,70 @@ inline void breakGroup(Car& c, uint16_t g) {
         if (d.hydros[i].group == g) c.hBroken[i] = 1;
     for (int i = 0; i < d.nTors; ++i)
         if (d.tors[i].group == g && !c.tBroken[i]) c.tBroken[i] = 1;
+}
+
+// v97: the car's door latches (each a break group of kBeamDoorLatch beams); *open: how many have given
+inline int doorLatches(const Car& c, int* open = nullptr) {
+    uint8_t seen[4096] = {};
+    int n = 0, o = 0;
+    for (int i = 0; i < c.d->nBeams; ++i) {
+        const BeamDef& b = c.d->beams[i];
+        if (!(b.flags & kBeamDoorLatch) || b.group >= 4096 || seen[b.group]) continue;
+        seen[b.group] = 1;
+        ++n;
+        o += b.group < c.nGroups && c.groupBroken[b.group] ? 1 : 0;
+    }
+    if (open) *open = o;
+    return n;
+}
+
+// v97: the car's doors as the converter marks them: comp[n] the door node n is on (NodeDef flag 8, each door the
+// set its beams join; -1 none) and each door's latch group, strap ends (its door end first) and hinge line (the
+// two body nodes its sprung hinge beams join most). Returns how many (at most max). For tools, not per frame.
+struct DoorDesc { uint16_t latch; int strapDoor, strapBody, axis[2]; };
+inline int doorsOf(const Def& d, int* comp, DoorDesc* out, int max) {
+    for (int n = 0; n < d.nNodes; ++n) comp[n] = -1;
+    int nd = 0;
+    for (int s = 0; s < d.nNodes && nd < max; ++s) {
+        if (!(d.nodes[s].flags & 8) || comp[s] >= 0) continue;
+        comp[s] = nd;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (int i = 0; i < d.nBeams; ++i) {
+                const BeamDef& b = d.beams[i];
+                if (!(d.nodes[b.a].flags & 8) || !(d.nodes[b.b].flags & 8) || (comp[b.a] == nd) == (comp[b.b] == nd)) continue;
+                if (comp[b.a] < 0) { comp[b.a] = nd; grew = true; }
+                if (comp[b.b] < 0) { comp[b.b] = nd; grew = true; }
+            }
+        }
+        DoorDesc& o = out[nd];
+        o = DoorDesc{kNoGroup, -1, -1, {-1, -1}};
+        int ends[32], uses[32], nEnds = 0;
+        for (int i = 0; i < d.nBeams; ++i) {
+            const BeamDef& b = d.beams[i];
+            if ((comp[b.a] == nd) == (comp[b.b] == nd)) continue;
+            if ((b.flags & kBeamDoorStop) && comp[b.a] == nd) { o.strapDoor = b.a; o.strapBody = b.b; }
+            if (!(b.flags & kBeamDoorHinge) || b.k <= 0) continue;
+            const int e = comp[b.a] == nd ? b.b : b.a;
+            int k = 0;
+            while (k < nEnds && ends[k] != e) ++k;
+            if (k == nEnds && nEnds < 32) { ends[nEnds] = e; uses[nEnds++] = 0; }
+            if (k < nEnds) ++uses[k];
+        }
+        for (int a = 0; a < 2; ++a) {
+            int best = -1;
+            for (int k = 0; k < nEnds; ++k)
+                if (ends[k] != o.axis[0] && (best < 0 || uses[k] > uses[best])) best = k;
+            o.axis[a] = best >= 0 ? ends[best] : -1;
+        }
+        for (int i = 0; i < d.nBeams; ++i) {  // the latch beam its strap was made from
+            const BeamDef& b = d.beams[i];
+            if ((b.flags & kBeamDoorLatch) && ((b.a == o.strapDoor && b.b == o.strapBody) || (b.b == o.strapDoor && b.a == o.strapBody)))
+                o.latch = b.group;
+        }
+        ++nd;
+    }
+    return nd;
 }
 
 inline float engineTorque(const Def& d, float rpm) {
@@ -1975,6 +2046,19 @@ inline void substep(Car& c, const World& world, float dt) {
                 c.deformation += fabsf(nl - c.L0[i]);
                 c.L0[i] = nl;
                 restRatio(c, i);
+                // v97: a door's latch and hinges break as BeamNG's do, once the beam has given so far that its
+                // hardened beamDeform passes beamStrength (the Covet's latch: bent to twice its length), however
+                // little of it the damage setting holds. Below Low a latch also lets go once bent kLatchGive out of
+                // true: this physics bends the door frames less than BeamNG's, so its latches never got that far
+                // (a 50 km/h side hit bent the Covet's 1.5 times, D-Series' 1.3; knocks and 3 m drops 1.02 at most)
+                const float bentBy = ext < 0 ? c.rri[i] : c.rr[i];
+                if ((b.flags & (kBeamDoorLatch | kBeamDoorHinge)) &&
+                    (b.deform * bentBy > b.strength || ((b.flags & kBeamDoorLatch) && c.deformScale < 1.0f && bentBy > kLatchGive))) {
+                    c.broken[i] = 1;
+                    ++c.beamsBroken;
+                    breakGroup(c, b.group);
+                    continue;
+                }
                 // this substep already pushes with what the beam holds now: computed from the old rest
                 // length, a crushing beam passed on more than it yields at, the more the faster the crash
                 ext = L - nl;

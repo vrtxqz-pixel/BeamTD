@@ -1,6 +1,57 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95 and v96 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95, v96 and v97 below)
 
-## v96: drops on the screen after raindrop-fx, streaks that are never black (draft release FIRSTPERSON_BETA96; its draft PR, stacked on #23, still to open)
+## v97: doors that come open in a crash, as BeamNG's (draft release FIRSTPERSON_BETA97, draft PR #25 stacked on #24)
+- The user's ask after v95 (2026-12-06): "I also want the doors can be opened when crash just like beamng does",
+  and with v97: "make doors open in a crash just like BeamNG (they come unlatched in a hard hit and swing on their
+  hinges)". v96's draft PR opened first: #24, stacked on #23.
+- What holds a door in BeamNG's data (verified, not assumed): the Covet's `hatch_doors.jbeam` joins each door's back
+  edge to the B-pillar with six beams in break group `doorlatch_R` / `_L` (beamDeform 13 kN, beamStrength 26 kN)
+  and hangs it on `doorhinge_a_*` / `doorhinge_b_*` (four sprung beams each, from d1, d2, d7, d8 to f1rr and f6rr:
+  the hinge line); push-only support beams keep it out of its frame. The Pessima: `doorlatch_FL` ... `_RR` (4-5
+  beams). The D-Series: `doorlatch_FL` / `_FR` in `pickup_body.jbeam` (nine beams, 8.4 / 18.2 kN), the crew cab's
+  `doorlatch_a_RL` / `_b_RL`. No couplers: the data is BeamNG 0.22 (February 2021), before openable doors.
+- Why none opened: the beams were there and break groups worked, but a beam breaks only when its spring force
+  passes beamStrength, and once it has given it holds only the damage setting's share (Normal 0.4) of its
+  hardened beamDeform: a Covet latch needed 5 times its length (BeamNG: 2). Measured with unbreakable latches
+  (a temporary probe, per substep), this physics bends door frames less than BeamNG's: a 50 km/h side hit bends the
+  struck Covet latch to 1.5 times, the D-Series' 1.3; frontal crashes up to 100 km/h never bend the Covet's
+  (stretched elastically, up to 0.47 of beamStrength), the Pessima's front ones 1.3 at 80 km/h; 15 km/h knocks and
+  3 m drops 1.02 at most. Force alone could not tell them apart: the D-Series' latch reaches its yield in a 15 km/h
+  knock and a 3 m drop as in a crash.
+- v97 (docs/SOFTBODY.md "v97: doors that come open in a crash"): the converter flags door latch and hinge beams
+  (`BeamDef::flags` 1, 2; door nodes `NodeDef::flags` 8), adds two check straps per door (bounded beams, flag 4,
+  slack until 70 degrees open, one in each hinge group) and keeps the door's support beams from breaking once
+  stretched (they go with the hinges); the solver breaks door latch and hinge beams at BeamNG's point whatever
+  the damage setting holds, and below Low a latch also once bent 25 % out of true (`kLatchGive`). Against v94's
+  cars nothing else changes (the Covet: 34 beam flags, 50 supports' bound and group, 28 door nodes' flags, break
+  group ids renumbered where a support now meets its hinge group first, four straps appended; the beams' indices
+  stay: tools-side check beam by beam). `sb unlatch [i] [m/s]`, `sb stat` ... `doors <open>/<latches>`.
+- Found on the way: an unlatched door does not swing under braking (a front-hinged door is pushed along its own
+  plane into the hinge); turning, a side hit or the car's spin swing it. The Covet's hinge line leans, so its door
+  falls shut by itself; the Pessima's and D-Series' hang open. A door's angle measured about its crushed hinge and
+  pillar read 112 degrees where its strap said 62: the test reads the strap beam's length instead.
+- Drawing: the crease smoothing (sb_smooth.h) leaves out the beams joining a door to the body (a door is its own
+  panel): an open door had been drawn bent back towards its frame, and the Pessima's 90 km/h wreck (front doors
+  open) failed test_softbody's "rounder" check (8.1 -> 7.6 degrees); now 8.2 -> 7.4. test_particles made robust:
+  its pool check failed about one run in three on 2 busy vCPUs (the caller, which works too, finished all 50
+  rounds first); it now runs more rounds, yielding, until a pool thread takes a slice.
+- Tests: the full suite 465 checks ok, no FAIL (only test_picker_dex's two known errors: the recipe moves
+  classes.dex aside; v96: 462), 30 min on 2 vCPUs; new in it: rh_softbody's doors run (3 checks: every door latched
+  at spawn, both given and swung out by `sb unlatch 0 6`, the windows whole) and test_softbody's door checks, on all
+  three v97 cars (the Pessima and D-Series at the log's end): no door opens driving hard, from a 15 km/h knock on the
+  driver's door, a 3 m drop or a 50 km/h wall crash; 50 km/h into the driver's door opens the Covet's and the
+  D-Series' latch, 80 km/h into a wall the Pessima's two front doors (out to 71 degrees); flung open at 6, 12 and
+  24 m/s a door stops at its strap (71-80 degrees), never goes inside its frame, stays on its hinges, its window whole
+  at 6 m/s. A first run (`make-test-run1.txt`) failed three, all fixed: test_particles' pool check (flaky on 2 busy
+  vCPUs, also standalone), the doors run's windows (`sb unlatch` then pushed every door node out alike, wrenching
+  the door against its hinge) and the Pessima's crease "rounder" check (above). All four ABIs built; the APK's
+  libraries are those builds byte for byte. The solver's desktop cost is unchanged within run-to-run noise (the
+  Covet's 6 s at full throttle: v96 155.0 ms per simulated second, v97's two runs 154.9 and 159.5). In the engine
+  (evidence): the Pessima's four doors unlatched and swung out, the front ones wide, windows whole.
+- Next: the user's phone test of v96 and v97 (the drops, the doors), and the FPS overlay's numbers typed out.
+- Nothing of v97 is phone-tested. The 60-70 FPS goal on the Adreno 740 at 2400 x 1080 is not measured.
+
+## v96: drops on the screen after raindrop-fx, streaks that are never black (draft release FIRSTPERSON_BETA96, draft PR #24 stacked on #23)
 - The user's v95 phone test: "FPS feels smooth (i cant send screenshots sorry), but the rain particle are somehow
   black when driving. And can you change the rain drop on screen to this: https://github.com/SardineFish/raindrop-fx
   but remove the blurry background, when the car stops the rain falls down, but when the car speeds up, the rain

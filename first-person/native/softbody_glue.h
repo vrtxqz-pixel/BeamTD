@@ -1923,6 +1923,44 @@ inline const char* debugCommand(const char* cmd) {
         const sb::Car& c = gCars[i].car;
         int n = snprintf(out, sizeof out, "glass car%d: %d groups", i, c.d->nDg);
         for (int g = 0; g < c.d->nDg && n < (int)sizeof out - 48; ++g) n += snprintf(out + n, sizeof out - n, " %s=%d", c.d->dg[g].name, c.dgOn[g]);
+    } else if (!strncmp(cmd, "unlatch", 7) && (cmd[7] == 0 || cmd[7] == ' ')) {
+        // v97: "unlatch [i] [m/s]": car i's door latches given way, as a hard hit leaves them, and each door turned
+        // outward about its hinge line, its far edge at that speed (it swings on to its strap)
+        int i = 0;
+        float v = 0;
+        if (cmd[7]) sscanf(cmd + 8, "%d %f", &i, &v);
+        if (i < 0 || i >= kMaxCars || !gCars[i].used) { snprintf(out, sizeof out, "no car %d", i); return out; }
+        finish();
+        sb::Car& c = gCars[i].car;
+        for (int k = 0; k < c.d->nBeams; ++k)
+            if (c.d->beams[k].flags & sb::kBeamDoorLatch) sb::breakGroup(c, c.d->beams[k].group);
+        int* comp = (int*)malloc(sizeof(int) * c.n);
+        sb::DoorDesc dd[8];
+        const int nd = comp ? sb::doorsOf(*c.d, comp, dd, 8) : 0;
+        int flung = 0;
+        for (int k = 0; k < nd && v > 0; ++k) {
+            if (dd[k].axis[1] < 0 || dd[k].strapDoor < 0) continue;
+            const sb::V3 a0 = sb::nodeP(c, dd[k].axis[0]), ax = sb::unit(sb::nodeP(c, dd[k].axis[1]) - a0);
+            auto perp = [&](int n) { const sb::V3 r = sb::nodeP(c, n) - a0; return r - ax * sb::dot(r, ax); };
+            const sb::V3 pe = perp(dd[k].strapDoor);
+            const float edge = sb::len(pe);
+            sb::V3 t = sb::cross(ax, pe) * (1.0f / fmaxf(edge, 1e-3f));
+            const float side = sb::dot(a0 + pe - c.origin, c.right);  // the far edge's side of the car (+ right)
+            if (sb::dot(t, c.right) * side < 0) t = t * -1.0f;          // outward: away from the car's middle
+            for (int n = 0; n < c.n; ++n)
+                if (comp[n] == k) {
+                    const sb::V3 pn = perp(n);
+                    const sb::V3 tn = sb::cross(ax, pn) * (sb::dot(sb::cross(ax, pe), t) > 0 ? 1.0f : -1.0f);  // the same turn, as far out as n is
+                    const sb::V3 dv = tn * (v / fmaxf(edge, 1e-3f));
+                    c.vx[n] += dv.x; c.vy[n] += dv.y; c.vz[n] += dv.z;
+                    ++flung;
+                }
+        }
+        free(comp);
+        c.asleep = false;
+        int open = 0;
+        const int latches = sb::doorLatches(c, &open);
+        snprintf(out, sizeof out, "unlatch car %d: doors %d/%d, %d doors' nodes turned out at %.1f m/s", i, open, latches, flung, v);
     } else if (!strncmp(cmd, "break ", 6)) {  // "break <group part> [i]": as if its beams had gone (sound, shards)
         char part[40] = "";
         int i = 0;
@@ -2080,9 +2118,12 @@ inline const char* debugCommand(const char* cmd) {
                              ci, c.origin.x, c.origin.y, c.origin.z, atan2f(c.fwd.x, c.fwd.z) * 57.29578f, c.speed * 3.6f, c.gear - 1, c.rpm, c.beamsDeformed,
                              c.beamsBroken, c.deformation, c.asleep, gGridMs, gStepMs, gPoseMs, sbgl::gDrawn, sbgl::gTris, gSbDrive == ci);
             if (n > 0 && n < (int)sizeof out)
-                snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d steer %.2f carhits %d box %.2f %.2f %.2f %.2f %.2f %.2f torn %d",
+                n += snprintf(out + n, sizeof out - n, " vmax %.1f node %d at %.2f %.2f %.2f inside %d steer %.2f carhits %d box %.2f %.2f %.2f %.2f %.2f %.2f torn %d",
                          sqrtf(v2max), fast, sb::nodeP(c, fast).x, sb::nodeP(c, fast).y, sb::nodeP(c, fast).z, inside, c.steerState, gCarHits[ci], blo.x, blo.y, blo.z, bhi.x, bhi.y, bhi.z,
                          sbgl::gTornHidden);
+            int open = 0;
+            const int latches = sb::doorLatches(c, &open);  // v97
+            if (n > 0 && n < (int)sizeof out) snprintf(out + n, sizeof out - n, " doors %d/%d", open, latches);
         } else {
             snprintf(out, sizeof out, "no car %d (catalog %d)", ci, gNCat);
         }
