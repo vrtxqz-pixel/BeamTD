@@ -60,7 +60,8 @@ clean:
 test: all
 	mkdir -p $(OUT)/test
 	# soft-body cars (native/softbody.h): a synthetic car, and SB_CAR settling, driving, steering, crashing;
-	# on a synthetic BeamNG map and, with BMAP_MOD, from the real level's spawn
+	# on a synthetic BeamNG map and, with BMAP_MOD, from the real level's spawn; v97: its doors (latched through
+	# hard driving, knocks and drops, opened by hard hits, stopped by their straps; SB_DOORS=1: those alone)
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_softbody tools/test_softbody.cpp
 	$(if $(BMAP),BMAP_FILE="$(BMAP)") $(OUT)/test/test_softbody $(if $(SB_CAR),"$(SB_CAR)")
 	# the converter's lamps (v89, LMP1): BeamNG's glowMap electrics and each lamp's kind (no BeamNG data needed)

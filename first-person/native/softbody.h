@@ -1572,6 +1572,55 @@ inline int doorLatches(const Car& c, int* open = nullptr) {
     return n;
 }
 
+// v97: the car's doors as the converter marks them: comp[n] the door node n is on (NodeDef flag 8, each door the
+// set its beams join; -1 none) and each door's latch group, strap ends (its door end first) and hinge line (the
+// two body nodes its sprung hinge beams join most). Returns how many (at most max). For tools, not per frame.
+struct DoorDesc { uint16_t latch; int strapDoor, strapBody, axis[2]; };
+inline int doorsOf(const Def& d, int* comp, DoorDesc* out, int max) {
+    for (int n = 0; n < d.nNodes; ++n) comp[n] = -1;
+    int nd = 0;
+    for (int s = 0; s < d.nNodes && nd < max; ++s) {
+        if (!(d.nodes[s].flags & 8) || comp[s] >= 0) continue;
+        comp[s] = nd;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (int i = 0; i < d.nBeams; ++i) {
+                const BeamDef& b = d.beams[i];
+                if (!(d.nodes[b.a].flags & 8) || !(d.nodes[b.b].flags & 8) || (comp[b.a] == nd) == (comp[b.b] == nd)) continue;
+                if (comp[b.a] < 0) { comp[b.a] = nd; grew = true; }
+                if (comp[b.b] < 0) { comp[b.b] = nd; grew = true; }
+            }
+        }
+        DoorDesc& o = out[nd];
+        o = DoorDesc{kNoGroup, -1, -1, {-1, -1}};
+        int ends[32], uses[32], nEnds = 0;
+        for (int i = 0; i < d.nBeams; ++i) {
+            const BeamDef& b = d.beams[i];
+            if ((comp[b.a] == nd) == (comp[b.b] == nd)) continue;
+            if ((b.flags & kBeamDoorStop) && comp[b.a] == nd) { o.strapDoor = b.a; o.strapBody = b.b; }
+            if (!(b.flags & kBeamDoorHinge) || b.k <= 0) continue;
+            const int e = comp[b.a] == nd ? b.b : b.a;
+            int k = 0;
+            while (k < nEnds && ends[k] != e) ++k;
+            if (k == nEnds && nEnds < 32) { ends[nEnds] = e; uses[nEnds++] = 0; }
+            if (k < nEnds) ++uses[k];
+        }
+        for (int a = 0; a < 2; ++a) {
+            int best = -1;
+            for (int k = 0; k < nEnds; ++k)
+                if (ends[k] != o.axis[0] && (best < 0 || uses[k] > uses[best])) best = k;
+            o.axis[a] = best >= 0 ? ends[best] : -1;
+        }
+        for (int i = 0; i < d.nBeams; ++i) {  // the latch beam its strap was made from
+            const BeamDef& b = d.beams[i];
+            if ((b.flags & kBeamDoorLatch) && ((b.a == o.strapDoor && b.b == o.strapBody) || (b.b == o.strapDoor && b.a == o.strapBody)))
+                o.latch = b.group;
+        }
+        ++nd;
+    }
+    return nd;
+}
+
 inline float engineTorque(const Def& d, float rpm) {
     if (rpm <= d.torque[0][0]) return d.torque[0][1];
     for (int i = 1; i < d.nTorque; ++i)

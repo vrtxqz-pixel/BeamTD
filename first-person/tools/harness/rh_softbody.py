@@ -305,20 +305,20 @@ check('windshield_break went (cracked)' in log, 'the windshield is cracked, not 
 check(re.search(r'doorglass_\w+_break went \(shattered\)', log), 'a door window falls out in shards (BeamNG\'s *_glass_dmg)')
 shots_saved(log, 'glass', 4)
 
-# doors (v97): a hard hit leaves a door's latch given way ("sb unlatch": as it does) and throws the door out;
+# doors (v97): a hard hit leaves a door's latch given way ("sb unlatch": as it does) and swings the door out;
 # both swing on their hinges to their straps, drawn with them, their windows whole
 rc, log = run('doors', assets, lines([
     (20, 'tp 19.3 1.6 -16.2'),
     (25, 'sb spawn %s 21 1.6 -20 3.14159' % name),     # car 0, facing +z, its front right quarter to the camera
     (40, 'sb face 21 -20'), (41, 'sb stat 0'), (42, 'sb glass 0'),
-    (45, 'sb unlatch 0 10'),
+    (45, 'sb unlatch 0 6'),
     (90, 'sb stat 0'), (91, 'sb glass 0'),
 ], [44, 52, 90], 92))
 check(rc == 0, 'doors: the engine ran (exit %d)' % rc)
 d0, d1, u = mod(log, 41, 'sb stat 0'), mod(log, 90, 'sb stat 0'), mod(log, 45, 'sb unlatch')
 m0, m1 = re.search(r' doors (\d+)/(\d+)', d0), re.search(r' doors (\d+)/(\d+)', d1)
 check(m0 and int(m0.group(1)) == 0 and int(m0.group(2)) >= 2, 'spawned, every door is latched: %s' % (m0 and m0.group(0)))
-check(m1 and m1.group(1) == m1.group(2) and int(m1.group(2)) >= 2 and 'door nodes at 10.0' in u,
+check(m1 and m1.group(1) == m1.group(2) and int(m1.group(2)) >= 2 and 'turned out at 6.0' in u,
       'unlatched and thrown out, the doors swing on their hinges: %s (%s)' % (m1 and m1.group(0), u[:70]))
 check('=1' not in mod(log, 91, 'sb glass'), 'their windows stay whole: %s' % mod(log, 91, 'sb glass')[:100])
 shots_saved(log, 'doors', 3)

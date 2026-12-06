@@ -2139,12 +2139,12 @@ static void snagProbe(const char* path, const char* spec) {
 
 // ---- v97: doors that come open in a crash (the user's ask after v95: "I also want the doors can be opened
 // when crash just like beamng does") ---------------------------------------------------------------------
-// A door as the converter flags it (BeamDef::flags): its latch's break group; its nodes, what a latch beam's
-// door end reaches without crossing a latch, hinge, strap or support beam (the body end reaches the whole car);
-// its hinge groups and the two body nodes its hinge beams turn it about; and the latch beam whose door end is
-// farthest from that axis, by which its opening is measured: that beam's length now read as the angle that
-// would open it in the car as spawned (a crushed body moves the hinge and the pillar, so an angle about them
-// says little), negative when the door's end has gone 5 cm or more inside the body's.
+// A door as the converter marks it: its nodes (NodeDef flag 8, one set joined by beams between them), its
+// latch's break group (the latch beam its strap was made from), its hinge groups and the two body nodes its
+// sprung hinge beams join most (the hinge line), and its strap's two ends, by which its opening is measured:
+// their distance now read as the angle that would open it in the car as spawned (a crushed body moves the hinge
+// and the pillar, so an angle about them says little), negative when the door's end has gone 5 cm or more
+// inside the body's.
 struct Door {
     int latch = -1;
     std::vector<int> nodes, hingeGroups;
@@ -2411,11 +2411,14 @@ static void testDoors(const sb::Def& d) {
         }
         for (int fr = 0; fr < 960 && !c.dead; ++fr) {
             sb::step(c, flat.w, 1.0f / 240);
+            if (fr % 8 == 7) sb::visuals(c);
             r.take(c, doors);
         }
-        printf("doors: the driver's door flung open at %.0f m/s: widest %.1f deg, back to %.1f deg at its most inward, then %.1f, hinge groups gone %d\n",
-               flung, r.open[left], r.least[left], r.now[left], r.hingesGone);
-        if (flung == 6.0f) CHECK(r.open[left] > 15.0f, "a door flung at 6 m/s swings open: %.1f deg", r.open[left]);
+        int doorGlass = 0;
+        for (int g = 0; g < d.nDg; ++g) doorGlass += strstr(d.dg[g].name, "door") && c.dgOn[g];
+        printf("doors: the driver's door flung open at %.0f m/s: widest %.1f deg, back to %.1f deg at its most inward, then %.1f, hinge groups gone %d, door windows broken %d\n",
+               flung, r.open[left], r.least[left], r.now[left], r.hingesGone, doorGlass);
+        if (flung == 6.0f) CHECK(r.open[left] > 15.0f && doorGlass == 0, "a door flung at 6 m/s swings open, its window whole: %.1f deg, %d door windows broken", r.open[left], doorGlass);
         if (flung <= 12.0f) CHECK(r.open[left] < 78.0f, "its strap stops a door flung at %.0f m/s: %.1f deg (strap at 70)", flung, r.open[left]);
         CHECK(!r.dead && r.least[left] > -3.0f && r.hingesGone == 0 && r.open[left] < 85.0f,
               "flung at %.0f m/s it stays on its hinges and out of its frame: %.1f to %.1f deg, hinge groups gone %d", flung, r.least[left], r.open[left], r.hingesGone);
