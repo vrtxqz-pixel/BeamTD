@@ -1,6 +1,6 @@
 # BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95, v96 and v97 below)
 
-## v97: doors that come open in a crash, as BeamNG's (draft release FIRSTPERSON_BETA97; draft PR stacked on #24)
+## v97: doors that come open in a crash, as BeamNG's (draft release FIRSTPERSON_BETA97, draft PR #25 stacked on #24)
 - The user's ask after v95 (2026-12-06): "I also want the doors can be opened when crash just like beamng does",
   and with v97: "make doors open in a crash just like BeamNG (they come unlatched in a hard hit and swing on their
   hinges)". v96's draft PR opened first: #24, stacked on #23.
