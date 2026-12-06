@@ -53,6 +53,108 @@ def euler_xyz(deg):
 
 
 # ---- physics ----------------------------------------------------------------------------------
+DOOR_LATCH, DOOR_HINGE, DOOR_STOP = 1, 2, 4  # BeamDef::flags (native/softbody.h kBeamDoorLatch, kBeamDoorHinge, kBeamDoorStop)
+DOOR_STOP_DEG = 70.0                          # how far a door opens on its check strap (door_stops)
+
+
+def door_beams(v):
+    """v97: each beam's door flags, the doors found and what door_stops needs of each. BeamNG holds a door
+    shut with a break group of beams named door...latch... from the door's nodes to the body's and hangs it
+    on two door...hinge... groups (the Covet's doorlatch_R and doorhinge_a_R / doorhinge_b_R; the Pessima's
+    doorlatch_FL; the D-Series' doorlatch_FL in its body, doorlatch_a_RL on the crew cab's rear doors). A
+    beam counts only when it joins a node of a door's node group (hatch_door_R) to one outside it."""
+    door_of = {}
+    for i, n in enumerate(v.nodes):
+        g = [x for x in n['groups'] if 'door' in x.lower()]
+        if g:
+            door_of[i] = g[0]
+    flags = [0] * len(v.beams)
+    doors = {}
+    for bi, b in enumerate(v.beams):
+        g = b['breakGroup'][0] if b['breakGroup'] else ''
+        low = g.lower()
+        kind = DOOR_LATCH if low.startswith('door') and 'latch' in low else DOOR_HINGE if low.startswith('door') and 'hinge' in low else 0
+        if not kind:
+            continue
+        da, dc = door_of.get(b['n'][0]), door_of.get(b['n'][1])
+        if (da is None) == (dc is None):
+            continue
+        flags[bi] = kind
+        dr = doors.setdefault(da or dc, {'latch_groups': set(), 'latch_beams': [], 'hinge_groups': set(), 'hinge_beams': []})
+        dr['latch_groups' if kind == DOOR_LATCH else 'hinge_groups'].add(g)
+        dr['latch_beams' if kind == DOOR_LATCH else 'hinge_beams'].append(bi)
+    for name, dr in doors.items():
+        dr['nodes'] = {i for i, x in door_of.items() if x == name}
+    rep = {name: {'nodes': len(d['nodes']), 'latch_groups': sorted(d['latch_groups']), 'latch_beams': len(d['latch_beams']),
+                  'hinge_groups': sorted(d['hinge_groups']), 'hinge_beams': len(d['hinge_beams'])}
+           for name, d in sorted(doors.items())}
+    return flags, rep, doors
+
+
+def door_stops(v, doors, rep):
+    """v97: a check strap for each door with a latch and hinges: bounded beams, slack until the door stands
+    open DOOR_STOP_DEG (as real doors' straps stop them; BeamNG 0.22's doors swing on until their fender meets
+    them by self-collision, which this physics leaves out), from the latch beam's door end farthest from the
+    hinge axis (the two body nodes the door's sprung hinge beams join most) to that beam's body end. In the
+    door's hinge groups (one each), so it goes when the door tears off. Returns the beams to append."""
+    P = np.array([n['pos'] for n in v.nodes], dtype=np.float64)
+    out = []
+    for name in sorted(doors):
+        dr = doors[name]
+        if not dr['latch_beams'] or not dr['hinge_beams']:
+            continue
+        uses = {}
+        for bi in dr['hinge_beams']:
+            b = v.beams[bi]
+            if b['beamSpring'] <= 0:
+                continue
+            o = b['n'][1] if b['n'][0] in dr['nodes'] else b['n'][0]
+            uses[o] = uses.get(o, 0) + 1
+        axis = sorted(uses, key=lambda i: (-uses[i], i))[:2]
+        if len(axis) < 2:
+            continue
+        a0 = P[axis[0]]
+        k = P[axis[1]] - a0
+        k /= np.linalg.norm(k)
+
+        def rot(p, deg):
+            t = math.radians(deg)
+            r = p - a0
+            return a0 + r * math.cos(t) + np.cross(k, r) * math.sin(t) + k * np.dot(k, r) * (1 - math.cos(t))
+
+        def off_axis(i):
+            r = P[i] - a0
+            return np.linalg.norm(r - k * np.dot(k, r))
+        pairs = [(v.beams[bi]['n'][0], v.beams[bi]['n'][1]) if v.beams[bi]['n'][0] in dr['nodes'] else
+                 (v.beams[bi]['n'][1], v.beams[bi]['n'][0]) for bi in dr['latch_beams']]
+        dn, bn = max(pairs, key=lambda p: (off_axis(p[0]), -p[0], -p[1]))
+        mid = P[sorted(dr['nodes'])].mean(axis=0)
+        sign = 1.0 if abs(rot(mid, 10.0)[0]) > abs(rot(mid, -10.0)[0]) else -1.0  # outward: away from the car's middle (BeamNG x)
+        L0 = float(np.linalg.norm(P[dn] - P[bn]))
+        L1 = float(np.linalg.norm(rot(P[dn], sign * DOOR_STOP_DEG) - P[bn]))
+        if L0 < 1e-3 or L1 <= L0 * 1.5:
+            continue
+        for hinge in sorted(dr['hinge_groups']):  # one in each hinge group: the door keeps its strap until it tears off
+            out.append({'n': (dn, bn), 'type': jb.BEAM_BOUNDED, 'beamSpring': 0.0, 'beamDamp': 0.0, 'beamDeform': F32_MAX,
+                        'beamStrength': F32_MAX, 'beamLongBound': L1 / L0 - 1.0, 'beamShortBound': 1.0,
+                        'beamLimitSpring': 200000.0 / len(dr['hinge_groups']), 'beamLimitDamp': 500.0 / len(dr['hinge_groups']),
+                        'beamLimitDampRebound': 500.0 / len(dr['hinge_groups']), 'breakGroup': [hinge], 'deformGroup': '',
+                        'deformationTriggerRatio': 0.0, 'part': 'door_stop', 'flags': DOOR_STOP})
+        rep[name].update({'stop_deg': DOOR_STOP_DEG, 'stop_m': [round(L0, 3), round(L1, 3)], 'axis': [v.nodes[i]['id'] for i in axis],
+                          'stop_nodes': [v.nodes[dn]['id'], v.nodes[bn]['id']]})
+        # its support beams (push only, door to body: what keeps it out of its frame) no longer break once
+        # stretched (BeamNG's past 7 times their length, its self-collision keeping the door out after; here
+        # nothing would, and a door swung wide came back through the frame): they go with the hinges instead
+        frame = 0
+        for b in v.beams:
+            if b['type'] == jb.BEAM_SUPPORT and (b['n'][0] in dr['nodes']) != (b['n'][1] in dr['nodes']):
+                b['beamLongBound'] = F32_MAX
+                b['breakGroup'] = [sorted(dr['hinge_groups'])[0]]
+                frame += 1
+        rep[name]['frame_supports'] = frame
+    return out
+
+
 def substep_rate(v, node_mass):
     """The lowest rate (Hz, 2000-4000) at which symplectic Euler stays stable for the car's stiffest
     and most damped modes: omega^2 dt^2 + 2 c dt / m <= 3 (4 is the limit). Support beams are slack
@@ -348,6 +450,14 @@ def main():
     step('vehicle: %d nodes, %d beams' % (len(v.nodes), len(v.beams)))
     rate, wmax, cmax = substep_rate(v, node_mass)
     step('substep rate %d Hz' % rate)
+    door_flags, doors, door_info = door_beams(v)
+    stops = door_stops(v, door_info, doors)  # appended: the beams' indices (deform and lamp triggers) stay
+    v.beams += stops
+    door_flags += [b['flags'] for b in stops]
+    step('doors: %s' % (', '.join('%s (latch %s: %d beams; hinges %s: %d; %s)' % (
+        k, '/'.join(d['latch_groups']) or '-', d['latch_beams'], '/'.join(d['hinge_groups']) or '-', d['hinge_beams'],
+        'a strap at %.0f deg, %.2f -> %.2f m, %d frame supports' % (d['stop_deg'], *d['stop_m'], d['frame_supports']) if 'stop_deg' in d else 'no strap')
+        for k, d in doors.items()) or 'none'))
 
     groups = {}
 
@@ -631,17 +741,18 @@ def main():
     out += struct.pack('<9I', len(v.nodes), len(v.beams), len(v.hydros), len(v.torsionbars), len(v.wheels),
                        0, 0, 0, len(v.slidenodes))  # no voxel pieces, points or fit nodes since version 2
     out += struct.pack('<4f', *paint) + nm + b'\0' * (64 - len(nm))
+    door_nodes = set().union(*(d['nodes'] for d in door_info.values())) if door_info else set()
     for i, n in enumerate(v.nodes):
-        flags = (1 if n['collision'] else 0) | (2 if n['selfCollision'] else 0) | (4 if n['fixed'] else 0)
+        flags = (1 if n['collision'] else 0) | (2 if n['selfCollision'] else 0) | (4 if n['fixed'] else 0) | (8 if i in door_nodes else 0)
         out += struct.pack('<3f2fB3x', *npos[i], float(node_mass[i]), float(n['friction']), flags)
-    for b in v.beams:
+    for bi, b in enumerate(v.beams):
         precomp = b.get('beamPrecompression', 1.0)
         if 'precompressionRange' in b:
             L = float(np.linalg.norm(npos[b['n'][0]] - npos[b['n'][1]]))
             precomp = max(0.0, (L + b['precompressionRange']) / (L + 1e-30))
         lb = b.get('beamLongBound', 1.0 if b['type'] in (jb.BEAM_BOUNDED, jb.BEAM_SUPPORT) else F32_MAX)
         dl = b.get('deformLimit', F32_MAX)
-        out += struct.pack('<HHBBH13f', b['n'][0], b['n'][1], b['type'], 0, gid(b['breakGroup']),
+        out += struct.pack('<HHBBH13f', b['n'][0], b['n'][1], b['type'], door_flags[bi], gid(b['breakGroup']),
                            f(b['beamSpring']), f(b['beamDamp']), f(b['beamDeform']), f(b['beamStrength']), f(precomp),
                            f(lb), f(b.get('beamShortBound', 1.0)), f(b.get('beamLimitSpring', 1.0)), f(b.get('beamLimitDamp', 1.0)),
                            f(b.get('beamDampRebound', b['beamDamp'])), f(b.get('beamLimitDampRebound', b.get('beamLimitDamp', 1.0))),
@@ -767,7 +878,7 @@ def main():
         'break_groups': len(groups), 'collision_triangles': len(tris), 'meshes_used': len(used), 'meshes_missing': missing, 'gears': gears,
         'deform_groups': dg_names, 'switched_materials': len(switches), 'deform_triggers': len(trig),
         'lamps': len(lamp_rep), 'lamp_list': lamp_rep, 'lamp_groups': lamp_groups,
-        'props': prop_rep, 'steer_lock': v.steer_lock,
+        'props': prop_rep, 'steer_lock': v.steer_lock, 'doors': doors,
         'sounds': snd_rep if a.audio else None,
         'torque_peak': max(t for _, t in torque), 'bytes': len(out), 'seconds': round(time.time() - t0, 1), 'log': log[:20],
     }
