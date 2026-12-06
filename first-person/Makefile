@@ -155,6 +155,10 @@ test: all
 	# the engine's barrel distortion and its inverse (v93, native/barrel.h): where the flares go when it is on
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_barrel tools/test_barrel.cpp
 	$(OUT)/test/test_barrel
+	# v96: the drops on the lens (native/lensdrops.h, after raindrop-fx): stopped they slide down in jerks with
+	# trails, tiny ones stay; driving they hold and shake, then spread out off the screen; air across; the caps
+	c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $(OUT)/test/test_lensdrops tools/test_lensdrops.cpp
+	$(OUT)/test/test_lensdrops
 	# time of day (native/daylight.h, daylight_gl.h): the sun, light and sky by the hour; the shader
 	# against the model through GL's cube lookup, the CPU path, GL state
 	c++ -std=c++17 -O2 -Wall -Wextra -Werror -o $(OUT)/test/test_daylight tools/test_daylight.cpp
@@ -219,7 +223,8 @@ render-test: $(OUT)/lib/x86_64/libTeardownPerfTest_Recompile.so
 	# the needles driving, the gauges lit with the engine running). No BMAP_MOD or SB_CAR: skipped.
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_reflect.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/reflect "$(BMAP_MOD)" "$(SB_CAR)"
 	LD_LIBRARY_PATH=$(RH)/harness:$(RH)/lib/x86_64 python3 tools/harness/rh_inside.py $(RH)/rh/render_run $(RH)/lib/x86_64/libTeardownPerfTest_Recompile.so $(RH)/rh/assets_fp $(RH)/rh/inside "$(BMAP_MOD)" "$(SB_CAR)"
-	# v95 on BMAP_MOD with SB_CAR (and BMAP_BIG_MOD: Pepper Valley): the rain and the fog (native/weather.h, rain_gl.h):
+	# v95 on BMAP_MOD with SB_CAR (and BMAP_BIG_MOD: Pepper Valley): the rain and the fog (native/weather.h, rain_gl.h;
+	# v96: the drops sliding when still, spreading in the air, the background as sharp, streaks never darker, driving):
 	# wet ground and puddles, the streaks, the drops on the lens (from the barrel pass's input or a copy of the frame),
 	# nothing over the inside view's cab, dry under a canopy, Fog 100 % drawing no farther than it shows, the GPU's
 	# cost. No BMAP_MOD or SB_CAR: skipped.

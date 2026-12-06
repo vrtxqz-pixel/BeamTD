@@ -1,4 +1,41 @@
-# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94 and v95 below)
+# BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95 and v96 below)
+
+## v96: drops on the screen after raindrop-fx, streaks that are never black (draft release FIRSTPERSON_BETA96, draft PR stacked on #23)
+- The user's v95 phone test: "FPS feels smooth (i cant send screenshots sorry), but the rain particle are somehow
+  black when driving. And can you change the rain drop on screen to this: https://github.com/SardineFish/raindrop-fx
+  but remove the blurry background, when the car stops the rain falls down, but when the car speeds up, the rain
+  stay, shaky a bit then spread out the screen just like real life".
+- Black streaks (`native/rain_gl.h`): v95 drew the streaks and splashes in a fixed grey by the hour (0.2-0.85,
+  from the sun's and the sky's light) over the finished, tone-mapped frame. Under the overcast late in the day
+  (or a dim custom sky) the camera's exposure keeps the sky bright on screen while that grey fell to 0.3-0.5:
+  darker than the sky behind, black streaks, most of all when driving (longer streaks). Reproduced in the
+  harness: Grid Map at 17:30, every pixel the streaks changed went darker (22 levels on average). Now they are
+  "screen" blended (they only ever add light), as much as the frame has round them and overall (read in their
+  vertex shader from the picture below and its last mip): at 17:30 +15 levels, none darker; at night faint.
+- Drops on the lens (`native/lensdrops.h`, new; after raindrop-fx, MIT, its idea and not its code): a CPU
+  simulation of up to 400 drops (a few hundred of them tiny droplets). Still: they land spread out, stick, and
+  slide down in stick-slip jerks once heavy enough (the grip drawn afresh every 0.1-0.4 s, at least a tenth of
+  its most so small drops never slide by themselves), leaving trails of small drops; touching drops merge; tiny
+  droplets stay until a running drop sweeps them up. Driving: the air meets the lens head-on (the camera's
+  velocity along where it looks, smoothed over 0.3 s) and flows out from its centre, faster further out (as
+  strong as gravity at 6 m/s at the edge): the drops hold and shake (the push against their grip, and the car's
+  own shake), then run outward off the screen, the big ones first, the tiny ones from about 90 km/h; air across
+  the lens pushes them sideways; stopping, gravity again (the world's down along the lens). Drawn: their bumps
+  summed into a map (half the picture's size from 720 lines up, RGBA16F, else RGBA8) with where in its drop each
+  point is and its radius; where the sum passes a threshold a drop shows, crisp, the frame through it upside
+  down and small (at the mip its shrinking calls for), darker at its bottom rim, a glint at its top left; the
+  rest of the picture untouched (no blurred background). The picture (a quarter-size copy of the frame) now has
+  mips and is made every frame it rains (the streaks read it); with Barrel distortion on it and the drop map are
+  made before the barrel pass draws (no mid-frame copy of the screen). The rain's clock is the engine's
+  (`engineNow`, the same on a phone; the harness steps it a frame at a time).
+- Harness: "rain drops <n> [tiny]" (the lens holds just these for 30 s; 0 clears and lets the rain bring its
+  own), "rain air <m/s> | off" (the air head-on, as driving); "rain stat" adds big, tiny, moving, wob, air,
+  map, merges, trails and how far the drops ran down, up, outward, inward. The HUD's build label (the FPS
+  overlay) says v96 (it still said v93).
+- `tools/test_lensdrops.cpp` (new, in the suite, 22 checks) and `tools/harness/rh_rain.py` (37 checks, 7 new).
+  SUITE_RESULTS_96
+- Nothing of v96 is phone-tested. The user says v95's FPS "feels smooth" (no numbers); the 60-70 FPS goal on
+  the Adreno 740 at 2400 x 1080 is not measured.
 
 ## v95: rain, fog, wet ground and puddles, drops on the screen, the wheel's pace, more reflections (draft release FIRSTPERSON_BETA95, draft PR stacked on #22)
 - The user's asks after v94 ("Actually so great!"): the steering wheel spins too fast; the car body and glass

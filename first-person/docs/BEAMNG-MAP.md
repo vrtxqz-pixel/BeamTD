@@ -322,13 +322,28 @@ Pause > Sky's Rain and Fog sliders (`assets/ui/sky.lua`, `FpSetWeather`; docs/SK
   through puddles (`test_softbody`).
 - **Streaks**: one draw of up to 4,000 thin quads within 15 m (each drop's place from its number and the
   time in the vertex shader; nothing moves on the CPU), hidden by the frame's depth, splashing for 0.12 s
-  where they land; none within 1.4 m of the eye in the inside view.
-- **Drops on the lens**: up to 80, more facing into the rain or driving into it; each a soft, blurred,
-  upside-down view of what is round it (the user's reference picture). Their picture is a quarter-size
-  copy of the frame: with Options > Barrel distortion on, made from the barrel pass's input just before it
-  draws (no copy of the screen: on a tiled phone GPU a mid-frame copy is a flush); without it, a copy of
-  the finished frame every other frame. None inside the car (the inside view clears them at once), no new
-  ones under a roof (a ray up four times a second).
+  where they land; none within 1.4 m of the eye in the inside view. v96: they only ever add light ("screen"
+  blending), as much as the frame has round them and overall (read from the drops' picture and its mips):
+  v95's grey by the hour came out darker than an overcast sky the camera's exposure had brightened (late in
+  the day, a dim custom sky), black streaks most of all when driving. Lit rain shows, rain in the dark not.
+- **Drops on the lens** (v96, `native/lensdrops.h`, after raindrop-fx, github.com/SardineFish/raindrop-fx,
+  MIT, its idea and not its code): up to 400, a few hundred of them tiny droplets, simulated on the CPU
+  (about 0.2 ms a step for 400 on the 2-vCPU sandbox under the sanitizers). They land spread out and draw
+  together; still, a drop sticks and slides down in stick-slip jerks once heavy enough (its grip drawn
+  afresh every 0.1-0.4 s, at least a tenth of its most: small drops never slide by themselves), leaving a
+  trail of small drops; drops that touch merge; tiny droplets stay until a running drop sweeps them up.
+  Driving, the air meets the lens head-on (the camera's velocity along where it looks) and flows out from
+  its centre, faster further out: the drops hold and shake, then run outward off the screen, the big ones
+  first; at 90 km/h the tiny ones go too; air across the lens pushes them sideways; stopping, gravity has
+  them again (the world's down along the lens). Drawn as a map (half the picture's size from 720 lines up,
+  RGBA16F, else RGBA8) of their bumps summed, with where in its drop each point is and its radius; where the
+  sum passes a threshold a drop shows, crisp, the frame seen through it upside down and small (read at the
+  mip its shrinking calls for), darker at its bottom rim, a glint at its top left. The rest of the picture is
+  left as it is: no blurred background (the user's ask). The picture is a quarter-size copy of the frame
+  with its mips: with Options > Barrel distortion on, made from the barrel pass's input just before it
+  draws, the drop map drawn there too (no copy of the screen: on a tiled phone GPU a mid-frame copy is a
+  flush); without it, a copy of the finished frame every other frame. None inside the car (the inside view
+  clears them at once), no new ones under a roof (a ray up four times a second).
 - **Sky and fog**: overcast (sqrt of the rain, 0.9 x the fog) dims the sun to 20 %, greys the sky light
   and fog, and lays a cloud deck with soft lumps (the same noise in the CPU model and the shader: the
   cubemap is redrawn only when the weather changes). With Custom sky off the level's own sun is used.
@@ -338,7 +353,8 @@ Pause > Sky's Rain and Fog sliders (`assets/ui/sky.lua`, `FpSetWeather`; docs/SK
 - **Cost**: the FPS overlay's "GPU rest" line gains "rain" (the cover map, the streaks, the drops and
   their picture) while it rains. On the desktop's software GPU (`tools/harness/rh_rain.py`, Grid Map's
   chase view): the rain 3.2 ms of a 152 ms frame (2.1 %), the streaks alone 2.4 ms; Fog 100 % on Pepper
-  Valley 98 ms against 113 ms clear (102,242 triangles against 147,088 to 1000 m). Not measured on a phone.
+  Valley 98 ms against 113 ms clear (102,242 triangles against 147,088 to 1000 m). v96 (the picture made
+  every frame it rains, the drop map, the drops drawn): the rain 3.3 ms of 143 ms. Not measured on a phone.
 
 ## Limits
 

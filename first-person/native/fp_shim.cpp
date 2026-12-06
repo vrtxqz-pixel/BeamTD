@@ -236,14 +236,17 @@ struct Perf {
 // Frame time from the engine's clock (Platform::nowSeconds, as App::run steps by), capped so a
 // stall or resume cannot jump animations; the wall clock if it is missing. The global lookup first
 // (the desktop harness overrides the engine's clock), then the engine's own.
-float frameDt() {
-    static double (*engineNow)() = []() {
+double engineNow() {
+    static double (*engineClock)() = []() {
         void* f = dlsym(RTLD_DEFAULT, "_ZN8Platform10nowSecondsEv");
         void* core = f ? nullptr : dlopen("libTeardownCore.so", RTLD_NOW | RTLD_NOLOAD);
         if (core) f = dlsym(core, "_ZN8Platform10nowSecondsEv");
         return (double (*)())f;
     }();
-    double now = engineNow ? engineNow() : nowSec();
+    return engineClock ? engineClock() : nowSec();
+}
+float frameDt() {
+    double now = engineNow();
     double dt = gLastClock < 0 ? 0.0 : now - gLastClock;
     gLastClock = now;
     return dt < 0 ? 0.0f : (dt > 0.1 ? 0.1f : (float)dt);
@@ -3700,6 +3703,7 @@ struct RainTimed {
 };
 void rainBeforeWorld(void* r, const void* m0) {
     wx::g.map = bmapg::g.active;
+    rngl::gClock = engineNow;  // v96: the engine's clock (the harness steps it a frame at a time)
     rngl::step(sky::gLoads);
     rngl::gEyeCovered = rainEyeCovered;
     RainTimed t(rngl::active(), gpuT::kOursShadow);
@@ -3716,19 +3720,21 @@ void drawRain() {
     rngl::draw(gSwaps, sky::env(), gFinalSwap == gSwaps ? gFinalVp : nullptr);
     t.done(0);
 }
-// The engine's barrel pass is about to draw the picture to the screen (h_glDrawArrays): the drops' picture first
+// The engine's barrel pass is about to draw the picture to the screen (h_glDrawArrays): the picture the drops and
+// the streaks read, and the drops' map, first
 void rainBeforeBarrel(GLuint cur) {
-    if (!rngl::dropsWanted()) return;
+    if (!rngl::pictureWanted()) return;
     RainTimed t(true, cur);
     rngl::beforeBarrel(cur, flgl::gBarrelVp, gSwaps);
     t.done(cur);
 }
 // The harness: "rain set <rain %> <fog %> [now]" (now: the ground as wet as that rain makes it at once; held
-// while the HUD's own setting stays as it was), "rain drops <n>" (the lens holds just n drops, for 30 s),
+// while the HUD's own setting stays as it was), "rain drops <n> [tiny]" (the lens holds just these, for 30 s),
+// "rain air <m/s> | off" (v96: the air meeting the lens head-on, as driving; off: the camera's own),
 // "rain pin <wet %> <puddles %>" / "rain pin off" (the ground's wetness and puddles held, whatever the rain),
 // "rain show <streaks 0|1> <drops 0|1>" (what of the rain is drawn), "rain stat".
 const char* rainCommand(const char* cmd) {
-    static char out[512];
+    static char out[640];
     float r = 0, f = 0;
     if (sscanf(cmd, "set %f %f", &r, &f) == 2) {
         wx::g.rain = wx::clampf(r / 100.0f, 0, 1);
@@ -3736,16 +3742,14 @@ const char* rainCommand(const char* cmd) {
         if (strstr(cmd, "now")) wx::step(wx::g, 0, true);
         snprintf(out, sizeof out, "rain %.2f fog %.2f wet %.2f puddles %.2f", wx::g.rain, wx::g.fog, wx::g.wet, wx::g.puddles);
     } else if (sscanf(cmd, "drops %f", &r) == 1) {
-        rngl::gNDrops = 0;
-        for (int i = 0; i < (int)r && rngl::gNDrops < rngl::kMaxDrops; ++i) {
-            rngl::Drop d;
-            const float s = rngl::drnd();
-            d.r = 0.007f + 0.02f * s * s;
-            d.x = rngl::drnd(), d.y = 0.05f + 0.95f * rngl::drnd();
-            d.age = 0.1f, d.life = 30.0f, d.slide = 0;
-            rngl::gDrops[rngl::gNDrops++] = d;
-        }
-        snprintf(out, sizeof out, "drops %d", rngl::gNDrops);
+        if (sscanf(cmd, "drops %f %f", &r, &f) < 2) f = 0;
+        snprintf(out, sizeof out, "drops %d", rngl::seedDrops((int)r, (int)f));
+    } else if (!strcmp(cmd, "air off")) {
+        rngl::gAirOverride = -1;
+        snprintf(out, sizeof out, "air off");
+    } else if (sscanf(cmd, "air %f", &r) == 1) {
+        rngl::gAirOverride = fmaxf(0.0f, r);
+        snprintf(out, sizeof out, "air %.1f m/s", rngl::gAirOverride);
     } else if (!strcmp(cmd, "pin off")) {
         rngl::gPinWet = rngl::gPinPuddles = -1;
         snprintf(out, sizeof out, "pin off");
@@ -3758,14 +3762,18 @@ const char* rainCommand(const char* cmd) {
         snprintf(out, sizeof out, "show streaks %d drops %d", rngl::gShowStreaks ? 1 : 0, rngl::gShowDrops ? 1 : 0);
     } else if (!strcmp(cmd, "stat")) {
         const wx::State& s = wx::g;
+        const ldrop::Stats d = ldrop::stats(rngl::gSim, rngl::gAspect);
         snprintf(out, sizeof out,
                  "rain %.2f fog %.2f wet %.2f puddles %.2f overcast %.2f fogamt %.2f cap %.0f cover %d renders %d %.2f ms at %.1f %.1f top %.1f "
-                 "streaks %d drops %d drawn %d why %d voxwet %d sky %d covered %d pic %d",
+                 "streaks %d drops %d drawn %d why %d voxwet %d sky %d covered %d pic %d big %d tiny %d moving %d ymean %.3f rad %.3f "
+                 "wob %.3f air %.1f lat %.1f map %d merges %d trails %d down %.3f up %.3f out %.3f in %.3f",
                  s.rain, s.fog, s.wet, s.puddles, s.overcast, s.fogAmt, s.drawCap, s.coverOn ? 1 : 0, rngl::gCoverRenders, rngl::gCoverMs, s.cover[0],
-                 s.cover[1], s.cover[3], rngl::gStreaks, rngl::gNDrops, rngl::gDropsDrawn, rngl::gWhy, rngl::gVoxWrote ? 1 : 0, sky::gOn ? 1 : 0,
-                 rngl::gCovered, rngl::gPicSrc);
+                 s.cover[1], s.cover[3], rngl::gStreaks, rngl::gSim.n, rngl::gDropsDrawn, rngl::gWhy, rngl::gVoxWrote ? 1 : 0, sky::gOn ? 1 : 0,
+                 rngl::gCovered, rngl::gPicSrc, d.big, d.tiny, d.moving, d.meanY, d.meanRad, d.wob, rngl::gAirHead,
+                 sqrtf(rngl::gAirLat[0] * rngl::gAirLat[0] + rngl::gAirLat[1] * rngl::gAirLat[1]), rngl::gMapFmt, rngl::gSim.merges,
+                 rngl::gSim.trails, d.down, d.up, d.out, d.in);
     } else {
-        snprintf(out, sizeof out, "rain: set <rain %%> <fog %%> [now] | drops <n> | pin <wet %%> <puddles %%> | pin off | show <streaks> <drops> | stat");
+        snprintf(out, sizeof out, "rain: set <rain %%> <fog %%> [now] | drops <n> [tiny] | air <m/s> | air off | pin <wet %%> <puddles %%> | pin off | show <streaks> <drops> | stat");
     }
     return out;
 }
