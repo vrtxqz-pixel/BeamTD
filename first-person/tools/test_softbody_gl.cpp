@@ -430,8 +430,8 @@ int main() {
         lamp.mat = 2; lamp.lit = 6; lamp.group = 0xFFFF; lamp.on = 0.7f; lamp.intense = 1.0f;
         int16_t lampOf[7] = {-1, -1, 0, -1, -1, -1, -1};
         d.mats = lit; d.nMat = 7; d.lamps = &lamp; d.nLamp = 1; d.lampOf = lampOf;
-        for (int k = 0; k < 2; ++k) {
-            const float level[1] = {k == 0 ? 0.8f : 0.0f};
+        for (int k = 0; k < 3; ++k) {
+            const float level[1] = {k == 0 ? 0.8f : k == 1 ? 0.0f : -1.0f};
             glBindFramebuffer(GL_FRAMEBUFFER, gb);
             glDrawBuffers(5, bufs);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -451,6 +451,8 @@ int main() {
                 CHECK(near3(p, 255, 56, 12, 4) && abs(q[3] - 204) <= 2 && gHits == 0 && gPaint == 0,
                       "a lit lamp: its lit colour (sRGB 1 0.5 0.25 read linear) on every pixel of the lens, emissive 0.8: %d %d %d, .w %d, %d glass %d paint pixels",
                       p[0], p[1], p[2], q[3], gHits, gPaint);
+            else if (k == 2)
+                CHECK(gHits == 0 && gPaint > 200, "broken bulb no longer draws an intact lens over the paint");
             else
                 CHECK(gHits + gPaint > 200 && gHits / (float)(gHits + gPaint) > 0.05f && gHits / (float)(gHits + gPaint) < 0.2f && gMat,
                       "a dark lamp: the glass it was (%d glass, %d paint pixels)", gHits, gPaint);

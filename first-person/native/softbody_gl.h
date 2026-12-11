@@ -780,6 +780,8 @@ inline void drawCar(const Prog& pr, const sb::Def& d, const DefGl& g, const CarG
         float lit[4] = {0, 0, 0, 0};
         if (lamps && d.lampOf && mi == (int)sm.mat) {
             const int li = d.lampOf[mi];
+            // A broken bulb no longer shows its intact face. A separate damaged lens from matNow still draws.
+            if (li >= 0 && lamps[li] < 0) continue;
             if (li >= 0 && lamps[li] > 0 && d.lamps[li].lit >= 0) {
                 mi = d.lamps[li].lit;
                 emissive = lamps[li];

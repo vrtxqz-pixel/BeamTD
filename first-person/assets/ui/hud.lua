@@ -7,7 +7,7 @@
 #include "drivehud_art.lua"
 
 -- Ours: shown in the FPS overlay, so a screenshot says which build it came from.
-FP_BUILD = "v98"
+FP_BUILD = "v99"
 
 function init()
 	villageColorSync()

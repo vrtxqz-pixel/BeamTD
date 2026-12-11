@@ -2,7 +2,7 @@
 lampLights, softbody_gl.h, carlight_gl.h): the converted car (SB_CAR, from tools/beam_convert.py) parked on
 the test level's street under Pause > Sky at 23:00, its electrics set as if it were driven ("sb lamptest":
 lights, indicators held lit, brake, reverse). Checks what the game says its lamps do (BeamNG's glowMap
-rule: low beam lights the headlights, tail lamps and the indicators as markers; braking the tail lamps and
+rule: low beam lights the headlights and tail lamps; braking the tail lamps and
 CHMSL; reverse the reverse lamps; hazard every indicator; high beam the parking lamps and longer cones),
 that their light is drawn into the engine's light buffer, and what is seen: from behind, the tail lamps
 glow red braking and the reverse lamps white; from in front, the high beams light the street; a tail lamp
@@ -88,9 +88,9 @@ lit = lambda v, k: v[k][0] if v else -1  # noqa: E731
 total = lambda v, k: v[k][1] if v else -1  # noqa: E731
 check(all(lit(off, k) == 0 for k in ('head', 'tail', 'reverse', 'signal', 'other')) and off['lights'] == 0,
       'parked, nothing on: every lamp dark, no light cast: %s' % off['text'][:110])
-check(brake and lit(brake, 'head') >= 2 and lit(brake, 'tail') == total(brake, 'tail') and lit(brake, 'signal') >= 2
+check(brake and lit(brake, 'head') >= 2 and lit(brake, 'tail') == total(brake, 'tail') and lit(brake, 'signal') == 0
       and lit(brake, 'reverse') == 0 and brake['lights'] >= 4,
-      'low beam and braking: headlights, tail lamps, indicators as markers lit, not reverse; %s lights' % (brake and brake['lights']))
+      'low beam and braking: headlights, tail lamps, indicators and reverse dark; %s lights' % (brake and brake['lights']))
 check(rev and lit(rev, 'reverse') == total(rev, 'reverse') > 0 and lit(rev, 'head') == 0 and lit(rev, 'tail') == 0 and rev['lights'] >= 1,
       'reverse gear: the reverse lamps lit and casting light (%s), nothing else' % (rev and rev['lights']))
 check(haz and lit(haz, 'signal') == total(haz, 'signal') and haz['lights'] >= 2, 'hazard: every indicator lit and casting amber (%s lights)' % (haz and haz['lights']))

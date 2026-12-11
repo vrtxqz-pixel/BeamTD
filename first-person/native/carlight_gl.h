@@ -9,7 +9,8 @@
 #pragma once
 
 namespace clgl {
-const int kMax = 8;
+const int kMax = sbg::kLampBudget;
+static_assert(kMax == 16, "keep the shader lamp arrays in sync");
 const char* kVs = "#version 300 es\nout vec2 vUv;\nvoid main() {\n"
                   "    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);\n"
                   "    vUv = p * 0.5 + 0.5;\n    gl_Position = vec4(p, 0.0, 1.0);\n}\n";
@@ -22,7 +23,7 @@ uniform highp sampler2D uDepth;
 uniform sampler2D uNormal;
 uniform mat4 uVpInv;
 uniform int uN;
-uniform vec4 uPos[8], uCol[8], uDir[8];  // xyz, range; rgb, cos outer (< -1: all round); xyz, cos inner
+uniform vec4 uPos[16], uCol[16], uDir[16];  // xyz, range; rgb, cos outer (< -1: all round); xyz, cos inner
 layout(location=0) out vec4 outLight;
 void main() {
     float d = texture(uDepth, vUv).r;
@@ -31,7 +32,7 @@ void main() {
     vec3 p = w.xyz / w.w;
     vec3 n = normalize(texture(uNormal, vUv).xyz * 2.0 - 1.0);
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         if (i >= uN) break;
         vec3 L = uPos[i].xyz - p;
         float dist = length(L), r = uPos[i].w;

@@ -114,9 +114,6 @@ inline int mapBlocked(sb::V3 sh, const sb::V3* P, int n, const sb::BeamDef* beam
 }
 
 inline void say(const char* m) { snprintf(gMsg, sizeof gMsg, "%s", m); gMsgAt = nowSec(); }
-// 0-100 for the HUD from how far the beams have bent in total (a 50 km/h wall crash bends about 9 m);
-// at 0 the engine is dead, as for the level's cars.
-inline float carHealth(const sb::Car& c) { return fmaxf(0.0f, 100.0f * (1.0f - c.deformation / 30.0f)); }
 
 // ---- files ---------------------------------------------------------------------------------------
 inline char* readAssetFile(const char* path, size_t* len) {
@@ -694,7 +691,7 @@ inline void propsFrame() {
         const sb::Car& c = s.car;
         const sb::Def& d = *c.d;
         const bool driven = i == gSbDrive;
-        const bool engine = ((driven && !gSbEngineOff) || (gAuto && i == gAutoCar)) && carHealth(c) > 0;
+        const bool engine = ((driven && !gSbEngineOff) || (gAuto && i == gAutoCar)) && sb::health(c) > 0;
         for (int k = 0; k < d.nProps; ++k)
             s.propVal[k] = sb::propValue(d.props[k], sb::propElectric(d, c, d.props[k].func, engine, driven ? gSignal : 0));
     }
@@ -720,13 +717,13 @@ inline void lampsFrame() {
         }
         sb::lampGroups(c, s.lampGone);
         // v94: the gauges' backlight with the engine running (sb::backlight), not only with the headlights
-        const bool engineRuns = !s.lampTest && i == gSbDrive && !gSbEngineOff && carHealth(c) > 0;
+        const bool engineRuns = !s.lampTest && i == gSbDrive && !gSbEngineOff && sb::health(c) > 0;
         for (int l = 0; l < d.nLamp; ++l) {
             const sb::LampDef& L = d.lamps[l];
             const bool gone = L.group != 0xFFFF && s.lampGone[L.group];
             float lv = gone ? 0.0f : sb::lampLevel(L, el);
             if (lv <= 0 && !gone && engineRuns && sb::backlight(L)) lv = L.on;
-            s.lampLevel[l] = lv;
+            s.lampLevel[l] = gone ? -1.0f : lv;  // distinguish a broken bulb from an intact, switched-off one
             float cast = 0;
             if (lv > 0) {
                 bool braking = false, signalling = false;
@@ -752,6 +749,7 @@ inline bool hasLamps(int i) { return i >= 0 && i < kMaxCars && gCars[i].used && 
 // level, narrow and long); reverse lamps, braking tail lamps and lit indicators a wide cone out of their
 // lens and down. A lamp of a kind within 0.3 m of one already cast shares its light. At most maxn,
 // headlights first.
+constexpr int kLampBudget = 16;  // Bolide: head, brake, reverse and both sides of its hazards
 struct LampLight { Vec3 at, colour; float reach; Vec3 dir; float cosOuter, cosInner; uint8_t kind; };  // cosOuter < -1: all round
 inline int lampLights(int i, LampLight* out, int maxn) {
     if (!hasLamps(i)) return 0;
@@ -906,8 +904,8 @@ inline float lampLightAt(const LampLight& L, sb::V3 p, sb::V3 n) {
 inline int groundLight(int i, float* byKind, float* under) {
     for (int k = 0; k < 6; ++k) byKind[k] = 0;
     *under = 0;
-    LampLight ll[8];
-    const int n = lampLights(i, ll, 8);
+    LampLight ll[kLampBudget];
+    const int n = lampLights(i, ll, kLampBudget);
     if (!n) return 0;
     sb::V3 lo, hi;
     sb::bounds(gCars[i].car, &lo, &hi);
@@ -953,7 +951,7 @@ inline void frame(void* phys, void* sc, float dt) {
         if (gAuto && i == gAutoCar) {
             c.throttle = gAutoT; c.steer = steerFilter(i, gAutoS, fdt); c.brake = gAutoB; c.handbrake = false;
         } else if (s.driven && now - gInputAt < 0.3) {
-            c.throttle = carHealth(c) > 0 && !gSbEngineOff ? sb::tractionThrottle(c, gThrottle, fdt) : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
+            c.throttle = sb::health(c) > 0 && !gSbEngineOff ? sb::tractionThrottle(c, gThrottle, fdt) : 0.0f; c.steer = steerFilter(i, gSteer, fdt); c.brake = gBrake; c.handbrake = gStop;  // a wreck does not drive
         } else {
             c.throttle = 0; c.steer = steerFilter(i, 0, fdt); c.brake = s.driven ? 1.0f : 0.0f; c.handbrake = true;
         }
@@ -1724,7 +1722,7 @@ inline bool vehicleState(const char** st, float* kmh, float* health) {
     const sb::Car& c = gCars[ci].car;
     *st = gSbDrive >= 0 ? "driving" : "near";
     *kmh = gSbDrive >= 0 ? fabsf(c.speed) * 3.6f : 0.0f;
-    *health = carHealth(c);
+    *health = sb::health(c);
     return true;
 }
 
@@ -1784,7 +1782,7 @@ inline bool driveInfo(DriveInfo& o) {
     else snprintf(o.gear, sizeof o.gear, "%d", c.gear - 1);
     o.engine = s.engineOn;
     o.engineCtl = true;
-    o.health = carHealth(c);
+    o.health = sb::health(c);
     o.handbrake = c.handbrake;
     o.manual = c.manual;
     o.soft = true;
@@ -1869,8 +1867,8 @@ inline const char* debugCommand(const char* cmd) {
             top = fmaxf(top, s.lampLevel[l]);
         }
         for (int g = 0; g < d.nLampGroup; ++g) gone += s.lampGone[g];
-        LampLight ll[8];
-        const int nl = lampLights(i, ll, 8);
+        LampLight ll[kLampBudget];
+        const int nl = lampLights(i, ll, kLampBudget);
         int at = snprintf(out, sizeof out, "lamps %d groups %d gone %d dash %d/%d head %d/%d tail %d/%d reverse %d/%d signal %d/%d other %d/%d top %.2f lights %d",
                           d.nLamp, d.nLampGroup, gone, lit[sb::LAMP_DASH], all[sb::LAMP_DASH], lit[sb::LAMP_HEAD], all[sb::LAMP_HEAD],
                           lit[sb::LAMP_TAIL], all[sb::LAMP_TAIL], lit[sb::LAMP_REVERSE], all[sb::LAMP_REVERSE], lit[sb::LAMP_SIGNAL],

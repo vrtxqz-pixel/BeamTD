@@ -285,6 +285,7 @@ static bool sameCar(const sb::Car& a, const sb::Car& b) {
          !memcmp(&a.anchor, &b.anchor, sizeof a.anchor) && a.gear == b.gear && !memcmp(&a.rpm, &b.rpm, sizeof a.rpm) &&
          !memcmp(&a.steerState, &b.steerState, sizeof a.steerState) && !memcmp(&a.acc, &b.acc, sizeof a.acc) &&
          !memcmp(&a.deformation, &b.deformation, sizeof a.deformation) && a.beamsBroken == b.beamsBroken &&
+         a.retainedCrush == b.retainedCrush && a.peakCrush == b.peakCrush &&
          a.beamsDeformed == b.beamsDeformed && a.asleep == b.asleep && a.dead == b.dead && a.nDgEvents == b.nDgEvents;
     return eq;
 }
@@ -304,7 +305,8 @@ static sb::LampDef lampOf(std::initializer_list<std::pair<int, float>> terms, fl
 // hatch's own functions, with the electrics as electrics.lua makes them from the driving HUD.
 static void testLampRules() {
     const sb::LampDef tail = lampOf({{sb::E_BRAKE, 0.49f}, {sb::E_LOWHIGHBEAM, 0.49f}}), chmsl = lampOf({{sb::E_BRAKE, 100}});
-    const sb::LampDef sigL = lampOf({{sb::E_LOWHIGHBEAM, 0.49f}, {sb::E_SIGNAL_L, 0.49f}}), sigR = lampOf({{sb::E_LOWHIGHBEAM, 0.49f}, {sb::E_SIGNAL_R, 0.49f}});
+    sb::LampDef sigL = lampOf({{sb::E_LOWHIGHBEAM, 0.49f}, {sb::E_SIGNAL_L, 0.49f}}), sigR = lampOf({{sb::E_LOWHIGHBEAM, 0.49f}, {sb::E_SIGNAL_R, 0.49f}});
+    sigL.kind = sigR.kind = sb::LAMP_SIGNAL;
     const sb::LampDef head = lampOf({{sb::E_LOWBEAM, 0.49f}, {sb::E_HIGHBEAM, 0.49f}}), park = lampOf({{sb::E_HIGHBEAM, 1}});
     const sb::LampDef rev = lampOf({{sb::E_REVERSE, 0.49f}}), tellR = lampOf({{sb::E_AUTO_R, 1}}, 1, 1), tellD = lampOf({{sb::E_AUTO_D, 1}}, 1, 1);
     sb::Car c;
@@ -314,8 +316,8 @@ static void testLampRules() {
     sb::electrics(c, 0, 0, false, el);
     CHECK(!sb::lampLevel(tail, el) && !sb::lampLevel(head, el) && !sb::lampLevel(sigL, el) && !sb::lampLevel(rev, el), "lamps: all dark with nothing on");
     sb::electrics(c, 1, 0, false, el);
-    CHECK(sb::lampLevel(head, el) == 0.7f && sb::lampLevel(tail, el) == 0.7f && sb::lampLevel(sigL, el) == 0.7f && !sb::lampLevel(park, el) &&
-          !sb::lampLevel(chmsl, el), "lamps: low beam: headlights, tail lamps and the indicators (as markers) on, parking and CHMSL dark");
+    CHECK(sb::lampLevel(head, el) == 0.7f && sb::lampLevel(tail, el) == 0.7f && !sb::lampLevel(sigL, el) && !sb::lampLevel(park, el) &&
+          !sb::lampLevel(chmsl, el), "lamps: low beam: headlights and tails on, indicators, parking and CHMSL dark");
     sb::electrics(c, 2, 0, false, el);
     CHECK(sb::lampLevel(head, el) == 0.7f && sb::lampLevel(park, el) == 1.0f, "lamps: high beam: the headlights on, the parking lamp intense");
     c.brake = 1;
@@ -326,7 +328,7 @@ static void testLampRules() {
     c.brake = 0;
     sb::electrics(c, 0, 1, true, el);
     CHECK(sb::lampLevel(sigL, el) == 0.7f && !sb::lampLevel(sigR, el), "lamps: left indicator lit (lights off): on, the right one dark");
-    sb::electrics(c, 0, 1, false, el);
+    sb::electrics(c, 1, 1, false, el);
     CHECK(!sb::lampLevel(sigL, el), "lamps: left indicator in the dark half of its blink");
     sb::electrics(c, 1, 3, true, el);
     CHECK(sb::lampLevel(sigL, el) == 1.0f && sb::lampLevel(sigR, el) == 1.0f && el[sb::E_HAZARD] == 1, "lamps: hazard with the lights on: both intense");
@@ -490,6 +492,14 @@ static void testLamps(const sb::Def& d) {
     CHECK(!dark && headOn >= 2 && headEither == kinds[sb::LAMP_HEAD] && tailOn >= 2 && braking >= 2 && reversing == kinds[sb::LAMP_REVERSE] && hazard >= 2,
           "%s: lamps lit: none with nothing on, headlights %d on low beam, %d/%d on low or high, tail lamps %d (lights) %d (brake), reverse %d/%d, hazard %d", d.name,
           headOn, headEither, kinds[sb::LAMP_HEAD], tailOn, braking, reversing, kinds[sb::LAMP_REVERSE], hazard);
+    sb::electrics(c, 1, 1, true, el);
+    for (int i = 0; i < d.nLamp; ++i) {
+        const sb::LampDef& lamp = d.lamps[i];
+        sb::V3 at;
+        if (lamp.kind != sb::LAMP_SIGNAL || !sb::restAt(d, lamp.n, lamp.c, &at) || fabsf(at.x) < 0.1f ||
+            sb::lampHas(lamp, sb::E_SIGNAL_L) == sb::lampHas(lamp, sb::E_SIGNAL_R)) continue;
+        CHECK((sb::lampLevel(lamp, el) > 0) == (at.x < 0), "%s: left signal lights only the left side (x %.2f)", d.name, at.x);
+    }
     // v93: red stop / turn sections on a car with no rear indicator of its own (the D-Series) blink as amber
     // indicators, apart from the brake lamps (sb::lampRoles); other cars keep BeamNG's lamps
     {
@@ -2446,13 +2456,17 @@ static void testDoors(const sb::Def& d) {
         CHECK(c.nDoorW == (int)doors.size(), "every door is watched for a bent opening: %d of %d", c.nDoorW, (int)doors.size());
         run(c, flat.w, 2);
         sendOff(c, d, sb::v3(0, 0, -60 / 3.6f));
+        uint8_t lampGone[sb::kMaxLampGroups] = {};
         for (int fr = 0; fr < 300 && !c.dead; ++fr) {
             if (fr == 30) c.brake = 1;
             if (fr == 120) { c.brake = 0; sendOff(c, d, c.fwd * (40 / 3.6f)); c.throttle = 0.6f; c.steer = 1; }
             if (fr == 210) c.steer = -1;
             sb::step(c, flat.w, 1.0f / 30);
+            sb::lampGroups(c, lampGone);
             r.take(c, doors);
         }
+        CHECK(sb::health(c) > 90.0f, "full-lock driving retains over 90%% engine health: %.3f m peak crush", c.peakCrush);
+        CHECK(std::count(lampGone, lampGone + d.nLampGroup, uint8_t(1)) == 0, "full-lock driving leaves lamps intact");
         sb::carFree(c);
         DoorRun r2;
         initCar(c, d, sb::v3(0, base + 3.0f, 0), 0);

@@ -448,13 +448,30 @@ inline bool lampRoles(Def& d) {
         if (side >= 0) ++(lampHas(L, E_LOWHIGHBEAM) ? withTail : without)[side];
     }
     const bool split[2] = {!rear[0] && withTail[0] && without[0], !rear[1] && withTail[1] && without[1]};
-    if (!split[0] && !split[1]) return true;
+    // Some glowMap sections use the opposite side's signal material (Bolide right tail).
+    // Pick the circuit by the mounted lens; leave centre-mounted and shared lamps alone.
+    auto circuit = [&](const LampDef& L) -> int {
+        V3 p;
+        if (L.kind != LAMP_SIGNAL || lampHas(L, E_SIGNAL_L) == lampHas(L, E_SIGNAL_R) ||
+            !restAt(d, L.n, L.c, &p) || fabsf(p.x) < 0.1f) return -1;
+        return p.x < 0 ? E_SIGNAL_L : E_SIGNAL_R;
+    };
+    bool rewire = false;
+    for (int l = 0; l < d.nLamp; ++l) {
+        const int side = circuit(d.lamps[l]);
+        if (side >= 0 && !lampHas(d.lamps[l], side)) rewire = true;
+    }
+    if (!split[0] && !split[1] && !rewire) return true;
     d.lampsOwned = (LampDef*)malloc(sizeof(LampDef) * (size_t)d.nLamp);
     d.lampRole = (uint8_t*)calloc((size_t)d.nLamp, 1);
     if (!d.lampsOwned || !d.lampRole) return false;
     memcpy(d.lampsOwned, d.lamps, sizeof(LampDef) * (size_t)d.nLamp);
     for (int l = 0; l < d.nLamp; ++l) {
         LampDef& L = d.lampsOwned[l];
+        const int wired = circuit(L);
+        if (wired >= 0)
+            for (int k = 0; k < L.nE; ++k)
+                if (L.e[k] == E_SIGNAL_L || L.e[k] == E_SIGNAL_R) L.e[k] = (uint8_t)wired;
         if (L.kind != LAMP_TAIL || !lampHas(L, E_BRAKE)) continue;
         const int side = lampHas(L, E_SIGNAL_L) ? 0 : lampHas(L, E_SIGNAL_R) ? 1 : -1;
         if (side < 0 || !split[side]) continue;
@@ -1324,6 +1341,8 @@ struct Car {
     V3* candA = nullptr;
     V3* candB = nullptr;                      // v94: each candidate's box (lo, hi), anchored: a substep skips the far ones
     uint8_t* skinHit = nullptr;               // v93: the near triangles pushed in mapTriContacts' last pass
+    float structuralLength = 0;   // total spawn length of the load-bearing beams that can yield
+    double retainedCrush = 0, peakCrush = 0; // net departure from spawn; cycling a bent beam cannot wear out the engine
     float deformation = 0;    // sum of |plastic change| over beams (m)
     // deform groups (DFG1): which windows have gone, and those that went since the caller last looked
     uint8_t* dgOn = nullptr;
@@ -1333,6 +1352,11 @@ struct Car {
     int nDgEvents = 0;
 };
 
+// Five percent permanent shortening/stretch across the car is a wreck. Keep the old
+// 30 m allowance as a floor for small rigs. Repeated flex at the same dent costs nothing.
+inline float health(const Car& c) {
+    return fmaxf(0.0f, 100.0f * (1.0f - (float)c.peakCrush / fmaxf(30.0f, 0.05f * c.structuralLength)));
+}
 inline void carFree(Car& c) {
     free(c.x);
     free(c.L0);
@@ -1523,6 +1547,7 @@ inline bool carInit(Car& c, const Def& d, V3 at, float yaw) {
         c.Lmin[i] = lim < 1e29f ? c.L0[i] * fmaxf(0.02f, 1.0f - lim) : 0.0f;
         c.Lmax[i] = limx < 1e29f ? c.L0[i] * (1.0f + limx) : 1e30f;
         c.L0s[i] = c.L0[i];
+        if (b.k > 0 && b.type != B_BOUNDED && b.deform < 1e29f) c.structuralLength += c.L0s[i];
         restRatio(c, i);
         if (b.k <= 0 && b.type != B_BOUNDED) c.broken[i] = 2;  // springless rows (BeamNG skips them too)
     }
@@ -2246,6 +2271,8 @@ inline void substep(Car& c, const World& world, float dt) {
                 spring = ext > 0 ? fmaxf(spring, 0.0f) : fminf(spring, 0.0f);
                 float nl = clampf(L - spring / b.k, c.Lmin[i], c.Lmax[i]);
                 if (!c.bent[i]) { c.bent[i] = 1; ++c.beamsDeformed; }
+                c.retainedCrush += (double)fabsf(nl - c.L0s[i]) - fabsf(c.L0[i] - c.L0s[i]);
+                c.peakCrush = fmax(c.peakCrush, c.retainedCrush);
                 c.deformation += fabsf(nl - c.L0[i]);
                 c.L0[i] = nl;
                 restRatio(c, i);
@@ -3325,6 +3352,8 @@ inline int matNow(const Def& d, const Car& c, int mat) {
 // ---- lamps (LMP1) ----
 // A lamp by BeamNG's glowMap rule from the electrics (Elec): 0 dark, else its emissive strength.
 inline float lampLevel(const LampDef& L, const float* el) {
+    if (L.kind == LAMP_SIGNAL && !(lampHas(L, E_SIGNAL_L) && el[E_SIGNAL_L]) &&
+        !(lampHas(L, E_SIGNAL_R) && el[E_SIGNAL_R]) && !(lampHas(L, E_HAZARD) && el[E_HAZARD])) return 0;
     float s = 0;
     for (int k = 0; k < L.nE; ++k) s += el[L.e[k]] * L.w[k];
     return s <= 0.0001f ? 0.0f : s < 0.5f ? L.on : L.intense;
@@ -3434,7 +3463,17 @@ inline void lampGroups(const Car& c, uint8_t* gone) {
         const LampTrig& tr = d.lampTrig[t];
         if (gone[tr.group]) continue;
         const float l0s = c.L0s[tr.beam];
-        if (c.broken[tr.beam] == 1 || (l0s > 0 && fabsf(c.L0[tr.beam] - l0s) > fmaxf(tr.ratio, 1e-4f) * l0s)) gone[tr.group] = 1;
+        if (c.broken[tr.beam] == 1 || (l0s > 0 && fabsf(c.L0[tr.beam] - l0s) > fmaxf(tr.ratio, 1e-4f) * l0s)) {
+            gone[tr.group] = 1;
+            continue;
+        }
+        // A bulb can fail when its mount buckles, even if the beam later springs back.
+        // Use only the assembly's own active trigger beams; allow ordinary suspension travel.
+        if (!c.broken[tr.beam] && l0s > 0) {
+            const BeamDef& b = d.beams[tr.beam];
+            const float length = len(nodeL(c, b.a) - nodeL(c, b.b));
+            if (fabsf(length - l0s) > fmaxf(0.03f, fmaxf(0.12f, tr.ratio) * l0s)) gone[tr.group] = 1;
+        }
     }
 }
 // A lamp's lens where the car is now, and the way it faces (unit).

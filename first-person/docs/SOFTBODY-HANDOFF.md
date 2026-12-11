@@ -1,4 +1,18 @@
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:145c679c5d8adac4a104035bc087bccda17d23a0b6ba12580696a489b7dd7448 -->
+
 # BeamTD soft-body cars: handoff (2026-11-29, v74; v76, v77, v89, v90, v91, v92, v93, v94, v95, v96, v97 and v98 below)
+
+## v99: vehicle lights and durability (packaged; not phone-tested)
+
+Based on the v98 phone test on Grid Map and Pepper Valley. Dedicated indicators now go fully dark between flashes, including with the headlights on. The Bolide’s right rear lens follows the right circuit. Up to 16 lights reach the ground pass so the headlights and brakes can share it with both banks of hazards. A crushed lamp mount can disable its bulb; its intact face, flare and ground light then disappear. The glass damage system remains separate.
+
+Engine health now uses peak permanent beam distortion relative to the structure’s total beam length, with the previous 30 m allowance as a minimum. It no longer counts repeated movement of the same dent as fresh damage. Beam strengths, doors, tyres and collision are unchanged. In desktop wall tests at 60 km/h the Bolide retained 42% health and the K-Series 53%; both were disabled at 120 km/h. Neither broke beams during the alternating steering probe. The phone steering symptom still needs a retest.
+
+Package: five cars reconverted with v98’s converter, two BeamNG maps rebuilt from source. Signed APK SHA-256: 73f4b783a3ec85513bc8404aab95fe6049be0a5c389925cf357c1b807af63e57. The 8 cm pole limit remains; in this toolchain the Bolide and Covet exceed it, and the Bolide backs away only 0.94 m in the wall-reverse check. The same failures reproduce on the v98 source.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## v98: doors that open wide, the Civetta Bolide and the ETK K-Series, no spin-out (draft release FIRSTPERSON_BETA98, draft PR #26 stacked on #25)
 - The user's v97 phone test (2026-12-06): FPS "good" (no numbers typed); the doors open "not enough" (BeamNG-like:
